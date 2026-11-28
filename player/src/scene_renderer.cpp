@@ -1671,9 +1671,11 @@ struct SceneRenderer::Impl {
         for (ui::DrawQuad& quad : list.quads) {
             if (is_hud_glyph(quad)) quad.texture = hud_atlases[quad.texture - kFirstHudAtlasId].texture.index;
             else if (quad.sdf_range <= 0.0f && quad.texture != 0) {
-                // Viewport image quads carry a game image id, not an RHI handle.
+                // Resolve the authored asset using this game's current locale
+                // before the path-keyed cache. No layout rebuild on language changes.
+                const std::string path = game.LocalizedAsset(game.UiImagePath(quad.texture));
                 SampledTextureHandle texture;
-                quad.texture = LoadTexture(game.UiImagePath(quad.texture), texture) ? texture.index : 0;
+                quad.texture = LoadTexture(path, texture) ? texture.index : 0;
             }
         }
         return list;
