@@ -136,6 +136,24 @@ private:
     u64 generation_ = 0;
 };
 
+// Select the owner of screen-only UI calls without changing the active
+// systems used by standalone tools and native callers.
+class ScreenUILibraryScope {
+public:
+    explicit ScreenUILibraryScope(UISystem& system);
+    ~ScreenUILibraryScope();
+    ScreenUILibraryScope(const ScreenUILibraryScope&) = delete;
+    ScreenUILibraryScope& operator=(const ScreenUILibraryScope&) = delete;
+
+    static UISystem* Current();
+    static bool IsScoped() { return current_ != nullptr; }
+
+private:
+    static thread_local const ScreenUILibraryScope* current_;
+    const ScreenUILibraryScope* previous_;
+    UISystem* system_;
+};
+
 void RegisterWidgetComponents();
 
 

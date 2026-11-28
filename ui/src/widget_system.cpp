@@ -11,25 +11,33 @@ namespace aether {
 
 namespace {
 ui::UISystem* g_active = nullptr;
+using ui::ScreenUILibraryScope;
 
 // The entity's screen widget, else its world-space one.
 ui::Widget* Target(const Entity& e, const std::string& widget) {
-    if (ui::Widget* w = g_active != nullptr ? g_active->FindWidget(e, widget) : nullptr) return w;
-    ui::WorldUISystem* world = ui::WorldUISystem::Active();
+    if (ui::UISystem* screen = ScreenUILibraryScope::Current()) {
+        if (ui::Widget* w = screen->FindWidget(e, widget)) return w;
+    }
+    ui::WorldUISystem* world = ScreenUILibraryScope::IsScoped() ? nullptr : ui::WorldUISystem::Active();
     return world != nullptr ? world->FindWidget(e, widget) : nullptr;
 }
 
 ui::UIAnimator* AnimatorFor(const Entity& e) {
-    if (ui::UIAnimator* a = g_active != nullptr ? g_active->AnimatorOf(e) : nullptr) return a;
-    ui::WorldUISystem* world = ui::WorldUISystem::Active();
+    if (ui::UISystem* screen = ScreenUILibraryScope::Current()) {
+        if (ui::UIAnimator* a = screen->AnimatorOf(e)) return a;
+    }
+    ui::WorldUISystem* world = ScreenUILibraryScope::IsScoped() ? nullptr : ui::WorldUISystem::Active();
     return world != nullptr ? world->AnimatorOf(e) : nullptr;
 }
 } // namespace
 
-Entity UI::CreateWidget(const std::string& layout, i32 z) { return g_active != nullptr ? g_active->CreateWidget(layout, z) : kNullEntity; }
+Entity UI::CreateWidget(const std::string& layout, i32 z) {
+    ui::UISystem* screen = ScreenUILibraryScope::Current();
+    return screen != nullptr ? screen->CreateWidget(layout, z) : kNullEntity;
+}
 
 void UI::RemoveWidget(const Entity& target) {
-    if (g_active != nullptr) g_active->RemoveWidget(target);
+    if (ui::UISystem* screen = ScreenUILibraryScope::Current()) screen->RemoveWidget(target);
 }
 
 void UI::SetText(const Entity& target, const std::string& widget, const std::string& text) {
@@ -107,7 +115,7 @@ void UI::StopAnimation(const Entity& target, const std::string& animation) {
 }
 
 void UI::SetFocus(const Entity& target, const std::string& widget) {
-    if (g_active != nullptr) g_active->FocusWidget(target, widget);
+    if (ui::UISystem* screen = ScreenUILibraryScope::Current()) screen->FocusWidget(target, widget);
 }
 
 } // namespace aether
@@ -115,6 +123,12 @@ void UI::SetFocus(const Entity& target, const std::string& widget) {
 namespace aether::ui {
 
 void RegisterWidgetComponents() { (void)GetComponentId<WidgetComponent>(); }
+
+thread_local const ScreenUILibraryScope* ScreenUILibraryScope::current_ = nullptr;
+
+ScreenUILibraryScope::ScreenUILibraryScope(UISystem& system) : previous_(current_), system_(&system) { current_ = this; }
+ScreenUILibraryScope::~ScreenUILibraryScope() { current_ = previous_; }
+UISystem* ScreenUILibraryScope::Current() { return current_ != nullptr ? current_->system_ : UISystem::Active(); }
 
 UISystem* UISystem::Active() { return g_active; }
 void UISystem::MakeActive() { g_active = this; }
