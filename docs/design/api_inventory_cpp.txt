@@ -574,6 +574,7 @@
   void LocalToModel(const Skeleton&skeleton,const Pose&pose,std::vector<Mat4>&model)
   void SkinMatrices(const Skeleton&skeleton,const std::vector<Mat4>&model,std::vector<Mat4>&out)
 [audio/include/aether/audio/audio_system.h] experimental
+  type class AudioLibraryScope
   type class AudioSystem
   type enum class Kind
   type struct Attached
@@ -604,6 +605,8 @@
   ),AETHER_METHOD(SpawnSoundAttached,Fn_BlueprintCallable,
   ),AETHER_METHOD(StopAllSounds,Fn_BlueprintCallable))
   AETHER_REFLECT(aether::AudioSource,1,AETHER_FIELD(cue,Field_EditAnywhere,
+  AudioLibraryScope&operator=(const AudioLibraryScope&)=delete
+  AudioLibraryScope(const AudioLibraryScope&)=delete
   AudioSystem&operator=(const AudioSystem&)=delete
   AudioSystem(const AudioSystem&)=delete
   CueHandle HandleOf(Entity source)const
@@ -626,7 +629,9 @@
   f32 ReverbStrength()const
   f32 ReverbWet()const
   public:AudioSystem(World&world,Mixer&mixer,const SoundBank&bank,std::function<const SoundCue*(const std::string&)>cues,const GuidIndex*guids=nullptr)
+  public:explicit AudioLibraryScope(AudioSystem*system)
   static AudioSystem*Active()
+  static AudioSystem*Current()
   static void PlaySound2D(const std::string&cue,f32 volume_db,f32 pitch)
   static void PlaySoundAtLocation(const std::string&cue,const Vec3&location,f32 volume_db,f32 pitch)
   static void SetBusVolume(const std::string&bus,f32 volume_db,f32 fade_seconds)
@@ -646,6 +651,7 @@
   void UpdateListener(f32 dt)
   void UpdateReverb()
   void UpdateSources(f32 dt)
+  ~AudioLibraryScope()
   ~AudioSystem()
 [audio/include/aether/audio/backend.h] experimental
   type class AudioBackend
@@ -6330,6 +6336,7 @@
   usize InstanceCount()const
   usize ReloadChanged(const std::vector<assets::AssetChange>&changes)
   usize TimerCount()const
+  void BindAudioSystem(audio::AudioSystem*system)
   void BindCameraShake(std::function<void(f32)>add_trauma)
   void BindInput(input::InputSystem*input)
   void BindInputState(const input::InputState*state)

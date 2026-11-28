@@ -60,7 +60,8 @@ struct ReverbZone {
 
 // Blueprint function library: sounds that aren't a component's (Play Sound
 // 2D, Play Sound at Location, Spawn Sound Attached) and the mixer's buses.
-// They act on the active AudioSystem, and do nothing without one.
+// They act on the calling game's AudioSystem (or the active AudioSystem in
+// standalone calls), and do nothing without one.
 struct Audio {
     static void PlaySound2D(const std::string& cue, f32 volume_db, f32 pitch);
     static void PlaySoundAtLocation(const std::string& cue, const Vec3& location, f32 volume_db, f32 pitch);
@@ -75,6 +76,26 @@ void RegisterAudioComponents();
 } // namespace aether
 
 namespace aether::audio {
+
+class AudioSystem;
+
+// Selects the audio system for synchronous native library calls; a nested
+// call restores its caller's selection on return. Null explicitly means no
+// system, while calls without a scope use the standalone active system.
+class AudioLibraryScope {
+public:
+    explicit AudioLibraryScope(AudioSystem* system);
+    ~AudioLibraryScope();
+    AudioLibraryScope(const AudioLibraryScope&) = delete;
+    AudioLibraryScope& operator=(const AudioLibraryScope&) = delete;
+
+    static AudioSystem* Current();
+
+private:
+    static thread_local const AudioLibraryScope* current_;
+    const AudioLibraryScope* previous_;
+    AudioSystem* system_;
+};
 
 struct AudioFinishedEvent {
     Entity entity;
