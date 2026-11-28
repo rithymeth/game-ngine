@@ -16,6 +16,7 @@
 #include "test_framework.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -397,4 +398,123 @@ AETHER_TEST(Player_PackagedHudUploadsNewGlyphsAndKeepsEarlierQuadsAfterAtlasGrow
     const auto settled = render(3);
     AETHER_CHECK(ink(settled, 0, 68) == old_ink && ink(settled, 68, w) == new_ink);
     AETHER_CHECK(ink(settled, 0, w, 62, h) == ink(grown, 0, w, 62, h));
+}
+
+AETHER_TEST(Player_PackagedHudUsesFallbackGlyphsWithBothFacesPresent) {
+    const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
+    if (!rhi::IsBackendAvailable(backend)) return;
+
+    const auto assets = fs::path(AETHER_REPO_ASSETS_DIR);
+    const auto primary = assets / "fonts/Roboto-Medium.ttf";
+    // The repository fixture has two useful glyphs Roboto lacks. An explicit
+    // probe can also use the real Noto face without requiring system fonts in CI.
+    const char* khmer_font = std::getenv("AETHER_HUD_TEST_KHMER_FONT");
+    const fs::path fallback = khmer_font ? fs::path(khmer_font) : assets.parent_path() / "games/LANTERNWAKE/assets/title.ttf";
+    const u32 cp1 = khmer_font ? 0x17E3 : 0x0E3F;
+    const u32 cp2 = khmer_font ? 0x17E4 : 0x052E;
+    const auto utf8 = [](u32 cp) {
+        if (cp < 0x800) return std::string{static_cast<char>(0xC0 | cp >> 6), static_cast<char>(0x80 | (cp & 63))};
+        return std::string{static_cast<char>(0xE0 | cp >> 12), static_cast<char>(0x80 | ((cp >> 6) & 63)), static_cast<char>(0x80 | (cp & 63))};
+    };
+    const auto glyph1 = utf8(cp1), glyph2 = utf8(cp2);
+    const auto regular = ui::SdfFont::FromFile(primary.string()), other = ui::SdfFont::FromFile(fallback.string());
+    if (!regular || !other || regular->HasGlyph(cp1) || regular->HasGlyph(cp2) ||
+        !other->HasGlyph(cp1) || !other->HasGlyph(cp2)) { AETHER_CHECK(false); return; }
+
+    const auto dir = fs::temp_directory_path() / "aether_hud_fallback" / aether::assets::ToString(aether::assets::NewAssetGuid());
+    fs::create_directories(dir);
+    ui::Canvas hud;
+    auto* latin = hud.Add<ui::Text>("A");
+    latin->slot.position = {12, 12};
+    latin->slot.size = {52, 50};
+    latin->size = 36;
+    auto* foreign = hud.Add<ui::Text>(glyph1);
+    foreign->name = "Foreign";
+    foreign->slot.position = {78, 12};
+    foreign->slot.size = {62, 50};
+    foreign->size = 36;
+    const reflect::Json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", {SceneEntity({
+        {"WidgetComponent", {{"layout", "UI/Probe.aui"}, {"z", 0}, {"visible", true}}}})}}};
+    const reflect::Json manifest = {{"$type", "CookManifest"}, {"$version", 1}, {"project", "FallbackProbe"},
+        {"configuration", "Shipping"}, {"startup_scene", "Scenes/Probe.ascene"}, {"fixed_timestep_hz", 60.0},
+        {"gravity", {0.0, -9.81, 0.0}}, {"layers", {"Default"}}, {"collision_matrix", reflect::Json::array()},
+        {"assets", reflect::Json::array()}, {"files", reflect::Json::array()}};
+
+    constexpr u32 w = 160, h = 80;
+    auto device = rhi::CreateDevice(backend, false);
+    const auto draw = [&](const char* name, bool with_primary, bool invalid_primary, bool with_fallback) {
+        std::array<std::vector<u8>, 2> frames;
+        pak::PakWriter writer;
+        const auto file = dir / name;
+        if (!writer.Add("Manifest.json", manifest.dump()) || !writer.Add("Content/Scenes/Probe.ascene", scene.dump()) ||
+            !writer.Add("Content/UI/Probe.aui", ui::SaveLayout(hud)) ||
+            (with_primary && !writer.AddFile("Content/fonts/Roboto-Medium.ttf", primary.string())) ||
+            (invalid_primary && !writer.Add("Content/fonts/Roboto-Medium.ttf", std::string("invalid font"))) ||
+            (with_fallback && !writer.AddFile("Content/Fonts/NotoSansKhmer-Regular.ttf", fallback.string())) ||
+            !writer.Write(file.string())) { AETHER_CHECK(false); return frames; }
+        player::GamePackage package;
+        if (!package.Mount(file.string()) || !package.LoadManifest()) { AETHER_CHECK(false); return frames; }
+        player::Game game(package);
+        if (!game.LoadStartupScene()) { AETHER_CHECK(false); return frames; }
+        game.BeginPlay();
+        game.Tick(1.0f / 60.0f);
+        auto* label = game.Ui() ? dynamic_cast<ui::Text*>(game.Ui()->Find("Foreign")) : nullptr;
+        if (!label) { AETHER_CHECK(false); return frames; }
+        game.Ui()->scale_settings.rule = ui::ScaleSettings::Rule::None;
+        auto target = device->CreateSwapChain(nullptr, w, h, 2);
+        player::SceneRenderer renderer(*device, *target, package);
+        auto cmd = device->CreateCommandList();
+        for (u32 frame = 0; frame < frames.size(); ++frame) {
+            if (frame == 1) label->text = glyph2;
+            target->AcquireNextImage();
+            cmd->Reset();
+            renderer.Draw(game, *cmd, frame);
+            cmd->Close();
+            device->WaitForFence(device->Submit(*cmd, target.get()));
+            AETHER_CHECK(target->ReadBack(frames[frame]) && frames[frame].size() == w * h * 4);
+            target->Present(false);
+        }
+        return frames;
+    };
+
+    // Compare glyph shapes independent of the line baseline. The two faces
+    // use different ascent metrics, and subpixel edge rounding can differ.
+    const auto shape = [](const std::vector<u8>& pixels, u32 x0, u32 x1) {
+        std::vector<u32> mask;
+        if (pixels.size() != w * h * 4) return mask;
+        u32 min_x = w, min_y = h;
+        for (u32 y = 0; y < h; ++y) for (u32 x = x0; x < x1; ++x) {
+            const u32 i = y * w + x;
+            const u8* p = pixels.data() + i * 4;
+            if (p[0] <= 170 || p[1] <= 170 || p[2] <= 170) continue;
+            mask.push_back(i);
+            min_x = std::min(min_x, x);
+            min_y = std::min(min_y, y);
+        }
+        for (u32& i : mask) i -= min_y * w + min_x;
+        return mask;
+    };
+    const auto overlap = [](const std::vector<u32>& a, const std::vector<u32>& b) {
+        if (a.empty() || b.empty()) return 0.0;
+        usize count = 0;
+        for (u32 i : a) if (std::binary_search(b.begin(), b.end(), i)) ++count;
+        return 2.0 * count / (a.size() + b.size());
+    };
+
+    const auto mixed = draw("mixed.apak", true, false, true);
+    const auto only_primary = draw("primary.apak", true, false, false);
+    const auto only_fallback = draw("fallback.apak", false, false, true);
+    const auto corrupt_primary = draw("corrupt.apak", false, true, true);
+    for (u32 frame = 0; frame < 2; ++frame) {
+        const auto main = shape(only_primary[frame], 0, 71);
+        const auto expected = shape(only_fallback[frame], 71, w);
+        const auto observed = shape(mixed[frame], 71, w);
+        const double agreement = overlap(observed, expected);
+        const double replacement = overlap(observed, shape(only_primary[frame], 71, w));
+        std::printf("    HUD fallback U+%04X: mixed/fallback %.3f, mixed/replacement %.3f\n", frame == 0 ? cp1 : cp2, agreement, replacement);
+        AETHER_CHECK(main.size() > 35 && expected.size() > 20);
+        AETHER_CHECK(shape(mixed[frame], 0, 71) == main);
+        AETHER_CHECK(agreement > 0.83 && agreement > replacement + 0.20);
+        AETHER_CHECK(shape(corrupt_primary[frame], 71, w) == expected);
+    }
 }
