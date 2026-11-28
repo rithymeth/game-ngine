@@ -1,4 +1,5 @@
 #include "aether/assets/asset_guid.h"
+#include "aether/blueprint/system.h"
 #include "aether/cook/cooker.h"
 #include "aether/loc/localization.h"
 #include "aether/loc/localize.h"
@@ -6,6 +7,10 @@
 #include "aether/player/game.h"
 #include "aether/project/project.h"
 #include "aether/reflection/registry.h"
+#include "aether/scene/components.h"
+#if AETHER_TEST_HAS_QUESTS
+#include "aether/quests/quest_system.h"
+#endif
 #include "test_framework.h"
 #if AETHER_TEST_HAS_SCRIPTING
 #include "aether/script/loc_api.h"
@@ -16,6 +21,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <memory>
 
 // Phase 29 step 2 (§29.2): .astrings as a cooked asset type, the Localization
 // service in the player and its link to the language setting, and the
@@ -38,11 +45,22 @@ stdfs::path TestDir(const std::string& name) {
 }
 
 // A cooked game with the given string tables (path, CSV text).
-stdfs::path MakeGame(const stdfs::path& dir, const std::vector<std::pair<std::string, std::string>>& tables) {
+struct LocalizedFixtureAsset {
+    const char* path;
+    const char* importer;
+    assets::AssetGuid guid;
+    std::string content;
+};
+
+stdfs::path MakeGame(const stdfs::path& dir, const std::vector<std::pair<std::string, std::string>>& tables,
+                    std::initializer_list<LocalizedFixtureAsset> extras = {}) {
     const json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", json::array()}};
     json assets = json::array({{{"guid", assets::ToString(assets::NewAssetGuid())}, {"path", "Scenes/start.ascene"}, {"importer", "Scene"}}});
     for (const auto& [path, text] : tables) {
         assets.push_back({{"guid", assets::ToString(assets::NewAssetGuid())}, {"path", path}, {"importer", "StringTable"}});
+    }
+    for (const auto& asset : extras) {
+        assets.push_back({{"guid", assets::ToString(asset.guid)}, {"path", asset.path}, {"importer", asset.importer}});
     }
     const json manifest = {{"$type", "CookManifest"}, {"$version", 1},        {"project", "Demo"}, {"configuration", "Development"},
                            {"startup_scene", "Scenes/start.ascene"},         {"fixed_timestep_hz", 60.0}, {"gravity", {0.0, -9.81, 0.0}},
@@ -51,6 +69,7 @@ stdfs::path MakeGame(const stdfs::path& dir, const std::vector<std::pair<std::st
     writer.Add("Manifest.json", manifest.dump(2));
     writer.Add("Content/Scenes/start.ascene", scene.dump(2));
     for (const auto& [path, text] : tables) writer.Add("Content/" + path, text);
+    for (const auto& asset : extras) writer.Add(std::string("Content/") + asset.path, asset.content);
     const stdfs::path file = dir / "Game.apak";
     std::string error;
     AETHER_CHECK(writer.Write(file.string(), &error));
@@ -197,6 +216,96 @@ AETHER_TEST(LocRuntime_LibraryIsReflectedForBlueprints) {
         CHECK(found);
     }
 }
+
+AETHER_TEST(LocRuntime_BlueprintUsesItsOwnCatalogAndLanguageSetting) {
+    const auto id = assets::NewAssetGuid();
+    bp::Blueprint blueprint;
+    blueprint.graphs.emplace_back().name = "EventGraph";
+    bp::GraphBuilder graph(blueprint.graphs.back());
+    const auto begin = graph.Add("Event.BeginPlay");
+    const auto get = graph.Add("Call.Native:Localize.GetText");
+    const auto remember = graph.Add("Call.Native:SaveGames.SetString");
+    const auto change = graph.Add("Call.Native:Localize.SetLanguage");
+    graph.Connect(begin, "then", remember, "exec").Connect(remember, "then", change, "exec");
+    graph.Connect(get, "return", remember, "value");
+    graph.Default(get, "key", "play").Default(remember, "key", "before").Default(change, "language", "fr");
+    const auto root_a = TestDir("blueprint_a");
+    Loaded ap(MakeGame(root_a, {{"Text/main.astrings", "key,en,km-KH,fr\nplay,A English,A Khmer,A French\n"}},
+                       {{"Blueprints/Words.abp", "Blueprint", id, bp::BlueprintToJson(blueprint).dump()}}));
+    Loaded bpkg(MakeGame(TestDir("blueprint_b"), {{"Text/main.astrings", "key,en,fr\nplay,B English,B French\n"}}));
+    Game a(ap.package), b(bpkg.package);
+    a.SetUserPaths(ResolveUserPaths("Demo", root_a / "profile"));
+    a.Localization().SetLanguage("km-KH-u-nu-latn");
+    if (!a.LoadStartupScene() || !b.LoadStartupScene()) { CHECK(false); return; }
+    bp::BlueprintInstance instance;
+    instance.blueprint.guid = id;
+    a.GetWorld().CreateEntity(IdComponent{NewEntityGuid()}, instance);
+    a.BeginPlay();
+    CHECK(a.BlueprintErrors().empty());
+    CHECK(a.Saves()->Bag().GetString("before") == "A Khmer");
+    CHECK(a.Localization().Text("play") == "A French" && a.Settings().Get().language == "fr");
+    CHECK(b.Localization().Text("play") == "B English" && b.Settings().Get().language == "en");
+}
+
+#if AETHER_TEST_HAS_QUESTS
+AETHER_TEST(LocRuntime_QuestTextUsesItsOwnGamesCatalog) {
+    const auto id = assets::NewAssetGuid();
+    const auto quest = R"({"name":"Proof","title":"Fallback title","title_key":"quest.title","objectives":[{"id":"visit","kind":"flag","target":"done","text":"Fallback objective","text_key":"quest.visit"}]})";
+    Loaded ap(MakeGame(TestDir("quest_a"), {{"Text/main.astrings", "key,en,km-KH\nquest.title,A title,A Khmer title\nquest.visit,A visit,A Khmer visit\n"}},
+                       {{"Quests/Proof.aquest", "QuestDefinition", id, quest}}));
+    Loaded bpkg(MakeGame(TestDir("quest_b"), {{"Text/main.astrings", "key,en\nquest.title,B title\nquest.visit,B visit\n"}},
+                         {{"Quests/Proof.aquest", "QuestDefinition", id, quest}}));
+    Game a(ap.package);
+    a.Localization().SetLanguage("km-KH-u-nu-latn");
+    if (!a.LoadStartupScene()) { CHECK(false); return; }
+    const auto* qa = quest::QuestSystem::Active();
+    auto b = std::make_unique<Game>(bpkg.package);
+    if (!b->LoadStartupScene()) { CHECK(false); return; }
+    const auto* qb = quest::QuestSystem::Active();
+    if (!qa || !qb || qa == qb) { CHECK(false); return; }
+    CHECK(qa->Title("Proof") == "A Khmer title" && qa->ObjectiveText("Proof", "visit") == "A Khmer visit");
+    CHECK(qb->Title("Proof") == "B title" && qb->ObjectiveText("Proof", "visit") == "B visit");
+    b.reset();
+    CHECK(qa->Title("Proof") == "A Khmer title" && qa->ObjectiveText("Proof", "visit") == "A Khmer visit");
+}
+#endif
+
+#if AETHER_TEST_HAS_SCRIPTING
+AETHER_TEST(LocRuntime_LuauUsesItsOwnCatalogAfterAnotherGameCloses) {
+    const auto id = assets::NewAssetGuid();
+    Loaded ap(MakeGame(TestDir("script_a"), {{"Text/main.astrings", "key,en,km-KH,fr\nplay,A English,A Khmer,A French\nratio,A English {v},A Khmer {v},A French {v}\n"}},
+                      {{"Scripts/Words.luau", "Script", id, R"(
+local Words = {}
+function Words:OnStart()
+    self.before = Localization.GetText("play", "missing")
+    self.fraction = Localization.Format("ratio", "missing {v}", "v", 1.5)
+    Localization.SetLanguage("fr")
+    assert(self.before == "A Khmer")
+    assert(self.fraction == "A Khmer 1.5")
+    assert(Localization.GetText("play") == "A French")
+end
+function Words:OnUpdate()
+    assert(Localization.HasText("play") and Localization.GetText("play") == "A French")
+end
+return Words
+)"}}));
+    Loaded bpkg(MakeGame(TestDir("script_b"), {{"Text/main.astrings", "key,en,fr\nplay,B English,B French\nratio,B English {v},B French {v}\n"}}));
+    Game a(ap.package);
+    a.Localization().SetLanguage("km-KH-u-nu-latn");
+    auto b = std::make_unique<Game>(bpkg.package);
+    if (!a.LoadStartupScene() || !b->LoadStartupScene()) { CHECK(false); return; }
+    ScriptComponent script;
+    script.script.guid = id;
+    a.GetWorld().CreateEntity(IdComponent{NewEntityGuid()}, script);
+    a.BeginPlay();
+    CHECK(a.ScriptErrors().empty());
+    CHECK(a.Localization().Text("play") == "A French" && a.Settings().Get().language == "fr");
+    CHECK(b->Localization().Text("play") == "B English" && b->Settings().Get().language == "en");
+    b.reset();
+    a.Tick(1.0f / 60.0f);
+    CHECK(a.ScriptErrors().empty());
+}
+#endif
 
 #if AETHER_TEST_HAS_SCRIPTING
 AETHER_TEST(LocRuntime_LuauTable) {

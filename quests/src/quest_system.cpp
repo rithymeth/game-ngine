@@ -1,6 +1,7 @@
 #include "aether/quests/quest_system.h"
 
 #include "aether/ecs/component.h"
+#include "aether/loc/localization.h"
 #include "aether/loc/localize.h"
 #include "aether/quests/quest_library.h" // registers the Blueprint library wherever the system is linked
 
@@ -85,14 +86,17 @@ std::string QuestSystem::Title(const std::string& quest) const {
     const QuestDef* def = quests_.Find(quest);
     if (def == nullptr) return {};
     const std::string fallback = def->title.empty() ? def->name : def->title;
-    return def->title_key.empty() ? fallback : loc::Localize::GetText(def->title_key, fallback);
+    if (def->title_key.empty()) return fallback;
+    return localization_ ? localization_->Text(def->title_key, fallback) : loc::Localize::GetText(def->title_key, fallback);
 }
 
 std::string QuestSystem::ObjectiveText(const std::string& quest, const std::string& objective) const {
     const QuestDef* def = quests_.Find(quest);
     if (def == nullptr) return {};
     for (const Objective& o : def->objectives) {
-        if (o.id == objective) return o.text_key.empty() ? o.text : loc::Localize::GetText(o.text_key, o.text);
+        if (o.id != objective) continue;
+        if (o.text_key.empty()) return o.text;
+        return localization_ ? localization_->Text(o.text_key, o.text) : loc::Localize::GetText(o.text_key, o.text);
     }
     return {};
 }

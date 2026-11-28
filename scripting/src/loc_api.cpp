@@ -17,10 +17,17 @@ bool NeedString(NativeCall& c, usize i, const char* what) {
     return false;
 }
 
-} // namespace
-
-void InstallLocApi(LuauHost& host) {
-    const auto def = [&](const char* name, NativeFunction fn) { host.RegisterNative("Localization", name, std::move(fn)); };
+void Install(LuauHost& host, loc::Localization* localization, bool bound) {
+    const auto def = [&](const char* name, NativeFunction fn) {
+        if (!bound) {
+            host.RegisterNative("Localization", name, std::move(fn));
+            return;
+        }
+        host.RegisterNative("Localization", name, [localization, fn = std::move(fn)](NativeCall& c) {
+            loc::LocalizationScope scope(localization);
+            fn(c);
+        });
+    };
 
     def("GetText", [](NativeCall& c) {
         if (!NeedString(c, 0, "the key")) return;
@@ -33,7 +40,7 @@ void InstallLocApi(LuauHost& host) {
             if (v == std::floor(v) && std::fabs(v) < 2147483647.0) {
                 c.Return(Localize::FormatInt(c.String(0), c.String(1), c.String(2), static_cast<i32>(v)));
             } else {
-                loc::Localization* l = loc::Localization::Active();
+                const loc::Localization* l = loc::LocalizationScope::Current();
                 loc::FormatArgs args{{c.String(2), v}};
                 c.Return(l ? l->Text(c.String(0), c.String(1), &args) : loc::Format(c.String(1).empty() ? c.String(0) : c.String(1), "en", args));
             }
@@ -51,5 +58,10 @@ void InstallLocApi(LuauHost& host) {
     });
     def("GetLanguage", [](NativeCall& c) { c.Return(Localize::GetLanguage()); });
 }
+
+} // namespace
+
+void InstallLocApi(LuauHost& host) { Install(host, nullptr, false); }
+void InstallLocApi(LuauHost& host, loc::Localization* localization) { Install(host, localization, true); }
 
 } // namespace aether::script

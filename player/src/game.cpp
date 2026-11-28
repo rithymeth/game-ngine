@@ -21,6 +21,7 @@
 #include "aether/script/inventory_api.h"
 #endif
 #endif
+#include "aether/loc/localize.h"
 #include "aether/loc/localized_path.h"
 #if AETHER_KIT_QUESTS
 #include "aether/quests/quest_library.h"
@@ -35,6 +36,7 @@
 #include "aether/scene/serialization.h"
 #if AETHER_GAME_SCRIPTING
 #include "aether/script/gameplay_api.h"
+#include "aether/script/loc_api.h"
 #include "aether/script/save_api.h"
 #endif
 #include "aether/sprite2d/components.h"
@@ -362,9 +364,9 @@ Game::Game(GamePackage& package)
 Game::~Game() {
     if (platform_lifecycle_ && platform_listener_ != 0) platform_lifecycle_->Unsubscribe(platform_listener_);
     EndPlay();
-    localization_.reset();
     saves_.reset(); // drains queued saves; its world context points into what's below
     runtime_.reset(); // scripts and Blueprints before the world, lifecycle and input they use
+    localization_.reset(); // the scene runtime can reference it
     physics2d_.reset();
     physics_.reset(); // its bodies before the world they belong to
     while (!modules_.empty()) {
@@ -916,6 +918,7 @@ void Game::StartRuntime() {
         ](const reflect::FunctionInfo& function, std::span<reflect::Any> args, reflect::Any* result) {
             gas::GameplayLibraryScope scope(*attrs, *effects, *abilities);
             save::SaveGamesScope save_scope(Saves());
+            loc::LocalizationScope localization_scope(localization_.get());
             audio::AudioLibraryScope audio_scope(audio_system);
 #if AETHER_KIT_QUESTS
             quest::QuestLibraryScope quest_scope(quests);
@@ -1060,6 +1063,7 @@ void Game::StartRuntime() {
         }, false);
     runtime_->scripts->BindAudioSystem(runtime_->audio.get());
     script::InstallSaveApi(runtime_->host, [this] { return Saves(); });
+    script::InstallLocApi(runtime_->host, localization_.get());
     runtime_->scripts->Register(*lifecycle_);
     runtime_->scripts->BindInput(&input_);
     runtime_->scripts->BindInputState(&input_state_);

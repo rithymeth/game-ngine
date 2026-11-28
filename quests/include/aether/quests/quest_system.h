@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+namespace aether::loc { class Localization; }
+
 namespace aether::quest {
 
 // Registers the quest log component with the ECS (idempotent).
@@ -35,7 +37,7 @@ struct QuestEvent {
 // completes: reward effects are applied through the EffectSystem and the Completed event carries
 // the reward items. Count and tag objectives clamp at `required`; a negative amount takes progress
 // back while the objective is not yet done; a flag is done at once. Deterministic and event-driven (no Update).
-// The Blueprint library acts on the active system.
+// The Blueprint library uses the calling game's system or the standalone active system.
 class QuestSystem {
 public:
     // `effects` may be null: reward effects are then skipped.
@@ -46,6 +48,9 @@ public:
 
     static QuestSystem* Active();
     void MakeActive();
+    // The localization service must outlive this system. Standalone callers
+    // that do not bind one still use the active locale.
+    void BindLocalization(const loc::Localization* localization) { localization_ = localization; }
 
     // A completed quest can't be started again; an abandoned or failed one can (it starts over).
     Result Start(Entity entity, const std::string& quest);
@@ -77,6 +82,7 @@ private:
     World& world_;
     gas::EffectSystem* effects_;
     const QuestLibrary& quests_;
+    const loc::Localization* localization_ = nullptr;
     std::vector<QuestEvent> events_;
 };
 
