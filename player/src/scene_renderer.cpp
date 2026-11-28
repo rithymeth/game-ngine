@@ -1270,9 +1270,18 @@ struct SceneRenderer::Impl {
     std::unique_ptr<JobSystem> skin_jobs;
     bool legacy_hud = false; // the AETHER-01 HUD, drawn when the game has no UI of its own
     SampledTextureHandle white_texture;
-    SampledTextureHandle font_texture_handle;
-    bool hud_atlas_upload_failed = false;
-    std::unique_ptr<ui::SdfFont> hud_font;
+    struct HudAtlas {
+        std::unique_ptr<ui::SdfFont> font;
+        SampledTextureHandle texture;
+        bool upload_failed = false;
+    };
+    // Draw-list-only IDs, resolved into RHI handles before submission. A
+    // face keeps its identity even when its atlas gets a new texture.
+    static constexpr u32 kFirstHudAtlasId = 0xFFFFFFFEu;
+    static constexpr std::array<const char*, 2> kHudFacePaths = {
+        "fonts/Roboto-Medium.ttf", "Fonts/NotoSansKhmer-Regular.ttf"};
+    std::array<HudAtlas, kHudFacePaths.size()> hud_atlases;
+    std::unique_ptr<ui::FallbackFont> hud_font;
     std::unordered_map<std::string, Model> models;
     std::unordered_map<std::string, sprite2d::SpriteAtlas> sprite_atlases;
     std::unordered_map<std::string, sprite2d::Tileset> sprite_tilesets;
@@ -1364,7 +1373,7 @@ struct SceneRenderer::Impl {
         for (BufferHandle& buffer : light_buffers) free_buffer(buffer);
         for (BufferHandle& buffer : motion_position_buffers) free_buffer(buffer);
         for (auto& [path, texture] : textures) free_texture(texture);
-        free_texture(font_texture_handle);
+        for (HudAtlas& atlas : hud_atlases) free_texture(atlas.texture);
         free_texture(white_texture);
         if (reflection_texture.IsValid()) device.DestroyTexture(reflection_texture);
         for (PipelineHandle* handle : {&pipeline, &transparent_pipeline, &culled_pipeline, &transparent_culled_pipeline, &hud_pipeline, &reflection_pipeline}) {
@@ -1536,28 +1545,28 @@ struct SceneRenderer::Impl {
         hud_desc.enable_blending = true;
         hud_pipeline = device.CreatePipeline(hud_desc, swap_chain);
 
-        std::vector<u8> font_bytes;
-        // Projects are not required to carry the legacy AETHER-01 Roboto
-        // payload. Prefer it when present, then use a Khmer-capable project
-        // font so a localized game doesn't start with an invisible UI.
-        std::string hud_font_path = "fonts/Roboto-Medium.ttf";
-        if (!package.ReadContent(hud_font_path, font_bytes)) {
-            hud_font_path = "Fonts/NotoSansKhmer-Regular.ttf";
-            (void)package.ReadContent(hud_font_path, font_bytes);
-        }
-        if (!font_bytes.empty()) {
+        std::vector<const ui::Font*> faces;
+        for (u32 i = 0; i < hud_atlases.size(); ++i) {
+            std::vector<u8> font_bytes;
+            if (!package.ReadContent(kHudFacePaths[i], font_bytes)) continue;
             std::string error;
-            hud_font = ui::SdfFont::FromMemory(std::move(font_bytes), {}, &error);
-            if (hud_font) {
-                // Keep the common alphabet warm. Other glyphs are rasterized
-                // on demand, including localized strings and player input.
-                for (u32 cp = 32; cp <= 126; ++cp) (void)hud_font->GlyphOf(cp, 48);
-            } else {
-                AETHER_LOG_WARN("PlayerRenderer", "Couldn't load UI font '%s': %s", hud_font_path.c_str(), error.c_str());
+            HudAtlas& atlas = hud_atlases[i];
+            atlas.font = ui::SdfFont::FromMemory(std::move(font_bytes), {}, &error);
+            if (!atlas.font) {
+                AETHER_LOG_WARN("PlayerRenderer", "Couldn't load UI font '%s': %s", kHudFacePaths[i], error.c_str());
+                continue; // An invalid preferred face must not block the next one.
             }
+            atlas.font->SetTexture(kFirstHudAtlasId + i);
+            faces.push_back(atlas.font.get());
+        }
+        if (!faces.empty()) {
+            // Keep the first face's line metrics and fall back per codepoint.
+            hud_font = std::make_unique<ui::FallbackFont>(std::move(faces));
+            for (u32 cp = 32; cp <= 126; ++cp) (void)hud_font->GlyphOf(cp, 48);
+        } else if (legacy_hud) {
+            AETHER_LOG_WARN("PlayerRenderer", "Cooked package has no usable Roboto or Khmer font; HUD text is unavailable");
         } else {
-            if (legacy_hud) AETHER_LOG_WARN("PlayerRenderer", "Cooked package has no Roboto or Khmer fallback font; HUD text is unavailable");
-            else AETHER_LOG_INFO("PlayerRenderer", "Cooked package has no Roboto or Khmer fallback font; UI text is unavailable");
+            AETHER_LOG_INFO("PlayerRenderer", "Cooked package has no usable Roboto or Khmer font; UI text is unavailable");
         }
     }
 
@@ -1599,26 +1608,27 @@ struct SceneRenderer::Impl {
         return items;
     }
 
-    bool UploadHudAtlas() {
-        if (font_texture_handle.IsValid() && !hud_font->Dirty()) return true;
-        const auto& atlas = hud_font->AtlasPixels();
-        std::vector<u8> rgba(atlas.size() * 4, 255);
-        for (usize i = 0; i < atlas.size(); ++i) {
-            rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = atlas[i];
+    bool UploadHudAtlas(u32 i) {
+        HudAtlas& atlas = hud_atlases[i];
+        if (atlas.texture.IsValid() && !atlas.font->Dirty()) return true;
+        const auto& pixels = atlas.font->AtlasPixels();
+        std::vector<u8> rgba(pixels.size() * 4, 255);
+        for (usize pixel = 0; pixel < pixels.size(); ++pixel) {
+            rgba[pixel * 4] = rgba[pixel * 4 + 1] = rgba[pixel * 4 + 2] = pixels[pixel];
         }
         const SampledTextureHandle texture = device.CreateTexture(
-            static_cast<u32>(hud_font->AtlasWidth()), static_cast<u32>(hud_font->AtlasHeight()), rgba.data());
+            static_cast<u32>(atlas.font->AtlasWidth()), static_cast<u32>(atlas.font->AtlasHeight()), rgba.data());
         if (!texture.IsValid()) {
-            if (!hud_atlas_upload_failed) AETHER_LOG_WARN("PlayerRenderer", "Couldn't upload the HUD font atlas; retrying");
-            hud_atlas_upload_failed = true;
+            if (!atlas.upload_failed)
+                AETHER_LOG_WARN("PlayerRenderer", "Couldn't upload HUD font atlas '%s'; retrying", kHudFacePaths[i]);
+            atlas.upload_failed = true;
             return false;
         }
-        if (font_texture_handle.IsValid()) device.DestroyTexture(font_texture_handle); // retire after in-flight frames
+        if (atlas.texture.IsValid()) device.DestroyTexture(atlas.texture); // retire after in-flight frames
         else ++sampled_texture_count;
-        font_texture_handle = texture;
-        hud_font->SetTexture(texture.index);
-        hud_font->ClearDirty();
-        hud_atlas_upload_failed = false;
+        atlas.texture = texture;
+        atlas.font->ClearDirty();
+        atlas.upload_failed = false;
         return true;
     }
 
@@ -1627,24 +1637,39 @@ struct SceneRenderer::Impl {
         const f32 width = static_cast<f32>(swap_chain.Width()), height = static_cast<f32>(swap_chain.Height());
         if (width <= 0 || height <= 0) return {};
 
-        const u32 previous_texture = hud_font->Texture();
+        const auto atlas_heights = [&] {
+            std::array<i32, kHudFacePaths.size()> heights{};
+            for (u32 i = 0; i < hud_atlases.size(); ++i) {
+                if (hud_atlases[i].font) heights[i] = hud_atlases[i].font->AtlasHeight();
+            }
+            return heights;
+        };
         ui::DrawList list;
         for (;;) {
-            const i32 atlas_height = hud_font->AtlasHeight();
+            const auto before = atlas_heights();
             list = BuildHud(game, width, height);
-            // A widget or subtitle can grow the atlas after earlier quads
-            // were painted. Their normalized UVs must use the final height.
-            if (hud_font->AtlasHeight() == atlas_height) break;
+            // Any face can grow after earlier quads were painted. Repaint
+            // using the final texture dimensions of all faces.
+            if (before == atlas_heights()) break;
         }
 
-        if (list.quads.empty()) return list;
-        const bool uploaded = UploadHudAtlas();
-        const auto uses_atlas = [&](const ui::DrawQuad& quad) {
-            return quad.sdf_range > 0.0f && quad.texture == previous_texture;
+        const auto is_hud_glyph = [](const ui::DrawQuad& quad) {
+            return quad.sdf_range > 0.0f && quad.texture >= kFirstHudAtlasId;
         };
-        if (!uploaded) std::erase_if(list.quads, uses_atlas); // no stale UVs or pixels; try again next frame
+        std::array<bool, kHudFacePaths.size()> needed{}, uploaded{};
+        for (const ui::DrawQuad& quad : list.quads) {
+            if (is_hud_glyph(quad)) needed[quad.texture - kFirstHudAtlasId] = true;
+        }
+        for (u32 i = 0; i < hud_atlases.size(); ++i) {
+            if (needed[i]) uploaded[i] = UploadHudAtlas(i);
+        }
+        // An upload failure suppresses only that face. Other glyphs and
+        // images can still be submitted, and the dirty atlas is retried.
+        std::erase_if(list.quads, [&](const ui::DrawQuad& quad) {
+            return is_hud_glyph(quad) && !uploaded[quad.texture - kFirstHudAtlasId];
+        });
         for (ui::DrawQuad& quad : list.quads) {
-            if (uses_atlas(quad)) quad.texture = hud_font->Texture();
+            if (is_hud_glyph(quad)) quad.texture = hud_atlases[quad.texture - kFirstHudAtlasId].texture.index;
             else if (quad.sdf_range <= 0.0f && quad.texture != 0) {
                 // Viewport image quads carry a game image id, not an RHI handle.
                 SampledTextureHandle texture;
