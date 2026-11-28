@@ -40,6 +40,22 @@ the project is moved to another platform. The same applies to content-relative
 `always_cook` entries and `--always` arguments. Keep a trailing separator
 when naming a folder, so the cooker includes its contents.
 
+### Ship localized HUD images
+
+Author the widget with the base image, such as `UI/logo.png`. Put the regional
+art alongside it, for example `Content/UI/logo.km-KH.png`. Add the exact
+variant path `UI/logo.km-KH.png` to the project's `always_cook` list along
+with any base assets not already referenced. Equivalently, add
+`--always UI/logo.km-KH.png` when packaging from the command line. The base
+asset and a matching language column in an `.astrings` file do not make the
+variant reachable by themselves.
+
+Verify the variant is listed in `Paks/CookManifest.json`, then launch the
+Shipping build and switch from English to Khmer and back without restarting.
+The widget should show the localized art while Khmer is selected; if no
+variant matches, it shows the base image. The headless smoke check does not
+verify this visual change.
+
 The smoke run starts the game from its own empty scratch folder outside the
 package, then removes only that folder. Relative output paths work, and
 parallel builds do not share smoke state. What `verify-package` checked is

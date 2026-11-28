@@ -1,4 +1,5 @@
 #include "aether/assets/asset_guid.h"
+#include "aether/assets/png_writer.h"
 #include "aether/blueprint/system.h"
 #include "aether/cook/cooker.h"
 #include "aether/loc/localization.h"
@@ -402,4 +403,57 @@ AETHER_TEST(LocAssets_PackageResolvesTheVariantAndFallsBack) {
     bool warned = false;
     for (const std::string& w : game.Warnings()) warned = warned || w.find("orphan.de.png") != std::string::npos;
     CHECK(warned);
+}
+
+AETHER_TEST(LocAssets_ShippingVariantIsAnExplicitCookRoot) {
+    const auto dir = TestDir("shipping_variant");
+    ProjectPaths paths;
+    std::string error;
+    if (!CreateProject(dir, "LocalizedArt", &paths, &error)) { CHECK(false); return; }
+    stdfs::create_directories(paths.content / "UI");
+    stdfs::create_directories(paths.content / "Text");
+    stdfs::create_directories(paths.content / "Scenes");
+    std::ofstream(paths.content / "Scenes/Main.ascene") << R"({"$type":"Scene","$version":1,"entities":[]})";
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Scenes/Main.ascene";
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+    const auto png = assets::EncodePngRgba8(4, 4, std::vector<u8>(4 * 4 * 4, 255));
+    CHECK(!png.empty());
+    for (const char* name : {"UI/logo.png", "UI/logo.km-KH.png", "UI/logo.alt.png", "UI/unused.km-KH.png"}) {
+        std::ofstream out(paths.content / name, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        CHECK(out.good());
+    }
+    std::ofstream(paths.content / "Text/ui.astrings") << "key,en,km-KH\nlogo,English logo,Khmer logo\n";
+
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    options.strip_source_textures = true;
+    options.always_cook = {"UI/logo.png"};
+    options.output_dir = dir / "WithoutVariant";
+    const auto missing = cook::Cook(options);
+    if (!missing.ok) { CHECK(false); return; }
+    GamePackage first;
+    if (!first.Mount(missing.pak_file.string()) || !first.LoadManifest()) { CHECK(false); return; }
+    CHECK(first.FindAsset("Text/ui.astrings") != nullptr && first.FindAsset("UI/logo.png") != nullptr);
+    CHECK(first.FindAsset("UI/logo.km-KH.png") == nullptr);
+    CHECK(first.LocalizedPath("UI/logo.png", "km-KH-u-nu-latn") == "UI/logo.png");
+
+    // Include the exact path, not a whole directory of artwork.
+    options.always_cook.push_back("UI/logo.km-KH.png");
+    options.output_dir = dir / "WithVariant";
+    const auto included = cook::Cook(options);
+    if (!included.ok) { CHECK(false); return; }
+    GamePackage second;
+    if (!second.Mount(included.pak_file.string()) || !second.LoadManifest()) { CHECK(false); return; }
+    const auto* variant = second.FindAsset("UI/logo.km-KH.png");
+    CHECK(variant != nullptr && !variant->cooked.empty());
+    CHECK(second.LocalizedPath("UI/logo.png", "km-KH-u-nu-latn") == "UI/logo.km-KH.png");
+    CHECK(second.LocalizedPath("UI/logo.png", "fr") == "UI/logo.png");
+    CHECK(second.FindAsset("UI/logo.alt.png") == nullptr && second.FindAsset("UI/unused.km-KH.png") == nullptr);
+    std::vector<u8> pixels;
+    CHECK(!second.ReadContent("UI/logo.km-KH.png", pixels));
 }
