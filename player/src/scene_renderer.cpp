@@ -1271,6 +1271,7 @@ struct SceneRenderer::Impl {
     bool legacy_hud = false; // the AETHER-01 HUD, drawn when the game has no UI of its own
     SampledTextureHandle white_texture;
     SampledTextureHandle font_texture_handle;
+    bool hud_atlas_upload_failed = false;
     std::unique_ptr<ui::SdfFont> hud_font;
     std::unordered_map<std::string, Model> models;
     std::unordered_map<std::string, sprite2d::SpriteAtlas> sprite_atlases;
@@ -1548,30 +1549,9 @@ struct SceneRenderer::Impl {
             std::string error;
             hud_font = ui::SdfFont::FromMemory(std::move(font_bytes), {}, &error);
             if (hud_font) {
-                // The font atlas is uploaded once here, so preload the compact
-                // shared Latin UI alphabet and Evervale's Khmer title strings.
-                // Projects may still supply Roboto for the legacy HUD; the
-                // fallback Noto font makes the localization path usable.
-                hud_font->Prewarm(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
-                hud_font->Prewarm("អេវើវេលការចាប់ផ្តើមថ្មីនៅជ្រលងភ្នំដ៏រស់រវើកចាប់ផ្តើមដំណើរបន្តភាសាអង់គ្លេសខ្មែរកសិដ្ឋានរបស់អ្នកល្បឿនរឿងរ៉ាវ");
-                const auto& atlas = hud_font->AtlasPixels();
-                std::vector<u8> rgba(atlas.size() * 4);
-                for (usize i = 0; i < atlas.size(); ++i) {
-                    rgba[i * 4] = atlas[i];
-                    rgba[i * 4 + 1] = atlas[i];
-                    rgba[i * 4 + 2] = atlas[i];
-                    rgba[i * 4 + 3] = 255;
-                }
-                const SampledTextureHandle font_texture = device.CreateTexture(
-                    static_cast<u32>(hud_font->AtlasWidth()), static_cast<u32>(hud_font->AtlasHeight()), rgba.data());
-                if (font_texture.IsValid()) {
-                    ++sampled_texture_count;
-                    font_texture_handle = font_texture;
-                    hud_font->SetTexture(font_texture.index);
-                } else {
-                    AETHER_LOG_WARN("PlayerRenderer", "Couldn't upload the AETHER-01 HUD font atlas");
-                    hud_font.reset();
-                }
+                // Keep the common alphabet warm. Other glyphs are rasterized
+                // on demand, including localized strings and player input.
+                for (u32 cp = 32; cp <= 126; ++cp) (void)hud_font->GlyphOf(cp, 48);
             } else {
                 AETHER_LOG_WARN("PlayerRenderer", "Couldn't load UI font '%s': %s", hud_font_path.c_str(), error.c_str());
             }
@@ -1619,33 +1599,75 @@ struct SceneRenderer::Impl {
         return items;
     }
 
-    void DrawHud(Game& game, ICommandList& commands) {
-        if (!hud_font) return;
-        const World& world = game.GetWorld();
-        const f32 width = static_cast<f32>(swap_chain.Width());
-        const f32 height = static_cast<f32>(swap_chain.Height());
-        if (width <= 0 || height <= 0) return;
+    bool UploadHudAtlas() {
+        if (font_texture_handle.IsValid() && !hud_font->Dirty()) return true;
+        const auto& atlas = hud_font->AtlasPixels();
+        std::vector<u8> rgba(atlas.size() * 4, 255);
+        for (usize i = 0; i < atlas.size(); ++i) {
+            rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = atlas[i];
+        }
+        const SampledTextureHandle texture = device.CreateTexture(
+            static_cast<u32>(hud_font->AtlasWidth()), static_cast<u32>(hud_font->AtlasHeight()), rgba.data());
+        if (!texture.IsValid()) {
+            if (!hud_atlas_upload_failed) AETHER_LOG_WARN("PlayerRenderer", "Couldn't upload the HUD font atlas; retrying");
+            hud_atlas_upload_failed = true;
+            return false;
+        }
+        if (font_texture_handle.IsValid()) device.DestroyTexture(font_texture_handle); // retire after in-flight frames
+        else ++sampled_texture_count;
+        font_texture_handle = texture;
+        hud_font->SetTexture(texture.index);
+        hud_font->ClearDirty();
+        hud_atlas_upload_failed = false;
+        return true;
+    }
 
-        // A game with its own UI (WidgetComponent layouts) shows that, not the built-in HUD, which belongs to AETHER-01.
+    ui::DrawList PrepareHud(Game& game) {
+        if (!hud_font) return {};
+        const f32 width = static_cast<f32>(swap_chain.Width()), height = static_cast<f32>(swap_chain.Height());
+        if (width <= 0 || height <= 0) return {};
+
+        const u32 previous_texture = hud_font->Texture();
+        ui::DrawList list;
+        for (;;) {
+            const i32 atlas_height = hud_font->AtlasHeight();
+            list = BuildHud(game, width, height);
+            // A widget or subtitle can grow the atlas after earlier quads
+            // were painted. Their normalized UVs must use the final height.
+            if (hud_font->AtlasHeight() == atlas_height) break;
+        }
+
+        if (list.quads.empty()) return list;
+        const bool uploaded = UploadHudAtlas();
+        const auto uses_atlas = [&](const ui::DrawQuad& quad) {
+            return quad.sdf_range > 0.0f && quad.texture == previous_texture;
+        };
+        if (!uploaded) std::erase_if(list.quads, uses_atlas); // no stale UVs or pixels; try again next frame
+        for (ui::DrawQuad& quad : list.quads) {
+            if (uses_atlas(quad)) quad.texture = hud_font->Texture();
+            else if (quad.sdf_range <= 0.0f && quad.texture != 0) {
+                // Viewport image quads carry a game image id, not an RHI handle.
+                SampledTextureHandle texture;
+                quad.texture = LoadTexture(game.UiImagePath(quad.texture), texture) ? texture.index : 0;
+            }
+        }
+        return list;
+    }
+
+    ui::DrawList BuildHud(Game& game, f32 width, f32 height) {
+        const World& world = game.GetWorld();
+        // A game with its own UI shows that instead of the legacy AETHER-01 HUD.
         if (ui::Viewport* viewport = game.Ui(); viewport != nullptr && viewport->LayerCount() > 0) {
             viewport->SetSize({width, height});
             viewport->Layout(*hud_font);
             ui::DrawList list = viewport->Paint(*hud_font);
-            // Image quads carry the game's image id; make each a texture (text quads are distance-field ones and keep the font's).
-            for (ui::DrawQuad& quad : list.quads) {
-                if (quad.texture == 0 || quad.sdf_range > 0.0f) continue;
-                SampledTextureHandle texture;
-                quad.texture = LoadTexture(game.UiImagePath(quad.texture), texture) ? texture.index : 0; // 0: drawn as its tint
-            }
             AddSubtitle(game, list, width, height);
-            SubmitHudQuads(commands, list, width, height);
-            return;
+            return list;
         }
         if (!legacy_hud) {
             ui::DrawList list;
             AddSubtitle(game, list, width, height);
-            if (!list.quads.empty()) SubmitHudQuads(commands, list, width, height);
-            return;
+            return list;
         }
 
         const auto read_attribute = [&](Entity entity, const char* name, f32 fallback) {
@@ -1962,7 +1984,7 @@ struct SceneRenderer::Impl {
                  mx + 24, my + 344, 12, muted, 435);
         }
         AddSubtitle(game, list, width, height);
-        SubmitHudQuads(commands, list, width, height);
+        return list;
     }
 
     // The dialogue line a sequence's Subtitle track shows (Game::Subtitle, already
@@ -2667,11 +2689,14 @@ void SceneRenderer::Draw(Game& game, ICommandList& commands, u32 frame_index) {
             if (fence != 0) device.GraphicsQueueWaitOnCompute(fence);
         }
     } compute_wait{renderer.device};
-    renderer.GpuTimingBegin(commands, renderer.transform_frame + 1);
     if (game.CriticalMemoryPressureEvents() != renderer.seen_critical_pressure) {
         renderer.seen_critical_pressure = game.CriticalMemoryPressureEvents();
         renderer.TrimTextures();
     }
+    // Uploads use their own submission. Prepare the HUD before any graphics
+    // pass can bind its image descriptors.
+    const ui::DrawList hud = renderer.PrepareHud(game);
+    renderer.GpuTimingBegin(commands, renderer.transform_frame + 1);
     World& world = game.GetWorld();
     GuidIndex& guids = game.Guids();
     const f64 game_time = game.Stats().time;
@@ -3777,7 +3802,8 @@ void SceneRenderer::Draw(Game& game, ICommandList& commands, u32 frame_index) {
         renderer.post->Draw(commands, post_settings);
     }
     if (!renderer.hdr) renderer.GpuStamp(commands, 2); // one pass: the scene and the HUD end together
-    renderer.DrawHud(game, commands);
+    if (!hud.quads.empty()) renderer.SubmitHudQuads(commands, hud, static_cast<f32>(renderer.swap_chain.Width()),
+                                                    static_cast<f32>(renderer.swap_chain.Height()));
     commands.EndRenderPass();
     renderer.GpuTimingEnd(commands, renderer.transform_frame);
 }
