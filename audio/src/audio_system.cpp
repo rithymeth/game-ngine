@@ -29,19 +29,19 @@ void RegisterAudioComponents() {
 }
 
 void Audio::PlaySound2D(const std::string& cue, f32 volume_db, f32 pitch) {
-    if (auto* s = audio::AudioSystem::Active()) s->PlaySound2D(cue, volume_db, pitch);
+    if (auto* s = audio::AudioLibraryScope::Current()) s->PlaySound2D(cue, volume_db, pitch);
 }
 void Audio::PlaySoundAtLocation(const std::string& cue, const Vec3& location, f32 volume_db, f32 pitch) {
-    if (auto* s = audio::AudioSystem::Active()) s->PlaySoundAtLocation(cue, location, volume_db, pitch);
+    if (auto* s = audio::AudioLibraryScope::Current()) s->PlaySoundAtLocation(cue, location, volume_db, pitch);
 }
 void Audio::SpawnSoundAttached(const std::string& cue, const Entity& target, const Vec3& offset, f32 volume_db) {
-    if (auto* s = audio::AudioSystem::Active()) s->SpawnSoundAttached(cue, target, offset, volume_db);
+    if (auto* s = audio::AudioLibraryScope::Current()) s->SpawnSoundAttached(cue, target, offset, volume_db);
 }
 void Audio::SetBusVolume(const std::string& bus, f32 volume_db, f32 fade_seconds) {
-    if (auto* s = audio::AudioSystem::Active()) s->SetBusVolume(bus, volume_db, fade_seconds);
+    if (auto* s = audio::AudioLibraryScope::Current()) s->SetBusVolume(bus, volume_db, fade_seconds);
 }
 void Audio::StopAllSounds() {
-    if (auto* s = audio::AudioSystem::Active()) s->StopAll();
+    if (auto* s = audio::AudioLibraryScope::Current()) s->StopAll();
 }
 
 } // namespace aether
@@ -61,6 +61,13 @@ Vec3 Rotate(const Quaternion& q, const Vec3& v) {
 constexpr f32 kStopFade = 0.05f; // sounds whose entity goes away fade out this fast
 
 } // namespace
+
+thread_local const AudioLibraryScope* AudioLibraryScope::current_ = nullptr;
+
+AudioLibraryScope::AudioLibraryScope(AudioSystem* system) : previous_(current_), system_(system) { current_ = this; }
+AudioLibraryScope::~AudioLibraryScope() { current_ = previous_; }
+
+AudioSystem* AudioLibraryScope::Current() { return current_ ? current_->system_ : AudioSystem::Active(); }
 
 AudioSystem* AudioSystem::Active() { return g_active; }
 void AudioSystem::MakeActive() { g_active = this; }

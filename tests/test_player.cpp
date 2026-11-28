@@ -3,6 +3,7 @@
 #include "aether/sprite2d/components.h"
 #include "aether/audio/sound.h"
 #include "aether/audio/audio_system.h"
+#include "aether/blueprint/system.h"
 #include "aether/cook/cooker.h"
 #include "aether/pak/pak.h"
 #include "aether/player/game.h"
@@ -34,6 +35,8 @@
 #include "aether/reflection/serialize.h"
 #include "test_framework.h"
 #include <limits>
+#include <initializer_list>
+#include <memory>
 #include <vector>
 #include <algorithm>
 #include <functional>
@@ -135,7 +138,15 @@ Entity FindTagged(World& world, const std::string& tag) {
 } // namespace
 
 namespace {
-stdfs::path MakeAudioPak(const stdfs::path& dir, bool sequence = false, bool bound = false, bool bad_wave = false) {
+struct AudioFixtureAsset {
+    const char* path;
+    const char* importer;
+    assets::AssetGuid guid;
+    std::string content;
+};
+
+stdfs::path MakeAudioPak(const stdfs::path& dir, bool sequence = false, bool bound = false, bool bad_wave = false,
+                        std::initializer_list<AudioFixtureAsset> extra_assets = {}) {
     const EntityGuid emitter{0xA001, 0xB002};
     AudioSource source;
     source.cue = "Audio/tone.acue";
@@ -169,6 +180,10 @@ stdfs::path MakeAudioPak(const stdfs::path& dir, bool sequence = false, bool bou
     for (const auto* path : {"Scenes/start.ascene", "Audio/tone.wav", "Audio/tone.acue", "Sequences/audio.asequence"})
         manifest["assets"].push_back({{"guid", assets::ToString(assets::NewAssetGuid())}, {"path", path}, {"importer", "Test"}});
     pak::PakWriter writer;
+    for (const auto& asset : extra_assets) {
+        manifest["assets"].push_back({{"guid", assets::ToString(asset.guid)}, {"path", asset.path}, {"importer", asset.importer}});
+        CHECK(writer.Add(std::string("Content/") + asset.path, asset.content));
+    }
     CHECK(writer.Add("Manifest.json", manifest.dump()));
     CHECK(writer.Add("Content/Scenes/start.ascene", scene.dump()));
     CHECK(writer.Add("Content/Audio/tone.acue", audio::SaveCue(cue)));
@@ -296,6 +311,81 @@ AETHER_TEST(Player_CookedAudioSourceListenerSettingsAndSceneReload) {
     CHECK(game.AudioSystem()->GetMixer().BusVolume(audio::kMasterBus) == -80);
     CHECK(game.AudioSystem()->Problems().empty() && game.Warnings().empty());
 }
+
+AETHER_TEST(Player_BlueprintAudioStaysInItsOwnMixer) {
+    const auto id = assets::NewAssetGuid();
+    bp::Blueprint graph;
+    graph.graphs.emplace_back().name = "EventGraph";
+    bp::GraphBuilder build(graph.graphs.back());
+    const auto begin = build.Add("Event.BeginPlay");
+    const auto play = build.Add("Call.Native:Audio.PlaySound2D");
+    const auto volume = build.Add("Call.Native:Audio.SetBusVolume");
+    build.Connect(begin, "then", play, "exec").Connect(play, "then", volume, "exec");
+    build.Default(play, "cue", "Audio/tone.acue").Default(play, "pitch", 1.0);
+    build.Default(volume, "bus", "SFX").Default(volume, "volume_db", -9.0);
+
+    GamePackage package;
+    const auto pak = MakeAudioPak(TestDir("ScopedBlueprintAudio"), true, false, false,
+                                  {{"Blueprints/Audio.abp", "Blueprint", id, bp::BlueprintToJson(graph).dump()}});
+    if (!package.Mount(pak.string())) { CHECK(false); return; }
+    Game a(package), b(package);
+    if (!a.LoadStartupScene() || !b.LoadStartupScene()) { CHECK(false); return; }
+    bp::BlueprintInstance instance;
+    instance.blueprint.guid = id;
+    a.GetWorld().CreateEntity(IdComponent{NewEntityGuid()}, instance);
+    a.BeginPlay();
+    CHECK(a.BlueprintErrors().empty());
+    auto& mix_a = a.AudioSystem()->GetMixer();
+    auto& mix_b = b.AudioSystem()->GetMixer();
+    CHECK(a.AudioSystem()->Player().ActiveCount() == 1 && b.AudioSystem()->Player().ActiveCount() == 0);
+    CHECK(mix_a.BusVolume(mix_a.FindBus("SFX")) == -9.0f && mix_b.BusVolume(mix_b.FindBus("SFX")) == 0.0f);
+}
+
+#if AETHER_TEST_HAS_SCRIPTING
+AETHER_TEST(Player_LuauAudioStaysInItsOwnMixerAndSurvivesOtherGameClosing) {
+    const auto id = assets::NewAssetGuid();
+    const auto pak = MakeAudioPak(TestDir("ScopedLuauAudio"), true, false, false,
+                                  {{"Scripts/Audio.luau", "Script", id, R"(
+local Tone = {}
+function Tone:OnStart()
+    self.handle = Audio.Play2D("Audio/tone.acue")
+    assert(type(self.handle) == "number")
+end
+function Tone:OnUpdate()
+    if not self.stopped then
+        assert(Audio.IsPlaying(self.handle))
+        assert(Audio.Stop(self.handle))
+        assert(not Audio.IsPlaying(self.handle))
+        self.stopped = true
+    else
+        assert(Audio.PlaySound2D("Audio/tone.acue"))
+    end
+end
+return Tone
+)"}});
+    GamePackage package;
+    if (!package.Mount(pak.string())) { CHECK(false); return; }
+    Game a(package);
+    auto b = std::make_unique<Game>(package);
+    if (!a.LoadStartupScene() || !b->LoadStartupScene()) { CHECK(false); return; }
+    ScriptComponent script;
+    script.script.guid = id;
+    a.GetWorld().CreateEntity(IdComponent{NewEntityGuid()}, script);
+    const auto b_handle = b->AudioSystem()->PlaySound2D("Audio/tone.acue");
+    CHECK(b_handle != 0);
+    a.BeginPlay();
+    // Both mixers allocate the same first handle, but they are unrelated voices.
+    CHECK(a.AudioSystem()->Player().IsPlaying(b_handle));
+    CHECK(b->AudioSystem()->Player().IsPlaying(b_handle) && b->AudioSystem()->Player().ActiveCount() == 1);
+    a.Tick(1.0f / 60.0f);
+    CHECK(!a.AudioSystem()->Player().IsPlaying(b_handle));
+    CHECK(b->AudioSystem()->Player().IsPlaying(b_handle));
+    b.reset();
+    a.Tick(1.0f / 60.0f);
+    CHECK(a.AudioSystem()->Player().ActiveCount() == 1);
+    CHECK(a.ScriptErrors().empty());
+}
+#endif
 
 AETHER_TEST(Player_SequenceAudioFadeInAndFadeOutBoundAndUnbound) {
     for (bool bound : {false, true}) {
