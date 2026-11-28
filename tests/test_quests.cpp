@@ -3,6 +3,7 @@
 #ifdef AETHER_TEST_HAS_QUESTS
 
 #include "aether/assets/asset_guid.h"
+#include "aether/blueprint/system.h"
 #include "aether/ecs/world.h"
 #include "aether/loc/localization.h"
 #include "aether/pak/pak.h"
@@ -24,6 +25,7 @@
 #include <cmath>
 #include <filesystem>
 #include <limits>
+#include <memory>
 
 // Phase 30 step 7c (§30.10): quest definitions, the log, progress and rewards, and the faces.
 
@@ -339,7 +341,8 @@ nlohmann::json AssetEntry(const char* path, const char* importer, const assets::
     return {{"guid", assets::ToString(guid)}, {"path", path}, {"importer", importer}};
 }
 
-std::filesystem::path MakePackage(const char* dir_name, const assets::AssetGuid& script_guid, const std::string& script, bool with_items) {
+std::filesystem::path MakePackage(const char* dir_name, const assets::AssetGuid& script_guid, const std::string& script, bool with_items,
+                                  assets::AssetGuid blueprint_guid = {}, const bp::Blueprint* blueprint = nullptr) {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / dir_name;
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
@@ -352,6 +355,7 @@ std::filesystem::path MakePackage(const char* dir_name, const assets::AssetGuid&
         assets_json.push_back(AssetEntry("Items/gold.aitem", "ItemDefinition", assets::NewAssetGuid()));
     }
     if (!script.empty()) assets_json.push_back(AssetEntry("Scripts/Hero.luau", "Script", script_guid));
+    if (blueprint) assets_json.push_back(AssetEntry("Blueprints/Hero.abp", "Blueprint", blueprint_guid));
     const nlohmann::json manifest = {{"$type", "CookManifest"}, {"$version", 1}, {"project", "Demo"}, {"configuration", "Development"},
                                      {"startup_scene", "Scenes/start.ascene"}, {"fixed_timestep_hz", 60.0}, {"gravity", {0.0, -9.81, 0.0}},
                                      {"layers", {"Default"}}, {"collision_matrix", nlohmann::json::array()}, {"assets", assets_json}, {"files", nlohmann::json::array()}};
@@ -368,6 +372,7 @@ std::filesystem::path MakePackage(const char* dir_name, const assets::AssetGuid&
         writer.Add("Content/Items/gold.aitem", nlohmann::json{{"name", "Gold"}, {"max_stack", 100}}.dump());
     }
     if (!script.empty()) writer.Add("Content/Scripts/Hero.luau", script);
+    if (blueprint) writer.Add("Content/Blueprints/Hero.abp", bp::BlueprintToJson(*blueprint).dump());
     const std::filesystem::path file = dir / "Game.apak";
     std::string error;
     AETHER_CHECK(writer.Write(file.string(), &error));
@@ -412,6 +417,101 @@ AETHER_TEST(Quests_PlayerLoadsAssetsAndRunsTheSystem) {
     CHECK(sys->IsCompleted(e, "Pelts") && Near(attrs->Get(e, "Health"), 30));
 #endif
 }
+
+namespace {
+
+Entity SpawnQuestOwner(player::Game& game) {
+    gas::AttributeSet attrs;
+    attrs.Define("Health", 10, 0, 100);
+    return game.GetWorld().CreateEntity(IdComponent{NewEntityGuid()}, attrs);
+}
+
+f32 QuestOwnerHealth(player::Game& game, Entity owner) {
+    const auto* attrs = game.GetWorld().GetComponent<gas::AttributeSet>(owner);
+    return attrs ? attrs->Get("Health") : 0;
+}
+
+} // namespace
+
+AETHER_TEST(Quests_PlayerBlueprintRewardStaysInTheCallingWorld) {
+    const auto id = assets::NewAssetGuid();
+    bp::Blueprint blueprint;
+    blueprint.graphs.emplace_back().name = "EventGraph";
+    bp::GraphBuilder graph(blueprint.graphs.back());
+    const auto begin = graph.Add("Event.BeginPlay");
+    const auto self = graph.Add("Entity.Self");
+    const auto start = graph.Add("Call.Native:Quests.StartQuest");
+    const auto progress = graph.Add("Call.Native:Quests.ProgressQuest");
+    graph.Connect(begin, "then", start, "exec").Connect(start, "then", progress, "exec");
+    graph.Connect(self, "self", start, "owner").Connect(self, "self", progress, "owner");
+    graph.Default(start, "quest", "Pelts").Default(progress, "quest", "Pelts").Default(progress, "objective", "collect").Default(progress, "amount", 2);
+
+    const auto file = MakePackage("aether_quests_two_blueprint_worlds", {}, "", true, id, &blueprint);
+    player::GamePackage package;
+    std::string error;
+    if (!package.Mount(file.string(), 0, &error) || !package.LoadManifest(&error)) { CHECK(false); return; }
+    player::Game a(package), b(package);
+    if (!a.LoadStartupScene(&error)) { CHECK(false); return; }
+    auto* qa = QuestSystem::Active();
+    if (!b.LoadStartupScene(&error)) { CHECK(false); return; }
+    auto* qb = QuestSystem::Active();
+    if (!qa || !qb || qa == qb) { CHECK(false); return; }
+    const Entity ea = SpawnQuestOwner(a), eb = SpawnQuestOwner(b);
+    CHECK(ea == eb);
+    bp::BlueprintInstance instance;
+    instance.blueprint.guid = id;
+    a.GetWorld().AddComponent(ea, instance);
+    a.BeginPlay();
+    b.BeginPlay();
+    CHECK(a.BlueprintErrors().empty());
+    CHECK(qa->IsCompleted(ea, "Pelts") && qb->State(eb, "Pelts") == kInactive);
+    a.Tick(1.0f / 60.0f);
+    b.Tick(1.0f / 60.0f);
+    CHECK(Near(QuestOwnerHealth(a, ea), 30) && Near(QuestOwnerHealth(b, eb), 10));
+}
+
+#if AETHER_TEST_HAS_SCRIPTING
+AETHER_TEST(Quests_PlayerLuauProgressStaysLocalAfterAnotherGameCloses) {
+    const auto id = assets::NewAssetGuid();
+    const auto file = MakePackage("aether_quests_two_luau_worlds", id, R"(
+local Hero = {}
+function Hero:OnStart()
+    assert(Quests.Start(self.entity, "Pelts"))
+    assert(Quests.Notify(self.entity, "count", "Pelt", 1) == 1)
+end
+function Hero:OnUpdate()
+    assert(Quests.GetState(self.entity, "Pelts") == "active")
+    assert(Quests.GetProgress(self.entity, "Pelts", "collect") == 1)
+    assert(Quests.Progress(self.entity, "Pelts", "collect", 1))
+    assert(Quests.IsCompleted(self.entity, "Pelts"))
+end
+return Hero
+)", true);
+    player::GamePackage package;
+    std::string error;
+    if (!package.Mount(file.string(), 0, &error) || !package.LoadManifest(&error)) { CHECK(false); return; }
+    player::Game a(package);
+    auto b = std::make_unique<player::Game>(package);
+    if (!a.LoadStartupScene(&error)) { CHECK(false); return; }
+    auto* qa = QuestSystem::Active();
+    if (!b->LoadStartupScene(&error)) { CHECK(false); return; }
+    auto* qb = QuestSystem::Active();
+    if (!qa || !qb || qa == qb) { CHECK(false); return; }
+    const Entity ea = SpawnQuestOwner(a), eb = SpawnQuestOwner(*b);
+    CHECK(ea == eb);
+    ScriptComponent script;
+    script.script.guid = id;
+    a.GetWorld().AddComponent(ea, script);
+    a.BeginPlay();
+    CHECK(a.ScriptErrors().empty());
+    CHECK(qa->GetProgress(ea, "Pelts", "collect") == 1 && qb->State(eb, "Pelts") == kInactive);
+    CHECK(!qa->Events().empty() && qb->Events().empty());
+    b.reset();
+    a.Tick(1.0f / 60.0f);
+    CHECK(a.ScriptErrors().empty() && qa->IsCompleted(ea, "Pelts"));
+    CHECK(Near(QuestOwnerHealth(a, ea), 30));
+}
+#endif
 
 #if AETHER_TEST_HAS_SCRIPTING
 AETHER_TEST(Quests_ScriptsHearEventsAndUseTheTable) {

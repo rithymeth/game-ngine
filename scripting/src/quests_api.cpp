@@ -23,10 +23,17 @@ bool NeedString(NativeCall& c, usize i, const char* what) {
     return false;
 }
 
-} // namespace
-
-void InstallQuestsApi(LuauHost& host) {
-    const auto def = [&](const char* name, NativeFunction fn) { host.RegisterNative("Quests", name, std::move(fn)); };
+void Install(LuauHost& host, quest::QuestSystem* system, bool bound) {
+    const auto def = [&](const char* name, NativeFunction fn) {
+        if (!bound) {
+            host.RegisterNative("Quests", name, std::move(fn));
+            return;
+        }
+        host.RegisterNative("Quests", name, [system, fn = std::move(fn)](NativeCall& c) {
+            QuestLibraryScope scope(system);
+            fn(c);
+        });
+    };
     using QuestFn = bool (*)(const Entity&, const std::string&);
     const auto quest_fn = [&](const char* name, QuestFn fn) {
         def(name, [fn](NativeCall& c) {
@@ -55,9 +62,15 @@ void InstallQuestsApi(LuauHost& host) {
     });
 }
 
+} // namespace
+
+void InstallQuestsApi(LuauHost& host) { Install(host, nullptr, false); }
+void InstallQuestsApi(LuauHost& host, quest::QuestSystem* system) { Install(host, system, true); }
+
 #else
 
 void InstallQuestsApi(LuauHost&) {}
+void InstallQuestsApi(LuauHost&, quest::QuestSystem*) {}
 
 #endif
 
