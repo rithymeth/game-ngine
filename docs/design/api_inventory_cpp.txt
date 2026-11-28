@@ -5534,6 +5534,7 @@
   usize Size()const
   void Clear()
 [quests/include/aether/quests/quest_library.h] experimental
+  type class QuestLibraryScope
   type struct Quests
   ),AETHER_METHOD(AbandonQuest,Fn_BlueprintCallable,
   ),AETHER_METHOD(FailQuest,Fn_BlueprintCallable,
@@ -5545,6 +5546,10 @@
   ),AETHER_METHOD(NotifyQuests,Fn_BlueprintCallable,
   ),AETHER_METHOD(ProgressQuest,Fn_BlueprintCallable,
   AETHER_REFLECT(aether::quest::Quests,1,AETHER_METHOD(StartQuest,Fn_BlueprintCallable,
+  QuestLibraryScope&operator=(const QuestLibraryScope&)=delete
+  QuestLibraryScope(const QuestLibraryScope&)=delete
+  public:explicit QuestLibraryScope(QuestSystem*system)
+  static QuestSystem*Current()
   static bool AbandonQuest(const Entity&owner,const std::string&quest)
   static bool FailQuest(const Entity&owner,const std::string&quest)
   static bool IsQuestActive(const Entity&owner,const std::string&quest)
@@ -5555,6 +5560,7 @@
   static i32 NotifyQuests(const Entity&owner,const std::string&kind,const std::string&target,i32 amount)
   static std::string GetQuestState(const Entity&owner,const std::string&quest)
   static std::string GetQuestTitle(const std::string&quest)
+  ~QuestLibraryScope()
 [quests/include/aether/quests/quest_log.h] experimental
   type enum QuestStatus
   type struct ObjectiveState
@@ -6277,6 +6283,7 @@
   ~LuauHost()
 [scripting/include/aether/script/quests_api.h] experimental
   void InstallQuestsApi(LuauHost&host)
+  void InstallQuestsApi(LuauHost&host,quest::QuestSystem*system)
 [scripting/include/aether/script/ropes_api.h] experimental
   void InstallRopesApi(LuauHost&host)
 [scripting/include/aether/script/save_api.h] experimental

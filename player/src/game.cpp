@@ -22,6 +22,13 @@
 #endif
 #endif
 #include "aether/loc/localized_path.h"
+#if AETHER_KIT_QUESTS
+#include "aether/quests/quest_library.h"
+#include "aether/quests/quest_system.h"
+#if AETHER_GAME_SCRIPTING
+#include "aether/script/quests_api.h"
+#endif
+#endif
 #include "aether/reflection/serialize.h"
 #include "aether/save/save_games.h"
 #include "aether/scene/gameplay.h"
@@ -900,6 +907,9 @@ void Game::StartRuntime() {
     runtime_->blueprints->VM().SetStaticNativeInvoker(
         [this, attrs = runtime_->attributes.get(), effects = runtime_->effects.get(), abilities = runtime_->abilities.get(),
          audio_system = runtime_->audio.get()
+#if AETHER_KIT_QUESTS
+         , quests = runtime_->kit_runtimes.Get<quest::QuestSystem>("Quests", "QuestSystem")
+#endif
 #if AETHER_KIT_INVENTORY
          , inventory = runtime_->kit_runtimes.Get<inv::InventorySystem>("Inventory", "InventorySystem")
 #endif
@@ -907,6 +917,9 @@ void Game::StartRuntime() {
             gas::GameplayLibraryScope scope(*attrs, *effects, *abilities);
             save::SaveGamesScope save_scope(Saves());
             audio::AudioLibraryScope audio_scope(audio_system);
+#if AETHER_KIT_QUESTS
+            quest::QuestLibraryScope quest_scope(quests);
+#endif
 #if AETHER_KIT_INVENTORY
             inv::InventoryLibraryScope inventory_scope(inventory);
 #endif
@@ -1060,6 +1073,10 @@ void Game::StartRuntime() {
         if (kit_name == "Gameplay") {
             script::InstallGameplayApi(runtime_->host, script::GameplayApiSystems{.attributes = runtime_->attributes.get(),
                 .effects = runtime_->effects.get(), .abilities = runtime_->abilities.get()});
+#if AETHER_KIT_QUESTS
+        } else if (kit_name == "Quests") {
+            script::InstallQuestsApi(runtime_->host, runtime_->kit_runtimes.Get<quest::QuestSystem>("Quests", "QuestSystem"));
+#endif
 #if AETHER_KIT_INVENTORY
         } else if (kit_name == "Inventory") {
             script::InstallInventoryApi(runtime_->host, runtime_->kit_runtimes.Get<inv::InventorySystem>("Inventory", "InventorySystem"));
