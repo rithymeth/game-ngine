@@ -1,3 +1,4 @@
+#include "aether/assets/png_writer.h"
 #include "aether/core/log.h"
 #include "aether/cook/cooker.h"
 #include "aether/gfx/rhi/command_list.h"
@@ -12,6 +13,7 @@
 #include "aether/ui/viewport.h"
 #include "aether/player/scene_renderer.h"
 #include "aether/player/user_paths.h"
+#include "aether/project/project.h"
 #include "aether/reflection/serialize.h"
 #include "test_framework.h"
 
@@ -517,4 +519,102 @@ AETHER_TEST(Player_PackagedHudUsesFallbackGlyphsWithBothFacesPresent) {
         AETHER_CHECK(agreement > 0.83 && agreement > replacement + 0.20);
         AETHER_CHECK(shape(corrupt_primary[frame], 71, w) == expected);
     }
+}
+
+AETHER_TEST(Player_ShippingHudUsesLocalizedImageOnLiveLanguageSwitch) {
+    const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
+    if (!rhi::IsBackendAvailable(backend)) return;
+
+    const auto root = fs::temp_directory_path() / "aether_localized_hud_art" / assets::ToString(assets::NewAssetGuid());
+    ProjectPaths paths;
+    std::string error;
+    if (!CreateProject(root, "LocalizedHud", &paths, &error)) { AETHER_CHECK(false); return; }
+    fs::create_directories(paths.content / "UI");
+    fs::create_directories(paths.content / "Scenes");
+    fs::create_directories(paths.content / "fonts");
+    fs::copy_file(fs::path(AETHER_REPO_ASSETS_DIR) / "fonts/Roboto-Medium.ttf", paths.content / "fonts/Roboto-Medium.ttf");
+
+    const auto write_image = [&](const char* path, std::array<u8, 3> rgb) {
+        std::vector<u8> pixels;
+        for (u32 i = 0; i < 16; ++i) pixels.insert(pixels.end(), rgb.begin(), rgb.end());
+        const auto png = assets::EncodePngRgb8(4, 4, pixels);
+        std::ofstream out(paths.content / path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        return !png.empty() && out.good();
+    };
+    if (!write_image("UI/logo.png", {255, 8, 8}) || !write_image("UI/logo.km-KH.png", {8, 255, 8}) ||
+        !write_image("UI/plain.png", {8, 8, 255})) { AETHER_CHECK(false); return; }
+    ui::Canvas hud;
+    const auto image = [&](const char* path, f32 x) {
+        auto* control = hud.Add<ui::Image>();
+        control->brush.kind = ui::Brush::Kind::Image;
+        control->brush.image = path;
+        control->slot.position = {x, 16};
+        control->slot.size = {32, 32};
+    };
+    image("UI/logo.png", 12);
+    image("UI/plain.png", 56);
+    std::ofstream(paths.content / "UI/Hud.aui") << ui::SaveLayout(hud);
+    const reflect::Json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", {SceneEntity({
+        {"WidgetComponent", {{"layout", "UI/Hud.aui"}, {"z", 0}, {"visible", true}}}})}}};
+    std::ofstream(paths.content / "Scenes/Main.ascene") << scene.dump();
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { AETHER_CHECK(false); return; }
+    settings.startup_scene = "Scenes/Main.ascene";
+    if (!SaveProject(paths.file, settings, &error)) { AETHER_CHECK(false); return; }
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.output_dir = root / "Shipping";
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    options.strip_source_textures = true;
+    options.always_cook = {"UI/Hud.aui", "UI/logo.png", "UI/logo.km-KH.png", "UI/plain.png", "fonts/Roboto-Medium.ttf"};
+    const auto cooked = cook::Cook(options);
+    if (!cooked.ok) { AETHER_CHECK(false); return; }
+
+    player::GamePackage package;
+    if (!package.Mount(cooked.pak_file.string()) || !package.LoadManifest()) { AETHER_CHECK(false); return; }
+    std::vector<u8> source;
+    AETHER_CHECK(package.FindAsset("UI/logo.km-KH.png") != nullptr);
+    AETHER_CHECK(!package.ReadContent("UI/logo.png", source) && !package.ReadContent("UI/logo.km-KH.png", source));
+    player::Game game(package);
+    if (!game.LoadStartupScene()) { AETHER_CHECK(false); return; }
+    game.BeginPlay();
+    game.Tick(1.0f / 60.0f);
+    if (!game.Ui() || game.Ui()->LayerCount() != 1) { AETHER_CHECK(false); return; }
+    game.Ui()->scale_settings.rule = ui::ScaleSettings::Rule::None;
+    constexpr u32 w = 100, h = 64;
+    auto device = rhi::CreateDevice(backend, false);
+    auto target = device->CreateSwapChain(nullptr, w, h, 2);
+    player::SceneRenderer renderer(*device, *target, package);
+    auto cmd = device->CreateCommandList();
+    const auto frame = [&](const char* language, u32 n) {
+        game.Localization().SetLanguage(language);
+        target->AcquireNextImage();
+        cmd->Reset();
+        renderer.Draw(game, *cmd, n % 2);
+        cmd->Close();
+        device->WaitForFence(device->Submit(*cmd, target.get()));
+        std::vector<u8> pixels;
+        AETHER_CHECK(target->ReadBack(pixels) && pixels.size() == w * h * 4);
+        target->Present(false);
+        return pixels;
+    };
+    const auto color = [](const std::vector<u8>& pixels, u32 x, u32 channel) {
+        if (pixels.size() != w * h * 4) return false;
+        for (u32 y = 24; y < 36; ++y) for (u32 sx = x; sx < x + 12; ++sx) {
+            const u8* p = pixels.data() + (y * w + sx) * 4;
+            if (p[channel] < 200 || p[(channel + 1) % 3] > 50 || p[(channel + 2) % 3] > 50) return false;
+        }
+        return true;
+    };
+    const auto english = frame("en", 0);
+    const auto khmer = frame("km-KH-u-nu-latn", 1);
+    const auto unsupported = frame("fr", 2);
+    const auto english_again = frame("en", 3);
+    AETHER_CHECK(color(english, 20, 0));
+    AETHER_CHECK(color(khmer, 20, 1));
+    AETHER_CHECK(color(unsupported, 20, 0));
+    AETHER_CHECK(color(english_again, 20, 0));
+    for (const auto* pixels : {&english, &khmer, &unsupported, &english_again}) AETHER_CHECK(color(*pixels, 64, 2));
 }
