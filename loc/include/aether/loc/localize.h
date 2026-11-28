@@ -6,12 +6,32 @@
 #include <string>
 
 // Blueprint function library for text (Phase 29 step 2, §29.2): Get Text,
-// Format Text, Set and Get Language, Has Text. Each acts on
-// Localization::Active() and, without one, returns the fallback (or the key),
+// Format Text, Set and Get Language, Has Text. Game-owned calls use their own
+// localization service; standalone calls use Localization::Active().
+// Without a service, text returns the fallback (or the key),
 // so a missing service never blanks a string. The same functions are Luau's
 // `Localization` table (scripting/loc_api.h).
 
 namespace aether::loc {
+
+class Localization;
+
+// Selects a localization service for a synchronous library call. Explicit
+// null disables ambient fallback; nested calls restore the previous scope.
+class LocalizationScope {
+public:
+    explicit LocalizationScope(Localization* localization);
+    ~LocalizationScope();
+    LocalizationScope(const LocalizationScope&) = delete;
+    LocalizationScope& operator=(const LocalizationScope&) = delete;
+
+    static Localization* Current();
+
+private:
+    static thread_local const LocalizationScope* current_;
+    const LocalizationScope* previous_;
+    Localization* localization_;
+};
 
 struct Localize {
     // The key's text in the current language, else `fallback`, else the key.

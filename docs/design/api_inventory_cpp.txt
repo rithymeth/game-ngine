@@ -4386,6 +4386,7 @@
   void SetDefaultLanguage(std::string language)
   ~Localization()
 [loc/include/aether/loc/localize.h] experimental
+  type class LocalizationScope
   type struct Localize
   ),AETHER_METHOD(FormatInt,Fn_BlueprintCallable | Fn_Pure,
   ),AETHER_METHOD(FormatString,Fn_BlueprintCallable | Fn_Pure,
@@ -4393,12 +4394,17 @@
   ),AETHER_METHOD(HasText,Fn_BlueprintCallable | Fn_Pure,
   ),AETHER_METHOD(SetLanguage,Fn_BlueprintCallable,
   AETHER_REFLECT(aether::loc::Localize,1,AETHER_METHOD(GetText,Fn_BlueprintCallable | Fn_Pure,
+  LocalizationScope&operator=(const LocalizationScope&)=delete
+  LocalizationScope(const LocalizationScope&)=delete
+  public:explicit LocalizationScope(Localization*localization)
+  static Localization*Current()
   static bool HasText(const std::string&key)
   static std::string FormatInt(const std::string&key,const std::string&fallback,const std::string&name,i32 value)
   static std::string FormatString(const std::string&key,const std::string&fallback,const std::string&name,const std::string&value)
   static std::string GetLanguage()
   static std::string GetText(const std::string&key,const std::string&fallback)
   static void SetLanguage(const std::string&language)
+  ~LocalizationScope()
 [loc/include/aether/loc/localized_path.h] experimental
   bool SplitVariant(std::string_view path,std::string*base=nullptr,std::string*language=nullptr)
   std::vector<std::string>LocalizedCandidates(std::string_view path,std::string_view language,std::string_view default_language="")
@@ -5594,6 +5600,7 @@
   static QuestSystem*Active()
   std::string ObjectiveText(const std::string&quest,const std::string&objective)const
   std::string Title(const std::string&quest)const
+  void BindLocalization(const loc::Localization*localization)
   void CheckCompletion(Entity entity,const QuestDef&def)
   void ClearEvents()
   void MakeActive()
@@ -6218,6 +6225,7 @@
   void InstallInventoryApi(LuauHost&host,inv::InventorySystem*system)
 [scripting/include/aether/script/loc_api.h] experimental
   void InstallLocApi(LuauHost&host)
+  void InstallLocApi(LuauHost&host,loc::Localization*localization)
 [scripting/include/aether/script/loot_api.h] experimental
   void InstallLootApi(LuauHost&host)
 [scripting/include/aether/script/luau_host.h] experimental

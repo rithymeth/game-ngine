@@ -170,6 +170,7 @@ void Game::CreateKitRuntime() {
 #endif
 #if AETHER_KIT_QUESTS
         if (std::strcmp(name, "quests.library") == 0) return &quests_;
+        if (std::strcmp(name, "game.localization") == 0) return localization_.get();
 #endif
 #if AETHER_KIT_SPAWNER
         if (std::strcmp(name, "spawner.spawn") == 0) {

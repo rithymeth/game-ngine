@@ -34,14 +34,16 @@ public:
     std::unique_ptr<kit::IKitRuntime> CreateRuntime(const kit::KitRuntimeContext& context) override {
         auto* quests = context.find_service ? static_cast<QuestLibrary*>(context.find_service("quests.library")) : nullptr;
         auto* effects = context.find_service ? static_cast<gas::EffectSystem*>(context.find_service("game.effects")) : nullptr;
+        auto* localization = context.find_service ? static_cast<const loc::Localization*>(context.find_service("game.localization")) : nullptr;
         if (!context.world || !quests) return {};
         class Runtime final : public kit::IKitRuntime {
         public:
-            Runtime(World& world, gas::EffectSystem* effects, const QuestLibrary& quests) : system(world, effects, quests) {}
+            Runtime(World& world, gas::EffectSystem* effects, const QuestLibrary& quests, const loc::Localization* localization)
+                : system(world, effects, quests) { system.BindLocalization(localization); }
             void* Find(const char* name) override { return std::string(name) == "QuestSystem" ? &system : nullptr; }
             QuestSystem system;
         };
-        return std::make_unique<Runtime>(*context.world, effects, *quests);
+        return std::make_unique<Runtime>(*context.world, effects, *quests, localization);
     }
 private:
     QuestLibrary* quests_;
