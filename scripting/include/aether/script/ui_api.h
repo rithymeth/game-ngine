@@ -3,7 +3,7 @@
 #include "aether/script/luau_host.h"
 
 // Luau's `UI` table: change what the game's on-screen UI shows, by widget name. The widgets are the ones in the layouts (.aui) that
-// WidgetComponent entities show, on the active UISystem; a name that no layout holds does nothing (SetX) or returns nil (GetX), so a script
+// WidgetComponent entities show in the host's UISystem; a name that no layout holds does nothing (SetX) or returns nil (GetX), so a script
 // need not know which entity shows which layout.
 //
 //   UI.SetText (widget, text)            a Text, a text box, or the first Text inside a button or panel
@@ -18,8 +18,11 @@
 //
 // Every function returns whether a widget of that name was found (Set*, Exists) or the value (Get*). A wrong-typed argument raises a script error.
 
+namespace aether::ui { class UISystem; }
+
 namespace aether::script {
 
-void InstallUiApi(LuauHost& host);
+void InstallUiApi(LuauHost& host); // Standalone hosts use the active UI.
+void InstallUiApi(LuauHost& host, ui::UISystem& system); // The bound system must outlive the host.
 
 } // namespace aether::script

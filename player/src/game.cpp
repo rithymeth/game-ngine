@@ -38,6 +38,7 @@
 #include "aether/script/gameplay_api.h"
 #include "aether/script/loc_api.h"
 #include "aether/script/save_api.h"
+#include "aether/script/ui_api.h"
 #endif
 #include "aether/sprite2d/components.h"
 #include "aether/sprite2d/lights2d.h"
@@ -1064,6 +1065,7 @@ void Game::StartRuntime() {
     runtime_->scripts->BindAudioSystem(runtime_->audio.get());
     script::InstallSaveApi(runtime_->host, [this] { return Saves(); });
     script::InstallLocApi(runtime_->host, localization_.get());
+    script::InstallUiApi(runtime_->host, *runtime_->ui);
     runtime_->scripts->Register(*lifecycle_);
     runtime_->scripts->BindInput(&input_);
     runtime_->scripts->BindInputState(&input_state_);

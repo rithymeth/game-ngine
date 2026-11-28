@@ -1074,6 +1074,125 @@ AETHER_TEST(Player_ShowsADataDrivenUiThatScriptsChange) {
     game.EndPlay();
 }
 
+AETHER_TEST(Player_LuauMenusUseTheirOwnGameWidgetsAndEvents) {
+    if (!Game::HasScripting()) return;
+    const stdfs::path dir = TestDir("UiOwners");
+    ui::Canvas root;
+    auto* play = root.Add<ui::Button>();
+    play->name = "Play";
+    play->slot.anchors = ui::Anchors::Point(0, 0);
+    play->slot.position = {100, 100};
+    play->slot.size = {200, 80};
+    play->Add<ui::Text>("Play");
+    auto* ready = root.Add<ui::Toggle>();
+    ready->name = "Ready";
+    ready->slot.anchors = ui::Anchors::Point(0, 0);
+    ready->slot.position = {400, 100};
+    ready->slot.size = {200, 80};
+    root.Add<ui::Text>("idle")->name = "Status";
+    root.Add<ui::Text>("none")->name = "Click";
+    root.Add<ui::Text>("none")->name = "Change";
+    const std::string layout = ui::SaveLayout(root);
+    const assets::AssetGuid script_id = assets::NewAssetGuid();
+    ScriptComponent component;
+    component.script.guid = script_id;
+    const json scene = {{"$type", "Scene"}, {"$version", 1},
+        {"entities", json::array({{{"components", {{"WidgetComponent", {{"layout", "UI/Hud.aui"}, {"z", 0}, {"visible", true}}}}}},
+                                  {{"components", {{"ScriptComponent", reflect::ToJson(component)}}}}})}};
+    json manifest = Manifest("Scenes/start.ascene", "unused");
+    manifest["assets"] = json::array({{{"guid", assets::ToString(assets::NewAssetGuid())}, {"path", "Scenes/start.ascene"}, {"importer", "Scene"}},
+                                      {{"guid", assets::ToString(script_id)}, {"path", "Scripts/Hud.luau"}, {"importer", "Script"}},
+                                      {{"guid", assets::ToString(assets::NewAssetGuid())}, {"path", "UI/Hud.aui"}, {"importer", "Test"}}});
+    const auto mount = [&](GamePackage& package, const std::string& id) {
+        const std::string script = "local id = '" + id + "'\n" + R"(
+            local Hud = {}
+            function Hud:OnUpdate(dt)
+                if not UI.Exists('Status') then return end
+                self.tick = (self.tick or 0) + 1
+                UI.SetText('Status', id .. self.tick)
+                assert(UI.GetText('Status') == id .. self.tick)
+                if UI.WasClicked('Play') then UI.SetText('Click', id) end
+                local changed = UI.ValueChanged('Ready')
+                if changed ~= nil then UI.SetText('Change', id .. changed) end
+            end
+            return Hud
+        )";
+        pak::PakWriter writer;
+        CHECK(writer.Add("Manifest.json", manifest.dump()));
+        CHECK(writer.Add("Content/Scenes/start.ascene", scene.dump()));
+        CHECK(writer.Add("Content/Scripts/Hud.luau", script));
+        CHECK(writer.Add("Content/UI/Hud.aui", layout));
+        const stdfs::path pak = dir / (id + ".apak");
+        CHECK(writer.Write(pak.string()));
+        std::string error;
+        CHECK(package.Mount(pak.string(), 0, &error) && package.LoadManifest(&error));
+    };
+    const auto start = [](Game& game) {
+        std::string error;
+        CHECK(game.LoadStartupScene(&error));
+        game.BeginPlay();
+        CHECK(game.Ui() != nullptr);
+        if (game.Ui() == nullptr) return;
+        game.Ui()->scale_settings.rule = ui::ScaleSettings::Rule::None;
+        game.Ui()->SetSize({1280, 720});
+        for (int i = 0; i < 6; ++i) game.Tick(1.0f / 60.0f);
+        CHECK(game.Ui()->LayerCount() == 1);
+    };
+    const auto read = [](Game& game, const char* name) {
+        const auto* label = game.Ui() != nullptr ? dynamic_cast<const ui::Text*>(game.Ui()->Find(name)) : nullptr;
+        CHECK(label != nullptr);
+        return label != nullptr ? label->text : std::string{};
+    };
+    const auto click = [](Game& game, f32 x) {
+        auto& in = game.Input();
+        constexpr f32 y = 130;
+        in.SetPointer(0, x, y, true, true);
+        in.SetButton(input::Key::MouseLeft, true);
+        game.Tick(1.0f / 60.0f);
+        in.SetPointer(0, x, y, false, true);
+        in.SetButton(input::Key::MouseLeft, false);
+        game.Tick(1.0f / 60.0f); // the release queues an event for scripts next frame
+    };
+    GamePackage package_a, package_b;
+    mount(package_a, "A");
+    mount(package_b, "B");
+    Game a(package_a);
+    start(a);
+    auto b = std::make_unique<Game>(package_b);
+    start(*b);
+
+    const auto old_a = read(a, "Status");
+    const auto old_b = read(*b, "Status");
+    a.Tick(1.0f / 60.0f);
+    CHECK(read(a, "Status").starts_with("A") && read(a, "Status") != old_a);
+    CHECK(read(*b, "Status") == old_b);
+
+    // Poll A before B consumes its own event: cross-game delivery would run A's script.
+    click(*b, 150);
+    a.Tick(1.0f / 60.0f);
+    CHECK(read(a, "Click") == "none" && read(*b, "Click") == "none");
+    b->Tick(1.0f / 60.0f);
+    CHECK(read(*b, "Click") == "B");
+    click(*b, 450);
+    a.Tick(1.0f / 60.0f);
+    CHECK(read(a, "Change") == "none" && read(*b, "Change") == "none");
+    b->Tick(1.0f / 60.0f);
+    CHECK(read(*b, "Change") == "B1");
+    click(a, 150);
+    a.Tick(1.0f / 60.0f);
+    CHECK(read(a, "Click") == "A" && read(*b, "Click") == "B");
+    CHECK(b->ScriptErrors().empty());
+    b->EndPlay();
+    b.reset();
+
+    const auto before_close = read(a, "Status");
+    click(a, 450);
+    a.Tick(1.0f / 60.0f);
+    CHECK(read(a, "Status").starts_with("A") && read(a, "Status") != before_close);
+    CHECK(read(a, "Change") == "A1" && a.ScriptErrors().empty());
+    a.EndPlay();
+}
+
 // On-screen controls: the pointers (the mouse, each finger) press the UI's buttons and drag a virtual stick, a press the UI takes is hidden
 // from gameplay, and a button or stick writes the keys it names so the game's actions follow.
 AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
