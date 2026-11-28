@@ -3,6 +3,13 @@
 #include "aether/gfx/rhi/command_list.h"
 #include "aether/gfx/rhi/device.h"
 #include "aether/player/game.h"
+#include "aether/pak/pak.h"
+#include "aether/ui/basic.h"
+#include "aether/ui/controls.h"
+#include "aether/ui/font.h"
+#include "aether/ui/layout_file.h"
+#include "aether/ui/panels.h"
+#include "aether/ui/viewport.h"
 #include "aether/player/scene_renderer.h"
 #include "aether/player/user_paths.h"
 #include "aether/reflection/serialize.h"
@@ -278,4 +285,116 @@ AETHER_TEST(Player_ACookedSkyLooksTheSameAsOnePrefilteredAtLoad) {
     }
     std::error_code ignored;
     fs::remove_all(root, ignored);
+}
+
+AETHER_TEST(Player_PackagedHudUploadsNewGlyphsAndKeepsEarlierQuadsAfterAtlasGrowth) {
+    const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
+    if (!rhi::IsBackendAvailable(backend)) return;
+
+    const auto dir = fs::temp_directory_path() / "aether_dynamic_hud" / assets::ToString(assets::NewAssetGuid());
+    fs::create_directories(dir);
+    const auto font_path = fs::path(AETHER_REPO_ASSETS_DIR) / "fonts/Roboto-Medium.ttf";
+    auto font = ui::SdfFont::FromFile(font_path.string());
+    if (!font || !font->HasGlyph(0x03A9)) { AETHER_CHECK(false); return; }
+    for (u32 cp = 32; cp <= 126; ++cp) (void)font->GlyphOf(cp, 48);
+    (void)font->GlyphOf(0xFFFD, 48); // startup may also rasterize the replacement glyph
+    const std::string new_glyph = "\xCE\xA9"; // Omega, covered by the fixture but not the ASCII seed
+    const int before = font->AtlasHeight();
+    font->Prewarm(new_glyph);
+    AETHER_CHECK(font->AtlasHeight() == before); // exercise an upload without resizing first
+    std::string growth;
+    for (u32 cp = 0x00A1; cp <= 0x0513; ++cp) {
+        if (cp == 0x03A9 || !font->HasGlyph(cp)) continue;
+        growth.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        growth.push_back(static_cast<char>(0x80 | (cp & 63)));
+    }
+    font->Prewarm(growth);
+    AETHER_CHECK(font->AtlasHeight() > before); // the hint introduces enough new glyphs to grow the atlas
+
+    ui::Canvas hud;
+    auto* original = hud.Add<ui::Text>("A");
+    original->slot.position = {12, 12};
+    original->slot.size = {56, 44};
+    original->size = 32;
+    original->color = {1, 1, 1, 1};
+    auto* dynamic = hud.Add<ui::Text>("");
+    dynamic->name = "Dynamic";
+    dynamic->slot.position = {76, 12};
+    dynamic->slot.size = {60, 44};
+    dynamic->size = 32;
+    dynamic->color = {1, 1, 1, 1};
+    auto* input = hud.Add<ui::TextInput>();
+    input->name = "LateHint";
+    input->slot.position = {12, 62};
+    input->slot.size = {126, 26};
+    input->slot.z = 1; // its hint first rasterizes during paint, after both labels have emitted their quads
+    const reflect::Json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", {SceneEntity({
+        {"WidgetComponent", {{"layout", "UI/Probe.aui"}, {"z", 0}, {"visible", true}}}})}}};
+    const reflect::Json manifest = {{"$type", "CookManifest"}, {"$version", 1}, {"project", "FontProbe"},
+        {"configuration", "Shipping"}, {"startup_scene", "Scenes/Probe.ascene"}, {"fixed_timestep_hz", 60.0},
+        {"gravity", {0.0, -9.81, 0.0}}, {"layers", {"Default"}}, {"collision_matrix", reflect::Json::array()},
+        {"assets", reflect::Json::array()}, {"files", reflect::Json::array()}};
+    pak::PakWriter writer;
+    const auto pak_file = dir / "Game.apak";
+    if (!writer.Add("Manifest.json", manifest.dump()) || !writer.Add("Content/Scenes/Probe.ascene", scene.dump()) ||
+        !writer.Add("Content/UI/Probe.aui", ui::SaveLayout(hud)) || !writer.AddFile("Content/fonts/Roboto-Medium.ttf", font_path.string()) ||
+        !writer.Write(pak_file.string())) { AETHER_CHECK(false); return; }
+
+    player::GamePackage package;
+    if (!package.Mount(pak_file.string()) || !package.LoadManifest()) { AETHER_CHECK(false); return; }
+    player::Game game(package);
+    if (!game.LoadStartupScene()) { AETHER_CHECK(false); return; }
+    game.BeginPlay();
+    game.Tick(1.0f / 60.0f);
+    auto* label = game.Ui() ? dynamic_cast<ui::Text*>(game.Ui()->Find("Dynamic")) : nullptr;
+    auto* hint = game.Ui() ? dynamic_cast<ui::TextInput*>(game.Ui()->Find("LateHint")) : nullptr;
+    if (!label || !hint) { AETHER_CHECK(false); return; }
+
+    game.Ui()->scale_settings.rule = ui::ScaleSettings::Rule::None;
+    hint->style.hint = {1, 1, 1, 1};
+
+    constexpr u32 w = 160, h = 96;
+    auto device = rhi::CreateDevice(backend, false);
+    auto target = device->CreateSwapChain(nullptr, w, h, 2);
+    player::SceneRenderer renderer(*device, *target, package);
+    auto cmd = device->CreateCommandList();
+    const auto render = [&](u32 frame) {
+        std::vector<u8> pixels;
+        target->AcquireNextImage();
+        cmd->Reset();
+        renderer.Draw(game, *cmd, frame % 2);
+        cmd->Close();
+        device->WaitForFence(device->Submit(*cmd, target.get()));
+        AETHER_CHECK(target->ReadBack(pixels) && pixels.size() == w * h * 4);
+        target->Present(false);
+        return pixels;
+    };
+    const auto ink = [](const std::vector<u8>& data, u32 x0, u32 x1, u32 y0 = 0, u32 y1 = 58) {
+        std::vector<u32> mask;
+        if (data.size() != w * h * 4) return mask;
+        for (u32 y = y0; y < y1; ++y) {
+            for (u32 x = x0; x < x1; ++x) {
+                const u32 pixel = y * w + x;
+                const u8* p = data.data() + pixel * 4;
+                if (p[0] > 170 && p[1] > 170 && p[2] > 170) mask.push_back(pixel);
+            }
+        }
+        return mask;
+    };
+    const auto initial = render(0);
+    const auto old_ink = ink(initial, 0, 68);
+    AETHER_CHECK(old_ink.size() > 30 && ink(initial, 68, w).empty());
+    label->text = new_glyph;
+    const auto updated = render(1);
+    const auto new_ink = ink(updated, 68, w);
+    AETHER_CHECK(new_ink.size() > 30 && ink(updated, 0, 68) == old_ink);
+    hint->hint = growth;
+    const auto grown = render(2);
+    std::printf("    HUD atlas probe: original=%zu, new=%zu, grown hint=%zu white pixels\n",
+                old_ink.size(), new_ink.size(), ink(grown, 0, w, 62, h).size());
+    AETHER_CHECK(ink(updated, 0, w, 62, h).empty() && ink(grown, 0, w, 62, h).size() > 10);
+    AETHER_CHECK(ink(grown, 0, 68) == old_ink && ink(grown, 68, w) == new_ink);
+    const auto settled = render(3);
+    AETHER_CHECK(ink(settled, 0, 68) == old_ink && ink(settled, 68, w) == new_ink);
+    AETHER_CHECK(ink(settled, 0, w, 62, h) == ink(grown, 0, w, 62, h));
 }
