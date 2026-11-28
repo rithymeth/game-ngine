@@ -4,7 +4,7 @@
 
 // Luau's `SaveGames` table (Phase 28 step 4):
 // the same functions as the Blueprint library (aether::save::SaveGames), on
-// the active SaveSystem:
+// the owning SaveSystem when bound, otherwise the active SaveSystem:
 //
 //   SaveGames.SetNumber / SetString / SetBool (key, value)
 //   SaveGames.SetVector (key, x, y, z)
@@ -22,8 +22,15 @@
 // key: Blueprint's Get Int on a number a script saved as 3 gives 3).
 // A call with a missing or wrong-typed argument raises a script error.
 
+namespace aether::save {
+class SaveSystem;
+}
+
 namespace aether::script {
 
 void InstallSaveApi(LuauHost& host);
+// Resolve at call time: Game can replace its save service when the user paths
+// change. A supplied provider returning null must not use another game's saves.
+void InstallSaveApi(LuauHost& host, std::function<save::SaveSystem*()> resolve_system);
 
 } // namespace aether::script

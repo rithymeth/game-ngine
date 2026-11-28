@@ -4,9 +4,16 @@
 
 namespace aether::save {
 
+thread_local const SaveGamesScope* SaveGamesScope::current_ = nullptr;
+
+SaveGamesScope::SaveGamesScope(SaveSystem* system) : previous_(current_), system_(system) { current_ = this; }
+SaveGamesScope::~SaveGamesScope() { current_ = previous_; }
+
+SaveSystem* SaveGamesScope::Current() { return current_ ? current_->system_ : SaveSystem::Active(); }
+
 namespace {
 
-SaveSystem* S() { return SaveSystem::Active(); }
+SaveSystem* S() { return SaveGamesScope::Current(); }
 
 bool Report(SaveSystem& system, const SaveResult& r) {
     system.SetLastError(r.ok ? std::string() : r.message);

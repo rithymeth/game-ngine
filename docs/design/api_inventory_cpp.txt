@@ -5961,6 +5961,7 @@
   void SetString(const std::string&key,const std::string&value)
   void SetVector(const std::string&key,const Vec3&value)
 [save/include/aether/save/save_games.h] experimental
+  type class SaveGamesScope
   type struct SaveGames
   ),AETHER_METHOD(DeleteSave,Fn_BlueprintCallable,
   ),AETHER_METHOD(DoesSaveExist,Fn_BlueprintCallable | Fn_Pure,
@@ -5981,6 +5982,10 @@
   ),AETHER_METHOD(SetString,Fn_BlueprintCallable,
   ),AETHER_METHOD(SetVector,Fn_BlueprintCallable,
   AETHER_REFLECT(aether::save::SaveGames,1,AETHER_METHOD(CreateSaveObject,Fn_BlueprintCallable),AETHER_METHOD(SetBool,Fn_BlueprintCallable,
+  SaveGamesScope&operator=(const SaveGamesScope&)=delete
+  SaveGamesScope(const SaveGamesScope&)=delete
+  public:explicit SaveGamesScope(SaveSystem*system)
+  static SaveSystem*Current()
   static Vec3 GetVector(const std::string&key,const Vec3&fallback)
   static bool CaptureWorld()
   static bool DeleteSave(const std::string&slot)
@@ -6004,6 +6009,7 @@
   static void SetInt(const std::string&key,i32 value)
   static void SetString(const std::string&key,const std::string&value)
   static void SetVector(const std::string&key,const Vec3&value)
+  ~SaveGamesScope()
 [save/include/aether/save/save_result.h] experimental
   type enum class SaveError
 [save/include/aether/save/save_system.h] experimental
@@ -6269,6 +6275,7 @@
   void InstallRopesApi(LuauHost&host)
 [scripting/include/aether/script/save_api.h] experimental
   void InstallSaveApi(LuauHost&host)
+  void InstallSaveApi(LuauHost&host,std::function<save::SaveSystem*()>resolve_system)
 [scripting/include/aether/script/script_system.h] experimental
   type class ScriptSystem
   type struct Class
