@@ -9,10 +9,11 @@
 
 // Blueprint function library for saving (Phase 28 step 4, §28.4): Save Game to
 // Slot, Load Game from Slot, Does Save Game Exist, Create Save Game Object,
-// and typed Set / Get nodes over the active SaveSystem's bag of named values
+// and typed Set / Get nodes over the calling SaveSystem's bag of named values
 // (SaveBag), plus Capture / Restore World for the entities marked
-// SaveableEntity. Every function acts on SaveSystem::Active() and does
-// nothing (false, a default, an empty string) without one; a function that
+// SaveableEntity. Game-owned bindings select their own SaveSystem; standalone
+// calls use SaveSystem::Active(). Without a system these functions do nothing
+// (false, a default, an empty string); a function that
 // can fail returns false and leaves the reason in GetLastError. The same
 // functions are Luau's `SaveGames` table (scripting/save_api.h).
 //
@@ -20,6 +21,23 @@
 // Load("slot", bag) what a Blueprint saved, and the reverse.
 
 namespace aether::save {
+
+// A synchronous native call uses its own save service, even when null.
+// Nested calls restore the previous selection when they return.
+class SaveGamesScope {
+public:
+    explicit SaveGamesScope(SaveSystem* system);
+    ~SaveGamesScope();
+    SaveGamesScope(const SaveGamesScope&) = delete;
+    SaveGamesScope& operator=(const SaveGamesScope&) = delete;
+
+    static SaveSystem* Current();
+
+private:
+    static thread_local const SaveGamesScope* current_;
+    const SaveGamesScope* previous_;
+    SaveSystem* system_;
+};
 
 struct SaveGames {
     // A fresh, empty save object: clears the bag (and its world snapshot).

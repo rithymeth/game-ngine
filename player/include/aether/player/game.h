@@ -340,11 +340,12 @@ public:
     std::vector<std::string> StartedModules() const;
 
     // Saving (Phase 28 step 6, §28.7). Give the game its player folders and it
-    // opens a SaveSystem (made the active one, which SaveGames in Blueprints
-    // and Luau use) over `paths.saves`, its world context following each
-    // loaded scene, and a settings store over `paths.settings`. Without this
-    // call there is no save system (Saves() is null). The folders are made on
-    // the first write. Call before the first scene is loaded.
+    // opens a SaveSystem over `paths.saves` and a settings store over
+    // `paths.settings`. The game's Blueprints and Luau always use its own
+    // save service, whose world context follows each loaded scene. The service
+    // is also made active for standalone native callers. Without this call
+    // Saves() is null even if another game has a save service. Folders are
+    // made on the first write.
     void SetUserPaths(const UserPaths& paths);
     save::SaveSystem* Saves() { return saves_.get(); }
     // The on-screen UI (§18.4): the layouts (.aui) that WidgetComponent entities show, run by a UISystem for this scene (the active one, which

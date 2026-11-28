@@ -24,8 +24,19 @@ bool NeedNumber(NativeCall& c, usize i, const char* what) {
 
 } // namespace
 
-void InstallSaveApi(LuauHost& host) {
-    const auto def = [&](const char* name, NativeFunction fn) { host.RegisterNative("SaveGames", name, std::move(fn)); };
+void InstallSaveApi(LuauHost& host) { InstallSaveApi(host, {}); }
+
+void InstallSaveApi(LuauHost& host, std::function<save::SaveSystem*()> resolve_system) {
+    const auto def = [&](const char* name, NativeFunction fn) {
+        if (resolve_system) {
+            host.RegisterNative("SaveGames", name, [resolve_system, fn = std::move(fn)](NativeCall& c) {
+                save::SaveGamesScope scope(resolve_system());
+                fn(c);
+            });
+        } else {
+            host.RegisterNative("SaveGames", name, std::move(fn));
+        }
+    };
 
     def("SetNumber", [](NativeCall& c) {
         if (!NeedString(c, 0, "the key") || !NeedNumber(c, 1, "the value")) return;
@@ -51,7 +62,8 @@ void InstallSaveApi(LuauHost& host) {
         const f64 fallback = c.Number(1, 0.0);
         // A number is an int or a float in the bag; read whichever is there.
         const std::string key = c.String(0);
-        const auto* e = save::SaveSystem::Active() ? save::SaveSystem::Active()->Bag().Find(key) : nullptr;
+        auto* system = save::SaveGamesScope::Current();
+        const auto* e = system ? system->Bag().Find(key) : nullptr;
         if (e && e->kind == save::SaveEntry::Int) c.Return(static_cast<f64>(e->i));
         else if (e && e->kind == save::SaveEntry::Float) c.Return(static_cast<f64>(e->f));
         else c.Return(fallback);

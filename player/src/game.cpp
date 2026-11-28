@@ -23,10 +23,12 @@
 #endif
 #include "aether/loc/localized_path.h"
 #include "aether/reflection/serialize.h"
+#include "aether/save/save_games.h"
 #include "aether/scene/gameplay.h"
 #include "aether/scene/serialization.h"
 #if AETHER_GAME_SCRIPTING
 #include "aether/script/gameplay_api.h"
+#include "aether/script/save_api.h"
 #endif
 #include "aether/sprite2d/components.h"
 #include "aether/sprite2d/lights2d.h"
@@ -896,12 +898,13 @@ void Game::StartRuntime() {
     CreateKitRuntime();
     // Both the VM and these systems are owned by the same scene runtime.
     runtime_->blueprints->VM().SetStaticNativeInvoker(
-        [attrs = runtime_->attributes.get(), effects = runtime_->effects.get(), abilities = runtime_->abilities.get()
+        [this, attrs = runtime_->attributes.get(), effects = runtime_->effects.get(), abilities = runtime_->abilities.get()
 #if AETHER_KIT_INVENTORY
          , inventory = runtime_->kit_runtimes.Get<inv::InventorySystem>("Inventory", "InventorySystem")
 #endif
         ](const reflect::FunctionInfo& function, std::span<reflect::Any> args, reflect::Any* result) {
             gas::GameplayLibraryScope scope(*attrs, *effects, *abilities);
+            save::SaveGamesScope save_scope(Saves());
 #if AETHER_KIT_INVENTORY
             inv::InventoryLibraryScope inventory_scope(inventory);
 #endif
@@ -1040,6 +1043,7 @@ void Game::StartRuntime() {
             name = asset->path;
             return true;
         }, false);
+    script::InstallSaveApi(runtime_->host, [this] { return Saves(); });
     runtime_->scripts->Register(*lifecycle_);
     runtime_->scripts->BindInput(&input_);
     runtime_->scripts->BindInputState(&input_state_);
