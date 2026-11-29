@@ -162,6 +162,7 @@ void ApplyWindowEvents(std::span<const WindowEvent> events, input::InputState& s
             break;
         }
         case WindowEventType::Scroll: state.AddWheel(e.dy); break;
+        case WindowEventType::Char: state.AddTextSample(e.codepoint); break;
         case WindowEventType::Axis:
             if (e.key != Key::None) state.SetAxis(e.key, e.x);
             break;
@@ -171,6 +172,20 @@ void ApplyWindowEvents(std::span<const WindowEvent> events, input::InputState& s
         default: break;
         }
     }
+}
+
+void Window::PushUtf16Character(u16 unit) {
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+        pending_high_surrogate_ = unit;
+        return;
+    }
+    u32 codepoint = unit;
+    if (unit >= 0xDC00 && unit <= 0xDFFF) {
+        if (pending_high_surrogate_ == 0) return;
+        codepoint = 0x10000u + ((static_cast<u32>(pending_high_surrogate_) - 0xD800u) << 10) + (unit - 0xDC00u);
+    }
+    pending_high_surrogate_ = 0;
+    PushEvent({.type = WindowEventType::Char, .codepoint = codepoint});
 }
 
 std::vector<WindowEvent> Window::TakeEvents() {

@@ -163,26 +163,37 @@ public:
     struct WheelSample {
         f32 x, y, delta;
         usize preceding_pointers = 0;
+        usize order = 0;
     };
     void AddWheel(f32 delta) {
         if (delta == 0.0f) return;
         values_[Index(Key::MouseWheel)] += delta;
         const auto& mouse = pointers_[0];
-        if (mouse.active) wheel_samples_.push_back({mouse.x, mouse.y, delta, pointer_samples_.size()});
+        if (mouse.active) wheel_samples_.push_back({mouse.x, mouse.y, delta, pointer_samples_.size(), sample_order_++});
         else wheel_without_position_ += delta;
     }
     std::span<const WheelSample> WheelSamples() const { return wheel_samples_; }
     f32 WheelWithoutPosition() const { return wheel_without_position_; }
 
+    // Committed printable Unicode scalars, not key presses or IME preedit.
+    struct TextSample { u32 codepoint; usize preceding_pointers, order; };
+    void AddTextSample(u32 codepoint) {
+        if (codepoint < 0x20 || codepoint == 0x7F || (codepoint >= 0xD800 && codepoint <= 0xDFFF) || codepoint > 0x10FFFF) return;
+        text_samples_.push_back({codepoint, pointer_samples_.size(), sample_order_++});
+    }
+    std::span<const TextSample> TextSamples() const { return text_samples_; }
+
     f32 Value(Key key) const { return values_[Index(key)]; }
     bool IsDown(Key key) const { return values_[Index(key)] >= 0.5f; }
 
-    // After frame input has been processed: resets deltas and pointer samples.
+    // After frame input has been processed: resets deltas and ordered samples.
     void EndFrame() {
         for (Key key : {Key::MouseX, Key::MouseY, Key::MouseWheel}) {
             SetAxis(key, 0.0f);
         }
         pointer_samples_.clear();
+        text_samples_.clear();
+        sample_order_ = 0;
     }
     // Everything released and centred (e.g. the window lost focus).
     void Clear() {
@@ -190,6 +201,8 @@ public:
         pointers_ = {};
         touch_ids_ = {};
         pointer_samples_.clear();
+        text_samples_.clear();
+        sample_order_ = 0;
         wheel_samples_.clear();
         wheel_without_position_ = 0.0f;
         ++clear_generation_;
@@ -256,6 +269,8 @@ private:
     std::array<Pointer, kMaxPointers> pointers_{};
     std::array<TouchId, kMaxPointers> touch_ids_{};
     std::vector<PointerSample> pointer_samples_;
+    std::vector<TextSample> text_samples_;
+    usize sample_order_ = 0;
     u64 clear_generation_ = 0;
     std::vector<WheelSample> wheel_samples_;
     f32 wheel_without_position_ = 0.0f;

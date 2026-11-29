@@ -72,6 +72,34 @@ AETHER_TEST(Window_EventsFeedInputState) {
     CHECK(!state.IsDown(Key::MouseLeft) && state.Value(Key::GamepadLeftStickX) == 0);
 }
 
+AETHER_TEST(Window_Utf16CharacterUnitsBecomeScalars) {
+    Window window(WindowDesc{.visible = false});
+    (void)window.TakeEvents();
+    window.PushUtf16Character('A');
+    window.PushUtf16Character(0x1780);
+    window.PushUtf16Character(0xD83D); // U+1F600, high unit in the first drain
+    const auto first = window.TakeEvents();
+    CHECK(first.size() == 2);
+    if (first.size() == 2) {
+        CHECK(first[0].type == WindowEventType::Char && first[0].codepoint == 'A');
+        CHECK(first[1].type == WindowEventType::Char && first[1].codepoint == 0x1780);
+    }
+    window.PushUtf16Character(0xDE00);
+    window.PushUtf16Character(0xDC00); // stray low unit
+    window.PushUtf16Character(0xD83D);
+    window.PushEvent({.type = WindowEventType::Focus, .down = false});
+    window.PushUtf16Character(0xDE00); // no cross-focus pairing
+    window.PushUtf16Character(0xD800);
+    window.PushUtf16Character('B'); // an unpaired high unit must not swallow BMP text
+    const auto second = window.TakeEvents();
+    CHECK(second.size() == 3);
+    if (second.size() == 3) {
+        CHECK(second[0].type == WindowEventType::Char && second[0].codepoint == 0x1F600);
+        CHECK(second[1].type == WindowEventType::Focus && !second[1].down);
+        CHECK(second[2].type == WindowEventType::Char && second[2].codepoint == 'B');
+    }
+}
+
 #if defined(AETHER_HAS_WINDOW) && !defined(_WIN32)
 AETHER_TEST(Window_GlfwWindowUnderADisplay) {
     if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY")) {
