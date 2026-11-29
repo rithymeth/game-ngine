@@ -18,6 +18,45 @@ bool Shown(const Widget* w) {
     return true;
 }
 
+// A layer laid out in the current safe area. The anchor comes from an
+// already arranged owner, so only the popup itself is mirrored by Viewport.
+class PopupLayer final : public Widget {
+public:
+    PopupLayer(const Viewport& viewport, Rect anchor) : viewport_(viewport), anchor_(anchor) { clip_children = true; }
+    const char* TypeName() const override { return "PopupLayer"; }
+    i32 MaxChildren() const override { return 1; }
+
+protected:
+    void ArrangeChildren(const LayoutContext& ctx) override {
+        if (children_.empty()) return;
+        Widget& child = *children_.front();
+        const Rect safe = Geometry();
+        const Vec2 desired = child.DesiredSize();
+        const f32 top = std::clamp(anchor_.y, safe.y, safe.Bottom());
+        const f32 bottom = std::clamp(anchor_.Bottom(), safe.y, safe.Bottom());
+        const f32 above = top - safe.y;
+        const f32 below = safe.Bottom() - bottom;
+        const bool open_above = desired.y > below && above > below;
+        const f32 width = std::min(desired.x, safe.w);
+        f32 height = std::min(desired.y, open_above ? above : below);
+        f32 y = open_above ? top - height : bottom;
+        // If the owner fills most of the viewport, keep at least a useful
+        // slice of the options by allowing it to be covered.
+        if (height < std::min(desired.y, 32.0f)) {
+            height = std::min(desired.y, safe.h);
+            y = std::clamp(y, safe.y, safe.Bottom() - height);
+        }
+        const f32 authored_x = viewport_.direction == FlowDirection::RightToLeft
+            ? safe.x + safe.Right() - anchor_.Right() : anchor_.x;
+        const f32 x = std::clamp(authored_x, safe.x, safe.Right() - width);
+        child.Arrange({x, y, width, height}, ctx);
+    }
+
+private:
+    const Viewport& viewport_;
+    Rect anchor_;
+};
+
 struct ScrollMove {
     ScrollBox* box;
     f32 offset;
@@ -432,20 +471,12 @@ Widget* UIInputRouter::OpenPopup(std::unique_ptr<Widget> content, const Rect& be
         viewport_.Remove(popup_);
         popup_ = nullptr;
     }
-    auto root = std::make_unique<Canvas>();
+    auto root = std::make_unique<PopupLayer>(viewport_, below);
     root->name = "__popup";
-    const Rect safe = viewport_.SafeRect();
-    content->slot.auto_size = true;
-    content->slot.position = {below.x - safe.x, below.Bottom() - safe.y};
     Widget* inner = root->AddChild(std::move(content));
     popup_ = viewport_.Add(std::move(root), kPopupZ);
     popup_owner_ = owner;
     Relayout();
-    // No room below: open above instead.
-    if (inner->Geometry().Bottom() > safe.Bottom() && below.y - inner->Geometry().h >= safe.y) {
-        inner->slot.position.y = below.y - inner->Geometry().h - safe.y;
-        Relayout();
-    }
     return inner;
 }
 

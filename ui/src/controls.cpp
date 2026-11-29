@@ -442,7 +442,7 @@ void Dropdown::Open(UIInputRouter& router) {
     panel->padding = Margin::All(2);
     auto* size = panel->Add<SizeBox>();
     size->min_width = Geometry().w - 4;
-    auto* list = size->Add<VerticalBox>();
+    auto* list = size->Add<ScrollBox>()->Add<VerticalBox>();
     Button* focus = nullptr;
     for (usize i = 0; i < options.size(); ++i) {
         auto* b = list->Add<Button>();
