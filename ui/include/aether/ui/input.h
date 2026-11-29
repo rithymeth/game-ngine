@@ -65,7 +65,7 @@ private:
     void SetHovered(Widget* w);
     void HideTooltip();
     void Finish(); // deferred work after a handler
-    void Relayout() { viewport_.Layout(font_); }
+    void Relayout() { viewport_.LayoutForInput(font_); }
 
     Viewport& viewport_;
     const Font& font_;

@@ -1697,24 +1697,39 @@ void Game::UpdateUiPointers(f32 dt) {
         if (!now.down) ui_pointer_used_[i] = false;
         ui_pointers_[i] = now;
     };
-    // Window events can contain several transitions before one simulation
-    // tick. Direct input hosts can still set only the final snapshot.
-    for (const auto& sample : input_state_.PointerSamples()) route_pointer(sample.index, sample.pointer);
-    for (usize i = 0; i < input::InputState::kMaxPointers; ++i) route_pointer(i, input_state_.GetPointer(i));
-    // The mouse and first finger also drive MouseLeft. Only suppress the
-    // final held state so a completed UI gesture cannot hide a later press.
-    if (ui_pointer_used_[0] || ui_pointer_used_[1]) input_state_.SetButton(input::Key::MouseLeft, false);
-
+    const auto pointers = input_state_.PointerSamples();
     const auto wheel_samples = input_state_.WheelSamples();
+    const auto reconcile_snapshots = [&] {
+        for (usize i = 0; i < input::InputState::kMaxPointers; ++i) route_pointer(i, input_state_.GetPointer(i));
+    };
+    // Snapshot-only hosts have no sample order, so keep their previous
+    // order of snapshot first, then wheel. Window events retain the
+    // relative order: a wheel can change the target of the next click.
+    if (pointers.empty()) reconcile_snapshots();
+    usize consumed = 0;
+    const auto route_until = [&](usize end) {
+        while (consumed < end) {
+            const auto& sample = pointers[consumed++];
+            route_pointer(sample.index, sample.pointer);
+        }
+    };
     if (!wheel_samples.empty()) {
         f32 unhandled = input_state_.WheelWithoutPosition();
         for (const auto& sample : wheel_samples) {
+            route_until(sample.preceding_pointers);
             if (!router.Wheel({sample.x * ui_pointer_scale_x_, sample.y * ui_pointer_scale_y_}, sample.delta)) {
                 unhandled += sample.delta;
             }
         }
         input_state_.SetAxis(input::Key::MouseWheel, unhandled); // do not zoom gameplay behind a scrolling menu
     }
+    if (!pointers.empty()) {
+        route_until(pointers.size());
+        reconcile_snapshots();
+    }
+    // The mouse and first finger also drive MouseLeft. Only suppress the
+    // final held state so a completed UI gesture cannot hide a later press.
+    if (ui_pointer_used_[0] || ui_pointer_used_[1]) input_state_.SetButton(input::Key::MouseLeft, false);
     router.Tick(dt);
 }
 
