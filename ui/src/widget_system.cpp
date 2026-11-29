@@ -206,7 +206,7 @@ Entity UISystem::CreateWidget(const std::string& layout, i32 z) {
             in->binder->Update();
         }
     }
-    viewport_.Layout(router_.GetFont());
+    viewport_.LayoutForInput(router_.GetFont());
     return e;
 }
 
@@ -216,7 +216,7 @@ void UISystem::RemoveWidget(Entity e) {
         instances_.erase(e.index);
     }
     if (world_.IsAlive(e) && world_.GetComponent<WidgetComponent>(e) != nullptr) world_.RemoveComponent<WidgetComponent>(e);
-    viewport_.Layout(router_.GetFont());
+    viewport_.LayoutForInput(router_.GetFont());
 }
 
 bool UISystem::FocusWidget(Entity e, const std::string& widget) {
@@ -380,7 +380,7 @@ void UISystem::Update(f32 dt) {
             it = instances_.erase(it);
         }
     }
-    viewport_.Layout(router_.GetFont());
+    viewport_.LayoutForInput(router_.GetFont());
 }
 
 } // namespace aether::ui

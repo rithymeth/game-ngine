@@ -55,6 +55,10 @@ public:
     void SetFonts(const FontLibrary* fonts) { fonts_ = fonts; }
     const FontLibrary* Fonts() const { return fonts_; }
 
+    // Retain the last displayed font metrics for simulation-side layout.
+    // Headless viewports use their own fallback until they have been drawn.
+    void LayoutForDisplay(std::shared_ptr<const Font> font);
+    void LayoutForInput(const Font& fallback);
     void Layout(const Font& font);
     // Pixels (layout, then scaled).
     DrawList Paint(const Font& font) const;
@@ -68,6 +72,7 @@ private:
     };
     Vec2 size_{1920.0f, 1080.0f};
     Margin safe_;
+    std::shared_ptr<const Font> display_font_;
     std::vector<LayerEntry> layers_;
     const FontLibrary* fonts_ = nullptr;
 };

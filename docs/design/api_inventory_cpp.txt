@@ -7413,6 +7413,8 @@
   std::unique_ptr<Widget>Remove(Widget*root)
   usize LayerCount()const
   void Layout(const Font&font)
+  void LayoutForDisplay(std::shared_ptr<const Font>font)
+  void LayoutForInput(const Font&fallback)
   void SetFonts(const FontLibrary*fonts)
   void SetSafeArea(const Margin&pixels)
   void SetSize(Vec2 pixels)

@@ -1665,12 +1665,12 @@ void Game::UpdateUiPointers(f32 dt) {
     if (!runtime_ || !runtime_->ui_router || runtime_->ui_viewport.LayerCount() == 0) return;
     ui::UIInputRouter& router = *runtime_->ui_router;
     // A windowed player lays the UI out as it draws; without a renderer (tests, the MCP server) nobody has, and a layer nobody has laid out has no
-    // rectangles to hit. Lay it out here, once per layer, with the built-in font (its size, 1920 x 1080 unless a renderer set one, is the pixel space
+    // rectangles to hit. Use the display metrics when known, or the built-in font otherwise (its size, 1920 x 1080 unless a renderer set one, is the pixel space
     // pointers are in).
     for (usize layer = 0; layer < runtime_->ui_viewport.LayerCount(); ++layer) {
         const ui::Widget* root = runtime_->ui_viewport.Layer(layer);
         if (root != nullptr && root->Geometry().Empty()) {
-            runtime_->ui_viewport.Layout(runtime_->ui_font);
+            runtime_->ui_viewport.LayoutForInput(runtime_->ui_font);
             break;
         }
     }
