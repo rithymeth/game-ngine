@@ -28,6 +28,12 @@ inline int& FailureCount() {
     return count;
 }
 
+// Set by an optional test when a prerequisite really is unavailable.
+inline std::string& SkipReason() {
+    static std::string reason;
+    return reason;
+}
+
 struct Registrar {
     Registrar(const std::string& name, std::function<void()> fn) {
         Registry().push_back({name, std::move(fn)});
@@ -95,10 +101,13 @@ inline bool Selected(const std::string& name) {
 
 inline int RunAll() {
     int passed = 0;
-    std::size_t ran = 0;
+    std::size_t selected = 0, skipped = 0;
+    const char* required = std::getenv("AETHER_TEST_REQUIRE_RUN");
+    const bool require_run = required != nullptr && std::string(required) == "1";
     for (auto& test : Registry()) {
         if (!Selected(test.name)) continue;
-        ++ran;
+        ++selected;
+        SkipReason().clear();
         int before = FailureCount();
         CurrentTest() = test.name.c_str();
         // A test body that throws must fail that test, not end the run. Several suites call Json and filesystem APIs that
@@ -118,15 +127,23 @@ inline int RunAll() {
             std::printf("  threw: %s\n", thrown.c_str());
             ++FailureCount();
         }
-        if (FailureCount() == before) {
+        if (FailureCount() != before) {
+            std::printf("[FAIL] %s\n", test.name.c_str());
+        } else if (!SkipReason().empty()) {
+            std::printf("[SKIP] %s: %s\n", test.name.c_str(), SkipReason().c_str());
+            ++skipped;
+        } else {
             std::printf("[PASS] %s\n", test.name.c_str());
             ++passed;
-        } else {
-            std::printf("[FAIL] %s\n", test.name.c_str());
         }
     }
-    std::printf("\n%d/%zu tests passed\n", passed, ran);
-    return FailureCount() == 0 ? 0 : 1;
+    std::printf("\n%d/%zu tests passed\n", passed, selected - skipped);
+    if (skipped != 0) std::printf("%zu tests skipped\n", skipped);
+    if (selected == 0) std::fprintf(stderr, "No tests matched AETHER_TEST_FILTER.\n");
+    if (require_run && skipped != 0) {
+        std::fprintf(stderr, "AETHER_TEST_REQUIRE_RUN=1: at least one selected test did not run.\n");
+    }
+    return FailureCount() == 0 && selected != 0 && (!require_run || skipped == 0) ? 0 : 1;
 }
 
 } // namespace aether::test
@@ -135,6 +152,14 @@ inline int RunAll() {
     static void name();                                                                            \
     static ::aether::test::Registrar registrar_##name(#name, name);                                \
     static void name()
+
+// An optional prerequisite is not present. Any earlier failing check still fails the test.
+#define AETHER_SKIP(reason)                                                                        \
+    do {                                                                                           \
+        ::aether::test::SkipReason() = (reason);                                                     \
+        if (::aether::test::SkipReason().empty()) ::aether::test::SkipReason() = "prerequisite unavailable"; \
+        return;                                                                                    \
+    } while (0)
 
 #define AETHER_CHECK(cond)                                                                         \
     do {                                                                                           \

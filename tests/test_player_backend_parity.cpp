@@ -293,7 +293,7 @@ AETHER_TEST(Player_ACookedSkyLooksTheSameAsOnePrefilteredAtLoad) {
 
 AETHER_TEST(Player_PackagedHudUploadsNewGlyphsAndKeepsEarlierQuadsAfterAtlasGrowth) {
     const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("Vulkan and D3D12 are not built");
 
     const auto dir = fs::temp_directory_path() / "aether_dynamic_hud" / assets::ToString(assets::NewAssetGuid());
     fs::create_directories(dir);
@@ -405,7 +405,7 @@ AETHER_TEST(Player_PackagedHudUploadsNewGlyphsAndKeepsEarlierQuadsAfterAtlasGrow
 
 AETHER_TEST(Player_PackagedHudKeepsPaintedHitBoundsBetweenDraws) {
     const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("Vulkan and D3D12 are not built");
 
     const auto dir = fs::temp_directory_path() / "aether_hud_hit_metrics" / assets::ToString(assets::NewAssetGuid());
     fs::create_directories(dir);
@@ -502,7 +502,7 @@ AETHER_TEST(Player_PackagedHudKeepsPaintedHitBoundsBetweenDraws) {
 
 AETHER_TEST(Player_PackagedHudUsesFallbackGlyphsWithBothFacesPresent) {
     const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("Vulkan and D3D12 are not built");
 
     const auto assets = fs::path(AETHER_REPO_ASSETS_DIR);
     const auto primary = assets / "fonts/Roboto-Medium.ttf";
@@ -621,7 +621,7 @@ AETHER_TEST(Player_PackagedHudUsesFallbackGlyphsWithBothFacesPresent) {
 
 AETHER_TEST(Player_ShippingHudUsesLocalizedImageOnLiveLanguageSwitch) {
     const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("Vulkan and D3D12 are not built");
 
     const auto root = fs::temp_directory_path() / "aether_localized_hud_art" / assets::ToString(assets::NewAssetGuid());
     ProjectPaths paths;
