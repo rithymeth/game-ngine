@@ -4,6 +4,7 @@
 #include "aether/gfx/rhi/command_list.h"
 #include "aether/gfx/rhi/device.h"
 #include "aether/player/game.h"
+#include "aether/platform/window.h"
 #include "aether/pak/pak.h"
 #include "aether/ui/basic.h"
 #include "aether/ui/controls.h"
@@ -479,11 +480,23 @@ AETHER_TEST(Player_PackagedHudKeepsPaintedHitBoundsBetweenDraws) {
         AETHER_CHECK(button->Geometry().Right() == painted.Right());
         click_edge();
         AETHER_CHECK(clicks == 1);
+
+        // Even a wheel notch not handled by the button asks the router
+        // to relayout before the next pointer transition in the batch.
+        const WindowEvent move{.type = WindowEventType::MouseMove,
+            .x = (headless.Right() + painted.Right()) * 0.5f, .y = painted.y + 10.0f};
+        const WindowEvent wheel{.type = WindowEventType::Scroll, .dy = -1};
+        const WindowEvent down{.type = WindowEventType::Key, .key = input::Key::MouseLeft, .down = true};
+        const WindowEvent up{.type = WindowEventType::Key, .key = input::Key::MouseLeft};
+        const WindowEvent batch[] = {move, wheel, down, up};
+        ApplyWindowEvents(batch, game.Input());
+        game.Tick(dt);
+        AETHER_CHECK(clicks == 2 && button->Geometry().Right() == painted.Right());
     }
     // The last displayed metrics remain usable even after the renderer and the GPU atlas have gone away.
     game.Tick(dt);
     click_edge();
-    AETHER_CHECK(clicks == 2);
+    AETHER_CHECK(clicks == 3);
     game.EndPlay();
 }
 

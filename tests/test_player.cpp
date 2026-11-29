@@ -1218,7 +1218,14 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     scroll->slot.anchors = ui::Anchors::Point(0, 0);
     scroll->slot.position = {620, 210};
     scroll->slot.size = {200, 100};
-    scroll->Add<ui::Spacer>(ui::Vec2{100, 360});
+    auto* rows = scroll->Add<ui::Canvas>();
+    for (int i = 0; i < 6; ++i) {
+        auto* row = rows->Add<ui::Button>();
+        row->name = "LogRow" + std::to_string(i);
+        row->slot.position = {4, i * scroll->wheel_step};
+        row->slot.size = {180, 34};
+        row->Add<ui::Text>(row->name);
+    }
     root->Add<ui::Text>("idle")->name = "Status";
     const std::string layout = ui::SaveLayout(*root);
     const std::string script_guid = assets::ToString(assets::NewAssetGuid());
@@ -1434,6 +1441,42 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     ApplyWindowEvents(split, in);
     game.Tick(1.0f / 60.0f);
     CHECK(log->Offset() == log->wheel_step && game.InputActions().GetAxis1D("Zoom") == -1.0f);
+
+    auto* first_row = dynamic_cast<ui::Button*>(viewport->Find("LogRow0"));
+    auto* next_row = dynamic_cast<ui::Button*>(viewport->Find("LogRow1"));
+    CHECK(first_row != nullptr && next_row != nullptr);
+    if (first_row == nullptr || next_row == nullptr) return;
+    std::vector<int> selected;
+    first_row->on_clicked = [&] { selected.push_back(0); };
+    next_row->on_clicked = [&] { selected.push_back(1); };
+    const auto reset_rows = [&] {
+        log->ScrollTo(0);
+        viewport->Layout(font);
+        selected.clear();
+    };
+    // At this point a single notch puts row 1 exactly where row 0 was.
+    // Delivering the same ordered input over two ticks is the control.
+    reset_rows();
+    ApplyWindowEvents(log_events, in);
+    game.Tick(1.0f / 60.0f);
+    const WindowEvent row_click[] = {press, release};
+    ApplyWindowEvents(row_click, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(selected == std::vector<int>{1});
+
+    reset_rows();
+    const WindowEvent wheel_then_click[] = {over_log, wheel, press, release};
+    ApplyWindowEvents(wheel_then_click, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(selected == std::vector<int>{1} && log->Offset() == log->wheel_step &&
+          game.InputActions().GetAxis1D("Zoom") == 0.0f);
+
+    reset_rows();
+    const WindowEvent click_then_wheel[] = {over_log, press, release, wheel};
+    ApplyWindowEvents(click_then_wheel, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(selected == std::vector<int>{0} && log->Offset() == log->wheel_step &&
+          game.InputActions().GetAxis1D("Zoom") == 0.0f);
     game.EndPlay();
 }
 

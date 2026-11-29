@@ -158,14 +158,17 @@ public:
         values_[Index(Key::MouseX)] += dx;
         values_[Index(Key::MouseY)] += dy;
     }
-    // Keep each wheel delta at the cursor's position when it arrived, while
-    // still exposing their summed value as the ordinary gameplay axis.
-    struct WheelSample { f32 x, y, delta; };
+    // Keep each wheel delta at the cursor's position and its order relative
+    // to pointer transitions, while exposing the sum as a gameplay axis.
+    struct WheelSample {
+        f32 x, y, delta;
+        usize preceding_pointers = 0;
+    };
     void AddWheel(f32 delta) {
         if (delta == 0.0f) return;
         values_[Index(Key::MouseWheel)] += delta;
         const auto& mouse = pointers_[0];
-        if (mouse.active) wheel_samples_.push_back({mouse.x, mouse.y, delta});
+        if (mouse.active) wheel_samples_.push_back({mouse.x, mouse.y, delta, pointer_samples_.size()});
         else wheel_without_position_ += delta;
     }
     std::span<const WheelSample> WheelSamples() const { return wheel_samples_; }
