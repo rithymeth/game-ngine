@@ -1687,19 +1687,24 @@ void Game::UpdateUiPointers(f32 dt) {
         ui_pointers_ = {};
         ui_pointer_used_ = {};
     }
-    for (usize i = 0; i < input::InputState::kMaxPointers; ++i) {
-        const input::InputState::Pointer now = input_state_.GetPointer(i);
+    const auto route_pointer = [&](usize i, input::InputState::Pointer now) {
         const input::InputState::Pointer before = ui_pointers_[i];
         const ui::Vec2 at{now.x * ui_pointer_scale_x_, now.y * ui_pointer_scale_y_};
         const u32 id = static_cast<u32>(i);
         if (now.active && (!before.active || now.x != before.x || now.y != before.y)) router.PointerMove(at, id);
         if (now.active && now.down && !before.down) ui_pointer_used_[i] = router.PointerDown(at, 0, id);
         if (!now.down && before.down) router.PointerUp(at, 0, id);
-        // The mouse and the first finger are also Key::MouseLeft: gameplay must not see a press the UI took.
-        if (ui_pointer_used_[i] && now.down && i <= 1) input_state_.SetButton(input::Key::MouseLeft, false);
         if (!now.down) ui_pointer_used_[i] = false;
         ui_pointers_[i] = now;
-    }
+    };
+    // Window events can contain several transitions before one simulation
+    // tick. Direct input hosts can still set only the final snapshot.
+    for (const auto& sample : input_state_.PointerSamples()) route_pointer(sample.index, sample.pointer);
+    for (usize i = 0; i < input::InputState::kMaxPointers; ++i) route_pointer(i, input_state_.GetPointer(i));
+    // The mouse and first finger also drive MouseLeft. Only suppress the
+    // final held state so a completed UI gesture cannot hide a later press.
+    if (ui_pointer_used_[0] || ui_pointer_used_[1]) input_state_.SetButton(input::Key::MouseLeft, false);
+
     const auto wheel_samples = input_state_.WheelSamples();
     if (!wheel_samples.empty()) {
         f32 unhandled = input_state_.WheelWithoutPosition();
