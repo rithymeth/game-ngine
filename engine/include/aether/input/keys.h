@@ -175,11 +175,21 @@ public:
     std::span<const WheelSample> WheelSamples() const { return wheel_samples_; }
     f32 WheelWithoutPosition() const { return wheel_without_position_; }
 
-    // Committed printable Unicode scalars, not key presses or IME preedit.
-    struct TextSample { u32 codepoint; usize preceding_pointers, order; };
+    // Committed printable Unicode or a Backspace/Delete transition.
+    // Other keyboard controls remain device snapshots, not text.
+    struct TextSample {
+        u32 codepoint;
+        usize preceding_pointers, order;
+        Key deletion_key = Key::None;
+        bool down = false;
+    };
     void AddTextSample(u32 codepoint) {
         if (codepoint < 0x20 || codepoint == 0x7F || (codepoint >= 0xD800 && codepoint <= 0xDFFF) || codepoint > 0x10FFFF) return;
         text_samples_.push_back({codepoint, pointer_samples_.size(), sample_order_++});
+    }
+    void AddDeletionTransition(Key key, bool down) {
+        if ((key != Key::Backspace && key != Key::Delete) || IsDown(key) == down) return;
+        text_samples_.push_back({0, pointer_samples_.size(), sample_order_++, key, down});
     }
     std::span<const TextSample> TextSamples() const { return text_samples_; }
 

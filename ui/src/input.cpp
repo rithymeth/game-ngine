@@ -443,8 +443,28 @@ bool UIInputBridge::Fire(Pad pad, bool down, f32 dt, bool repeats) {
     return true;
 }
 
-void UIInputBridge::Update(const input::InputState& s, f32 dt) {
+void UIInputBridge::ReplayDeletionKey(input::Key key, bool down) {
+    if (key == input::Key::Backspace) {
+        if (Fire(Backspace, down, 0.0f, false)) router_.Key(EditKey::Backspace);
+    } else if (key == input::Key::Delete) {
+        if (Fire(Delete, down, 0.0f, false)) router_.Key(EditKey::Delete);
+    }
+}
+
+void UIInputBridge::CancelDeletionKeys() {
+    ReplayDeletionKey(input::Key::Backspace, false);
+    ReplayDeletionKey(input::Key::Delete, false);
+}
+
+void UIInputBridge::Update(const input::InputState& s, f32 dt) { Update(s, dt, false); }
+
+void UIInputBridge::Update(const input::InputState& s, f32 dt, bool deletion_edges_replayed) {
     using input::Key;
+    const auto replayed = [&](Key key) {
+        if (!deletion_edges_replayed) return false;
+        for (const auto& sample : s.TextSamples()) if (sample.deletion_key == key) return true;
+        return false;
+    };
     const bool shift = s.IsDown(Key::LeftShift) || s.IsDown(Key::RightShift);
     const bool ctrl = s.IsDown(Key::LeftCtrl) || s.IsDown(Key::RightCtrl);
     const Widget* focused = router_.Focused();
@@ -463,8 +483,8 @@ void UIInputBridge::Update(const input::InputState& s, f32 dt) {
     const bool accept = s.IsDown(Key::Enter) || s.IsDown(Key::GamepadA) || (!typing && s.IsDown(Key::Space));
     if (Fire(Accept, accept, dt, false)) router_.Accept();
     if (Fire(Cancel, s.IsDown(Key::Escape) || s.IsDown(Key::GamepadB), dt, false)) router_.Cancel();
-    if (Fire(Backspace, typing && s.IsDown(Key::Backspace), dt, true)) router_.Key(EditKey::Backspace, shift);
-    if (Fire(Delete, typing && s.IsDown(Key::Delete), dt, true)) router_.Key(EditKey::Delete, shift);
+    if (!replayed(Key::Backspace) && Fire(Backspace, typing && s.IsDown(Key::Backspace), dt, true)) router_.Key(EditKey::Backspace, shift);
+    if (!replayed(Key::Delete) && Fire(Delete, typing && s.IsDown(Key::Delete), dt, true)) router_.Key(EditKey::Delete, shift);
     if (Fire(EditLeft, typing && s.IsDown(Key::Left), dt, true)) router_.Key(EditKey::Left, shift);
     if (Fire(EditRight, typing && s.IsDown(Key::Right), dt, true)) router_.Key(EditKey::Right, shift);
     if (Fire(Home, typing && s.IsDown(Key::Home), dt, false)) router_.Key(EditKey::Home, shift);
