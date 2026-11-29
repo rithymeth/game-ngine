@@ -515,3 +515,77 @@ AETHER_TEST(UI_TextInputDropdownListAndTooltips) {
     s.viewport.Remove(s.canvas);
     AETHER_CHECK(!s.router.PointerMove({1210, 110}) && s.router.Hovered() == nullptr && !s.router.Accept() && s.router.Focused() == nullptr);
 }
+
+AETHER_TEST(UI_ListViewCancelsInputWhenAPooledRowChangesItem) {
+    Screen s;
+    auto* list = s.Place<ListView>({100, 100, 200, 80});
+    list->item_count = 4;
+    list->item_height = list->wheel_step = 40.0f;
+    std::vector<usize> clicked, released;
+    list->make_row = [] {
+        auto row = std::make_unique<Canvas>();
+        auto* button = row->Add<Button>();
+        button->slot.anchors = Anchors::Stretch();
+        return row;
+    };
+    list->bind_row = [&](Widget& row, usize item, bool) {
+        auto* button = static_cast<Button*>(row.Child(0));
+        button->on_clicked = [&, item] { clicked.push_back(item); };
+        button->on_released = [&, item] { released.push_back(item); };
+    };
+    const Vec2 at{120, 120};
+    s.Layout();
+    auto* first = static_cast<Button*>(list->Child(0)->Child(0));
+    s.router.PointerDown(at);
+    s.Layout(); // relayout of the same binding leaves the press intact
+    s.router.PointerUp(at);
+    AETHER_CHECK(clicked == std::vector<usize>{0} && released == clicked);
+    clicked.clear();
+    released.clear();
+
+    s.router.PointerDown(at);
+    AETHER_CHECK(first->IsPressed() && s.router.Captured() == first);
+    AETHER_CHECK(s.router.Wheel(at, -1));
+    AETHER_CHECK(list->ItemOfRow(first->Parent()) == 1 && list->RowWidgets() == 2);
+    AETHER_CHECK(!first->IsPressed() && s.router.Captured() == nullptr);
+    s.router.PointerUp(at);
+    AETHER_CHECK(clicked.empty() && released.empty());
+    AETHER_CHECK(!s.router.Accept() && clicked.empty()); // old keyboard focus must not activate item 1 either
+    s.Click(at);
+    AETHER_CHECK(clicked == std::vector<usize>{1} && released == clicked);
+
+    // Rebinding away and back before the next router event still cancels
+    // the old press even though the item index looks identical at release.
+    clicked.clear();
+    s.router.PointerDown(at);
+    list->ScrollTo(80.0f);
+    s.Layout();
+    list->ScrollTo(40.0f);
+    s.Layout();
+    s.router.PointerUp(at);
+    AETHER_CHECK(clicked.empty() && !first->IsPressed());
+}
+
+AETHER_TEST(UI_ListViewNeverActivatesASelectionRemovedByDataShrink) {
+    Screen s;
+    auto* list = s.Place<ListView>({100, 100, 200, 80});
+    list->item_count = 10;
+    list->make_row = [] { return std::make_unique<Text>("Row"); };
+    std::vector<i64> activated;
+    list->on_activated = [&](i64 item) { activated.push_back(item); };
+    s.Layout();
+    s.router.SetFocus(list);
+    list->Select(9);
+    AETHER_CHECK(s.router.Accept() && activated == std::vector<i64>{9});
+    activated.clear();
+
+    list->item_count = 2;
+    AETHER_CHECK(!s.router.Accept() && activated.empty()); // even before a new layout
+    s.Layout();
+    AETHER_CHECK(list->selected == -1 && !s.router.Accept());
+    AETHER_CHECK(s.router.Navigate(NavDirection::Down) && s.router.Accept());
+    AETHER_CHECK(activated == std::vector<i64>{0});
+    list->item_count = 1;
+    s.Layout();
+    AETHER_CHECK(s.router.Accept() && activated == std::vector<i64>({0, 0})); // surviving index is kept
+}

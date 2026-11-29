@@ -55,6 +55,7 @@ public:
 
     bool OnPointerDown(const PointerEvent&, UIInputRouter&) override;
     void OnPointerUp(const PointerEvent&, bool inside, UIInputRouter&) override;
+    void OnPointerCaptureLost() override { pressed_ = false; }
     bool OnAccept(UIInputRouter&) override;
     void OnHover(bool hovered) override;
     void Click(); // what a click does (tests and scripts)
@@ -87,6 +88,7 @@ public:
     bool OnPointerDown(const PointerEvent& e, UIInputRouter&) override;
     void OnPointerMove(const PointerEvent& e, UIInputRouter&) override;
     void OnPointerUp(const PointerEvent& e, bool inside, UIInputRouter&) override;
+    void OnPointerCaptureLost() override { active_ = false; value = {}; }
 
 protected:
     Vec2 ComputeDesired(const LayoutContext&) override { return {160.0f, 160.0f}; }
@@ -235,6 +237,7 @@ public:
     ListView() { clip_children = true; }
     const char* TypeName() const override { return "ListView"; }
     i32 MaxChildren() const override { return -1; } // its rows (it manages them)
+    // A selection removed by a data shrink clears without activating anything.
     usize item_count = 0;
     f32 item_height = 40.0f;
     std::function<std::unique_ptr<Widget>()> make_row;
