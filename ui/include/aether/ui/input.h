@@ -58,7 +58,7 @@ public:
 private:
     Vec2 ToLayout(Vec2 pixel) const;
     bool Alive(const Widget* w) const;
-    void Sanitize(); // forget widgets that are gone or rebound
+    void Sanitize(); // forget widgets that are hidden, gone, or rebound
     static u64 InputBinding(const Widget* w);
     static Widget* InteractiveOf(Widget* w);
     static bool Within(const Widget* w, const Widget* root);
