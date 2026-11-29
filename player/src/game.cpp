@@ -1348,7 +1348,7 @@ void Game::BuildFrame() {
         // without one never sees its input used here); scripts read the clicks next frame through UI.WasClicked.
         if (runtime_ && runtime_->ui_bridge && runtime_->ui_viewport.LayerCount() > 0) {
             if (ui_held_.empty()) {
-                runtime_->ui_bridge->Update(input_state_, frame.dt);
+                runtime_->ui_bridge->Update(input_state_, frame.dt, true);
             } else {
                 // On-screen controls write gameplay keys into input_state_.
                 // Do not route those same values back into the UI that produced them.
@@ -1357,7 +1357,7 @@ void Game::BuildFrame() {
                     if (held.key_a != input::Key::None) navigation.SetAxis(held.key_a, 0.0f);
                     if (held.key_b != input::Key::None) navigation.SetAxis(held.key_b, 0.0f);
                 }
-                runtime_->ui_bridge->Update(navigation, frame.dt);
+                runtime_->ui_bridge->Update(navigation, frame.dt, true);
             }
         }
 #if AETHER_GAME_AI
@@ -1694,6 +1694,7 @@ void Game::UpdateUiPointers(f32 dt) {
         // Losing focus cancels a UI gesture; treating it as a pointer-up
         // could click whichever button was being held when focus changed.
         ui_input_clear_generation_ = input_state_.ClearGeneration();
+        if (runtime_->ui_bridge) runtime_->ui_bridge->CancelDeletionKeys();
         for (usize i = 0; i < ui_pointers_.size(); ++i) {
             const auto& before = ui_pointers_[i];
             if (i == 0 || before.down) {
@@ -1736,8 +1737,12 @@ void Game::UpdateUiPointers(f32 dt) {
         if (text < text_samples.size() && (wheel == wheel_samples.size() || text_samples[text].order < wheel_samples[wheel].order)) {
             const auto sample = text_samples[text++];
             route_until(sample.preceding_pointers);
-            char bytes[4];
-            router.Text(EncodeCommittedText(sample.codepoint, bytes));
+            if (sample.deletion_key != input::Key::None) {
+                if (runtime_->ui_bridge) runtime_->ui_bridge->ReplayDeletionKey(sample.deletion_key, sample.down);
+            } else {
+                char bytes[4];
+                router.Text(EncodeCommittedText(sample.codepoint, bytes));
+            }
         } else {
             const auto sample = wheel_samples[wheel++];
             route_until(sample.preceding_pointers);

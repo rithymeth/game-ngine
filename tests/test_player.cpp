@@ -1506,6 +1506,75 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     game.Tick(1.0f / 60.0f);
     CHECK(first_entry != nullptr && first_entry->text == "A\xE1\x9E\x80" "B");
     CHECK(second_entry != nullptr && second_entry->text == "\xF0\x9F\x98\x80");
+    if (first_entry == nullptr || second_entry == nullptr) return;
+
+    // Real editing key events, not the filtered WM_CHAR backspace byte.
+    const WindowEvent back_down{.type = WindowEventType::Key, .key = Key::Backspace, .down = true};
+    const WindowEvent back_up{.type = WindowEventType::Key, .key = Key::Backspace};
+    const WindowEvent delete_down{.type = WindowEventType::Key, .key = Key::Delete, .down = true};
+    const WindowEvent delete_up{.type = WindowEventType::Key, .key = Key::Delete};
+    const auto send = [&](std::span<const WindowEvent> events, f32 dt = 1.0f / 60.0f) {
+        ApplyWindowEvents(events, in);
+        game.Tick(dt);
+    };
+    first_entry->SetText("");
+    const WindowEvent undo_typo[] = {field0, press, release, typed('A'), typed(0x1780), back_down, back_up};
+    send(undo_typo);
+    CHECK(first_entry->text == "A");
+    const WindowEvent before_text[] = {back_down, back_up, typed('B')};
+    send(before_text);
+    CHECK(first_entry->text == "B");
+
+    first_entry->SetText("");
+    const WindowEvent split_text[] = {typed('A'), typed(0x1780)};
+    send(split_text);
+    const WindowEvent native_repeat[] = {back_down, back_down};
+    send(native_repeat); // a repeated native down and the held snapshot must not each delete
+    CHECK(first_entry->text == "A");
+    send(std::span{&back_up, 1});
+    CHECK(first_entry->text == "A");
+
+    // Delete goes to the field that owns focus at its original position.
+    first_entry->SetText("");
+    second_entry->SetText("\xF0\x9F\x98\x80" "Z");
+    const WindowEvent field1_start{.type = WindowEventType::MouseMove, .x = 332, .y = 430};
+    const WindowEvent transfer[] = {typed('X'), back_down, back_up, field1_start, press, release, delete_down, delete_up, typed('Y')};
+    send(transfer);
+    CHECK(first_entry->text.empty() && second_entry->text == "YZ");
+
+    // Keep the held-key repeat cadence and snapshot-only input path.
+    second_entry->SetText("ABCD");
+    send(std::span{&back_down, 1});
+    CHECK(second_entry->text == "ABC");
+    game.Tick(0.2f);
+    CHECK(second_entry->text == "ABC");
+    for (int i = 0; i < 17; ++i) game.Tick(1.0f / 60.0f);
+    CHECK(second_entry->text.size() < 3);
+    send(std::span{&back_up, 1});
+    second_entry->SetText("AB");
+    in.SetButton(Key::Backspace, true);
+    game.Tick(1.0f / 60.0f);
+    CHECK(second_entry->text == "A");
+    in.SetButton(Key::Backspace, false);
+    game.Tick(1.0f / 60.0f);
+
+    second_entry->SetText("AB");
+    send(std::span{&back_down, 1});
+    CHECK(second_entry->text == "A");
+    const WindowEvent field1_end{.type = WindowEventType::MouseMove, .x = 500, .y = 430};
+    const WindowEvent regain_with_edit[] = {lost, gained, field1_end, press, release, typed('X'), back_down, back_up};
+    send(regain_with_edit);
+    CHECK(second_entry->text == "A");
+
+    input::InputMappingContext raw_backspace;
+    raw_backspace.name = "RawBackspace";
+    raw_backspace.bindings.push_back({.action = "RawBackspace", .key = Key::Backspace});
+    game.InputActions().AddAction({"RawBackspace", input::ActionValueType::Bool});
+    game.InputActions().AddContext(raw_backspace);
+    const WindowEvent outside_editor[] = {move, press, release, back_down};
+    send(outside_editor);
+    CHECK(second_entry->text == "A" && game.InputActions().GetBool("RawBackspace"));
+    send(std::span{&back_up, 1});
     game.EndPlay();
 }
 
