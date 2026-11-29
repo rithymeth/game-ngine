@@ -1575,6 +1575,65 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     send(outside_editor);
     CHECK(second_entry->text == "A" && game.InputActions().GetBool("RawBackspace"));
     send(std::span{&back_up, 1});
+
+    using Commit = std::pair<int, std::string>;
+    std::vector<Commit> commits;
+    first_entry->on_committed = [&](const std::string& value) { commits.emplace_back(0, value); };
+    second_entry->on_committed = [&](const std::string& value) { commits.emplace_back(1, value); };
+    const WindowEvent enter_down{.type = WindowEventType::Key, .key = Key::Enter, .down = true};
+    const WindowEvent enter_up{.type = WindowEventType::Key, .key = Key::Enter};
+    const std::array gesture{field0, press, release, typed('A'), enter_down, enter_up, typed(0x1780)};
+    const auto replay = [&](bool split) {
+        commits.clear();
+        first_entry->SetText("");
+        if (split) {
+            send(std::span(gesture).first(4));
+            for (const auto& event : std::span(gesture).subspan(4)) send(std::span{&event, 1});
+        } else {
+            send(gesture);
+        }
+        return std::pair{commits, first_entry->text};
+    };
+    const auto split_result = replay(true);
+    CHECK(split_result.first == std::vector<Commit>{{0, "A"}} && split_result.second == "A\xE1\x9E\x80");
+    CHECK(replay(false) == split_result);
+
+    // An Enter still held at frame end shouldn't resubmit, even when a
+    // pointer click moves focus before the bridge reads its snapshot.
+    commits.clear();
+    first_entry->SetText("");
+    second_entry->SetText("");
+    const WindowEvent held_enter[] = {field0, press, release, typed('Q'), enter_down, enter_down,
+                                     field1, press, release, typed('R')};
+    send(held_enter);
+    game.Tick(1.0f / 60.0f);
+    CHECK(commits == std::vector<Commit>{{0, "Q"}} && second_entry->text == "R");
+    send(std::span{&enter_up, 1});
+
+    // Snapshot Enter and Gamepad A still accept, with no repeats.
+    const auto hold_accept = [&](Key key) {
+        in.SetButton(key, true);
+        game.Tick(1.0f / 60.0f);
+        game.Tick(1.0f / 60.0f);
+        in.SetButton(key, false);
+        game.Tick(1.0f / 60.0f);
+    };
+    hold_accept(Key::Enter);
+    hold_accept(Key::GamepadA);
+    CHECK(commits == std::vector<Commit>{{0, "Q"}, {1, "R"}, {1, "R"}});
+
+    commits.clear();
+    in.SetButton(Key::GamepadA, true);
+    game.Tick(1.0f / 60.0f);
+    const WindowEvent enter_tap[] = {enter_down, enter_up};
+    send(enter_tap); // a held alternate accept still shares the accept latch
+    CHECK(commits == std::vector<Commit>{{1, "R"}});
+    in.SetButton(Key::GamepadA, false);
+    game.Tick(1.0f / 60.0f);
+    send(std::span{&enter_down, 1});
+    const WindowEvent enter_after_regain[] = {lost, gained, enter_down, enter_up};
+    send(enter_after_regain);
+    CHECK(commits == std::vector<Commit>{{1, "R"}, {1, "R"}, {1, "R"}});
     game.EndPlay();
 }
 

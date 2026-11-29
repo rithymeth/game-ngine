@@ -1694,7 +1694,7 @@ void Game::UpdateUiPointers(f32 dt) {
         // Losing focus cancels a UI gesture; treating it as a pointer-up
         // could click whichever button was being held when focus changed.
         ui_input_clear_generation_ = input_state_.ClearGeneration();
-        if (runtime_->ui_bridge) runtime_->ui_bridge->CancelDeletionKeys();
+        if (runtime_->ui_bridge) runtime_->ui_bridge->CancelOrderedKeys();
         for (usize i = 0; i < ui_pointers_.size(); ++i) {
             const auto& before = ui_pointers_[i];
             if (i == 0 || before.down) {
@@ -1737,8 +1737,8 @@ void Game::UpdateUiPointers(f32 dt) {
         if (text < text_samples.size() && (wheel == wheel_samples.size() || text_samples[text].order < wheel_samples[wheel].order)) {
             const auto sample = text_samples[text++];
             route_until(sample.preceding_pointers);
-            if (sample.deletion_key != input::Key::None) {
-                if (runtime_->ui_bridge) runtime_->ui_bridge->ReplayDeletionKey(sample.deletion_key, sample.down);
+            if (sample.key != input::Key::None) {
+                if (runtime_->ui_bridge) runtime_->ui_bridge->ReplayOrderedKey(sample.key, sample.down);
             } else {
                 char bytes[4];
                 router.Text(EncodeCommittedText(sample.codepoint, bytes));
