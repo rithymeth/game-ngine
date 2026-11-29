@@ -402,6 +402,91 @@ AETHER_TEST(Player_PackagedHudUploadsNewGlyphsAndKeepsEarlierQuadsAfterAtlasGrow
     AETHER_CHECK(ink(settled, 0, w, 62, h) == ink(grown, 0, w, 62, h));
 }
 
+AETHER_TEST(Player_PackagedHudKeepsPaintedHitBoundsBetweenDraws) {
+    const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
+    if (!rhi::IsBackendAvailable(backend)) return;
+
+    const auto dir = fs::temp_directory_path() / "aether_hud_hit_metrics" / assets::ToString(assets::NewAssetGuid());
+    fs::create_directories(dir);
+    const auto font_path = fs::path(AETHER_REPO_ASSETS_DIR) / "fonts/Roboto-Medium.ttf";
+    ui::Canvas hud;
+    auto* play = hud.Add<ui::Button>();
+    play->name = "Play";
+    play->slot.position = {12, 12};
+    play->slot.auto_size = true;
+    play->Add<ui::Text>("WWWWWW")->size = 32;
+    const reflect::Json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", {SceneEntity({
+        {"WidgetComponent", {{"layout", "UI/Probe.aui"}, {"z", 0}, {"visible", true}}}})}}};
+    const reflect::Json manifest = {{"$type", "CookManifest"}, {"$version", 1}, {"project", "HitMetrics"},
+        {"configuration", "Shipping"}, {"startup_scene", "Scenes/Probe.ascene"}, {"fixed_timestep_hz", 60.0},
+        {"gravity", {0.0, -9.81, 0.0}}, {"layers", {"Default"}}, {"collision_matrix", reflect::Json::array()},
+        {"assets", reflect::Json::array()}, {"files", reflect::Json::array()}};
+    pak::PakWriter writer;
+    const auto pak_file = dir / "Game.apak";
+    if (!writer.Add("Manifest.json", manifest.dump()) || !writer.Add("Content/Scenes/Probe.ascene", scene.dump()) ||
+        !writer.Add("Content/UI/Probe.aui", ui::SaveLayout(hud)) || !writer.AddFile("Content/fonts/Roboto-Medium.ttf", font_path.string()) ||
+        !writer.Write(pak_file.string())) { AETHER_CHECK(false); return; }
+
+    player::GamePackage package;
+    if (!package.Mount(pak_file.string()) || !package.LoadManifest()) { AETHER_CHECK(false); return; }
+    int clicks = 0;
+    player::Game game(package);
+    if (!game.LoadStartupScene()) { AETHER_CHECK(false); return; }
+    game.BeginPlay();
+    constexpr f32 dt = 1.0f / 60.0f;
+    constexpr u32 width = 320, height = 120;
+    game.Tick(dt);
+    auto* viewport = game.Ui();
+    auto* button = viewport ? dynamic_cast<ui::Button*>(viewport->Find("Play")) : nullptr;
+    if (!button) { AETHER_CHECK(false); return; }
+    viewport->scale_settings.rule = ui::ScaleSettings::Rule::None;
+    viewport->SetSize({width, height});
+    game.Tick(dt);
+    const ui::Rect headless = button->Geometry();
+    const auto on_click = button->on_clicked;
+    button->on_clicked = [on_click, &clicks] { if (on_click) on_click(); ++clicks; };
+
+    ui::Rect painted;
+    const auto click_edge = [&] {
+        const f32 x = (headless.Right() + painted.Right()) * 0.5f;
+        const f32 y = (painted.y + std::min(headless.Bottom(), painted.Bottom())) * 0.5f;
+        auto& in = game.Input();
+        in.SetPointer(0, x, y, true, true);
+        in.SetButton(input::Key::MouseLeft, true);
+        game.Tick(dt);
+        in.SetPointer(0, x, y, false, true);
+        in.SetButton(input::Key::MouseLeft, false);
+        game.Tick(dt);
+    };
+    {
+        auto device = rhi::CreateDevice(backend, false);
+        if (!device) { AETHER_CHECK(false); return; }
+        auto target = device->CreateSwapChain(nullptr, width, height, 2);
+        if (!target) { AETHER_CHECK(false); return; }
+        player::SceneRenderer renderer(*device, *target, package);
+        auto cmd = device->CreateCommandList();
+        target->AcquireNextImage();
+        cmd->Reset();
+        renderer.Draw(game, *cmd, 0);
+        cmd->Close();
+        device->WaitForFence(device->Submit(*cmd, target.get()));
+        target->Present(false);
+        painted = button->Geometry();
+        AETHER_CHECK(painted.Right() > headless.Right() + 20);
+        game.Tick(dt); // no draw: mouse input will hit the retained layout on the following tick
+        std::printf("    HUD button right edge: headless %.1f, rendered %.1f, next tick %.1f\n",
+                    headless.Right(), painted.Right(), button->Geometry().Right());
+        AETHER_CHECK(button->Geometry().Right() == painted.Right());
+        click_edge();
+        AETHER_CHECK(clicks == 1);
+    }
+    // The last displayed metrics remain usable even after the renderer and the GPU atlas have gone away.
+    game.Tick(dt);
+    click_edge();
+    AETHER_CHECK(clicks == 2);
+    game.EndPlay();
+}
+
 AETHER_TEST(Player_PackagedHudUsesFallbackGlyphsWithBothFacesPresent) {
     const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
     if (!rhi::IsBackendAvailable(backend)) return;
