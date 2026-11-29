@@ -443,17 +443,27 @@ bool UIInputBridge::Fire(Pad pad, bool down, f32 dt, bool repeats) {
     return true;
 }
 
-void UIInputBridge::ReplayDeletionKey(input::Key key, bool down) {
-    if (key == input::Key::Backspace) {
+void UIInputBridge::ReplayOrderedKey(input::Key key, bool down) {
+    if (key == input::Key::Enter) {
+        // Enter and the snapshot accept controls share a non-repeating
+        // latch. The following snapshot must not accept this press twice.
+        if (down) {
+            if (Fire(Accept, true, 0.0f, false)) router_.Accept();
+        } else if (!other_accept_down_) {
+            held_[Accept] = false;
+        }
+    } else if (key == input::Key::Backspace) {
         if (Fire(Backspace, down, 0.0f, false)) router_.Key(EditKey::Backspace);
     } else if (key == input::Key::Delete) {
         if (Fire(Delete, down, 0.0f, false)) router_.Key(EditKey::Delete);
     }
 }
 
-void UIInputBridge::CancelDeletionKeys() {
-    ReplayDeletionKey(input::Key::Backspace, false);
-    ReplayDeletionKey(input::Key::Delete, false);
+void UIInputBridge::CancelOrderedKeys() {
+    held_[Accept] = false;
+    other_accept_down_ = false;
+    ReplayOrderedKey(input::Key::Backspace, false);
+    ReplayOrderedKey(input::Key::Delete, false);
 }
 
 void UIInputBridge::Update(const input::InputState& s, f32 dt) { Update(s, dt, false); }
@@ -462,7 +472,7 @@ void UIInputBridge::Update(const input::InputState& s, f32 dt, bool deletion_edg
     using input::Key;
     const auto replayed = [&](Key key) {
         if (!deletion_edges_replayed) return false;
-        for (const auto& sample : s.TextSamples()) if (sample.deletion_key == key) return true;
+        for (const auto& sample : s.TextSamples()) if (sample.key == key) return true;
         return false;
     };
     const bool shift = s.IsDown(Key::LeftShift) || s.IsDown(Key::RightShift);
@@ -480,8 +490,8 @@ void UIInputBridge::Update(const input::InputState& s, f32 dt, bool deletion_edg
     if (Fire(Left, left, dt, true)) router_.Navigate(NavDirection::Left);
     if (Fire(Right, right, dt, true)) router_.Navigate(NavDirection::Right);
     if (Fire(Tab, s.IsDown(Key::Tab), dt, true)) router_.Navigate(shift ? NavDirection::Previous : NavDirection::Next);
-    const bool accept = s.IsDown(Key::Enter) || s.IsDown(Key::GamepadA) || (!typing && s.IsDown(Key::Space));
-    if (Fire(Accept, accept, dt, false)) router_.Accept();
+    other_accept_down_ = s.IsDown(Key::GamepadA) || (!typing && s.IsDown(Key::Space));
+    if (Fire(Accept, s.IsDown(Key::Enter) || other_accept_down_, dt, false)) router_.Accept();
     if (Fire(Cancel, s.IsDown(Key::Escape) || s.IsDown(Key::GamepadB), dt, false)) router_.Cancel();
     if (!replayed(Key::Backspace) && Fire(Backspace, typing && s.IsDown(Key::Backspace), dt, true)) router_.Key(EditKey::Backspace, shift);
     if (!replayed(Key::Delete) && Fire(Delete, typing && s.IsDown(Key::Delete), dt, true)) router_.Key(EditKey::Delete, shift);

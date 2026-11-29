@@ -2918,9 +2918,9 @@
   std::span<const TextSample>TextSamples()const
   std::span<const WheelSample>WheelSamples()const
   u64 ClearGeneration()const
-  void AddDeletionTransition(Key key,bool down)
   void AddMouseDelta(f32 dx,f32 dy)
   void AddPointerSample(usize index,f32 x,f32 y,bool down,bool active)
+  void AddTextKeyTransition(Key key,bool down)
   void AddTextSample(u32 codepoint)
   void AddWheel(f32 delta)
   void Clear()
@@ -7324,14 +7324,14 @@
   static bool Within(const Widget*w,const Widget*root)
   static void SetModal(input::InputSystem&system,bool modal,i32 priority=1000)
   std::vector<Widget*>Candidates()const
-  void CancelDeletionKeys()
+  void CancelOrderedKeys()
   void CancelPointer(Vec2 pixel,u32 pointer=0)
   void ClearFocus()
   void ClosePopup()
   void Finish()
   void HideTooltip()
   void Relayout()
-  void ReplayDeletionKey(input::Key key,bool down)
+  void ReplayOrderedKey(input::Key key,bool down)
   void Sanitize()
   void SetFocus(Widget*widget)
   void SetHovered(Widget*w)

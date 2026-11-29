@@ -136,7 +136,7 @@ void ApplyWindowEvents(std::span<const WindowEvent> events, input::InputState& s
     for (const WindowEvent& e : events) {
         switch (e.type) {
         case WindowEventType::Key:
-            if (e.key == Key::Backspace || e.key == Key::Delete) state.AddDeletionTransition(e.key, e.down);
+            state.AddTextKeyTransition(e.key, e.down);
             if (e.key != Key::None) state.SetButton(e.key, e.down);
             if (e.key == Key::MouseLeft) {
                 const input::InputState::Pointer& mouse = state.GetPointer(0);

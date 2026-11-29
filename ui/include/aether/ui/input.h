@@ -92,11 +92,11 @@ class UIInputBridge {
 public:
     explicit UIInputBridge(UIInputRouter& router) : router_(router) {}
     void Update(const input::InputState& state, f32 dt);
-    // Hosts replay platform deletion edges before this update. Suppress
-    // snapshot repeat only for keys whose edge was already handled.
-    void ReplayDeletionKey(input::Key key, bool down);
+    // Hosts replay ordered platform keyboard edges before updating the
+    // remaining snapshot controls and repeat timers.
+    void ReplayOrderedKey(input::Key key, bool down);
     void Update(const input::InputState& state, f32 dt, bool deletion_edges_replayed);
-    void CancelDeletionKeys();
+    void CancelOrderedKeys();
     f32 repeat_delay = 0.4f, repeat_interval = 0.08f;
     f32 stick_threshold = 0.5f;
 
@@ -109,6 +109,7 @@ private:
     bool Fire(Pad pad, bool down, f32 dt, bool repeats);
     bool held_[kCount] = {};
     f32 timer_[kCount] = {};
+    bool other_accept_down_ = false;
     UIInputRouter& router_;
 };
 
