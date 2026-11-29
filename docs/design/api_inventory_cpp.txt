@@ -7151,6 +7151,7 @@
   void Click()
   void DeleteSelection()
   void OnHover(bool hovered)override
+  void OnPointerCaptureLost()override
   void OnPointerMove(const PointerEvent&e,UIInputRouter&)override
   void OnPointerUp(const PointerEvent&,bool inside,UIInputRouter&)override
   void OnPointerUp(const PointerEvent&,bool inside,UIInputRouter&router)override
@@ -7295,6 +7296,7 @@
   type class UIInputBridge
   type class UIInputRouter
   type enum Pad
+  type struct Capture
   Viewport&GetViewport()
   Widget*Captured(u32 pointer=0)const
   Widget*Focused()const
@@ -7322,6 +7324,7 @@
   public:explicit UIInputBridge(UIInputRouter&router):router_(router)
   static Widget*InteractiveOf(Widget*w)
   static bool Within(const Widget*w,const Widget*root)
+  static u64 InputBinding(const Widget*w)
   static void SetModal(input::InputSystem&system,bool modal,i32 priority=1000)
   std::vector<Widget*>Candidates()const
   void CancelOrderedKeys()
@@ -7477,6 +7480,7 @@
   virtual void ArrangeChildren(const LayoutContext&ctx)
   virtual void OnFocus(bool)
   virtual void OnHover(bool)
+  virtual void OnPointerCaptureLost()
   virtual void OnPointerMove(const PointerEvent&,UIInputRouter&)
   virtual void OnPointerUp(const PointerEvent&,bool,UIInputRouter&)
   virtual void PaintOver(DrawList&,const PaintContext&)const

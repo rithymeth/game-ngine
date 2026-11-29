@@ -134,6 +134,9 @@ public:
     virtual bool OnPointerDown(const PointerEvent&, UIInputRouter&) { return false; }
     virtual void OnPointerMove(const PointerEvent&, UIInputRouter&) {}
     virtual void OnPointerUp(const PointerEvent&, bool /*inside*/, UIInputRouter&) {}
+    // A pooled row was rebound during a gesture. Reset transient state
+    // without calling any item callbacks: the row now represents another item.
+    virtual void OnPointerCaptureLost() {}
     virtual bool OnWheel(f32, UIInputRouter&) { return false; } // bubbles to parents
     virtual bool OnNavigate(NavDirection, UIInputRouter&) { return false; } // false: the router moves focus
     virtual bool OnAccept(UIInputRouter&) { return false; }
@@ -162,7 +165,9 @@ protected:
 
 private:
     friend class UIInputRouter;
+    friend class ListView;
     Widget* parent_ = nullptr;
+    u64 input_binding_ = 0; // nonzero on a pooled row, changes at every reassignment
     bool hovered_ = false, focused_ = false;
     Vec2 desired_;
     Rect geometry_;

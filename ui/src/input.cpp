@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iterator>
 
 namespace aether::ui {
 
@@ -106,10 +105,33 @@ bool UIInputRouter::Alive(const Widget* w) const {
     return false;
 }
 
+u64 UIInputRouter::InputBinding(const Widget* w) {
+    // The newest binding in the ancestry covers nested virtual rows as
+    // well as controls that only inherit their row's identity.
+    u64 binding = 0;
+    for (; w != nullptr; w = w->Parent()) binding = std::max(binding, w->input_binding_);
+    return binding;
+}
+
 void UIInputRouter::Sanitize() {
     if (!Alive(hovered_)) hovered_ = nullptr;
+    else if (InputBinding(hovered_) != hovered_binding_) {
+        hovered_->hovered_ = false;
+        hovered_ = nullptr;
+    }
     if (!Alive(focused_)) focused_ = nullptr;
-    for (auto it = captured_.begin(); it != captured_.end();) it = Alive(it->second) ? std::next(it) : captured_.erase(it);
+    else if (InputBinding(focused_) != focused_binding_) {
+        focused_->focused_ = false;
+        focused_ = nullptr;
+    }
+    for (auto it = captured_.begin(); it != captured_.end();) {
+        Widget* widget = it->second.widget;
+        if (!Alive(widget)) it = captured_.erase(it);
+        else if (InputBinding(widget) != it->second.binding) {
+            it = captured_.erase(it);
+            widget->OnPointerCaptureLost();
+        } else ++it;
+    }
     if (!Alive(popup_)) popup_ = nullptr, popup_owner_ = nullptr;
     if (!Alive(popup_owner_)) popup_owner_ = nullptr;
     if (!Alive(tooltip_source_)) tooltip_source_ = nullptr;
@@ -125,7 +147,7 @@ Widget* UIInputRouter::InteractiveOf(Widget* w) {
 
 Widget* UIInputRouter::Captured(u32 pointer) const {
     const auto it = captured_.find(pointer);
-    return it == captured_.end() ? nullptr : it->second;
+    return it == captured_.end() ? nullptr : it->second.widget;
 }
 
 void UIInputRouter::SetHovered(Widget* w) {
@@ -135,6 +157,7 @@ void UIInputRouter::SetHovered(Widget* w) {
         hovered_->OnHover(false);
     }
     hovered_ = w;
+    hovered_binding_ = InputBinding(w);
     if (hovered_ != nullptr) {
         hovered_->hovered_ = true;
         hovered_->OnHover(true);
@@ -149,6 +172,7 @@ void UIInputRouter::SetFocus(Widget* w) {
         focused_->OnFocus(false);
     }
     focused_ = w;
+    focused_binding_ = InputBinding(w);
     if (focused_ == nullptr) return;
     focused_->focused_ = true;
     focused_->OnFocus(true);
@@ -211,9 +235,12 @@ bool UIInputRouter::PointerDown(Vec2 pixel, int button, u32 pointer) {
     }
     Widget* target = InteractiveOf(hit);
     if (target != nullptr && target->IsEnabled()) {
+        const u64 binding = InputBinding(target);
         if (target->Focusable()) SetFocus(target);
-        Dispatch d(dispatching_);
-        if (target->OnPointerDown({p, button, pointer}, *this)) captured_[pointer] = target;
+        if (Alive(target) && InputBinding(target) == binding) {
+            Dispatch d(dispatching_);
+            if (target->OnPointerDown({p, button, pointer}, *this)) captured_[pointer] = {target, binding};
+        }
     }
     Finish();
     return hit != nullptr;
@@ -267,6 +294,7 @@ bool UIInputRouter::Wheel(Vec2 pixel, f32 delta) {
         }
     }
     Relayout(); // scroll offsets apply on layout
+    Sanitize(); // a virtual row may now represent another item
     Finish();
     return handled;
 }

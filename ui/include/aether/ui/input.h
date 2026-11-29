@@ -58,7 +58,8 @@ public:
 private:
     Vec2 ToLayout(Vec2 pixel) const;
     bool Alive(const Widget* w) const;
-    void Sanitize(); // forget widgets that are gone
+    void Sanitize(); // forget widgets that are gone or rebound
+    static u64 InputBinding(const Widget* w);
     static Widget* InteractiveOf(Widget* w);
     static bool Within(const Widget* w, const Widget* root);
     std::vector<Widget*> Candidates() const; // focusable widgets in scope, in tree order
@@ -71,7 +72,12 @@ private:
     const Font& font_;
     Widget* hovered_ = nullptr;
     Widget* focused_ = nullptr;
-    std::map<u32, Widget*> captured_;
+    struct Capture {
+        Widget* widget;
+        u64 binding;
+    };
+    u64 hovered_binding_ = 0, focused_binding_ = 0;
+    std::map<u32, Capture> captured_;
     Widget* popup_ = nullptr;
     Widget* popup_owner_ = nullptr;
     bool close_popup_ = false;
