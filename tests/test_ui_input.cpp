@@ -47,6 +47,111 @@ struct Screen {
 
 } // namespace
 
+AETHER_TEST(UI_HiddenAncestorsCancelTextAndPointerCapture) {
+    Screen s;
+    auto* menu = s.Place<Canvas>({100, 100, 460, 300});
+    auto* field = menu->Add<TextInput>();
+    field->slot.size = {200, 40};
+    auto* slider = menu->Add<Slider>();
+    slider->slot.position = {0, 80};
+    slider->slot.size = {200, 40};
+    slider->tooltip = "Volume";
+    auto* fallback = s.Place<Button>({600, 100, 200, 40});
+    int commits = 0, changes = 0;
+    field->on_committed = [&](const std::string&) { ++commits; };
+    slider->on_changed = [&](f32) { ++changes; };
+    s.Layout();
+    s.Click({120, 120});
+    AETHER_CHECK(s.router.Text("A") && field->text == "A");
+    menu->visibility = Visibility::Collapsed;
+    AETHER_CHECK(!s.router.Text("\xE1\x9E\x80") && field->text == "A");
+    AETHER_CHECK(!s.router.Key(EditKey::Backspace));
+    AETHER_CHECK(!s.router.Accept() && commits == 0);
+    AETHER_CHECK(!field->IsFocused() && s.router.Focused() == nullptr);
+    s.router.SetFocus(field);
+    AETHER_CHECK(s.router.Focused() == nullptr);
+    AETHER_CHECK(s.router.Navigate(NavDirection::Next) && s.router.Focused() == fallback);
+
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    s.router.SetFocus(field);
+    AETHER_CHECK(s.router.Text("\xE1\x9E\x80") && field->text == "A\xE1\x9E\x80");
+    AETHER_CHECK(s.router.Accept() && commits == 1);
+
+    s.router.PointerMove({120, 200});
+    AETHER_CHECK(s.router.Hovered() == slider);
+    s.router.Tick(1.0f);
+    AETHER_CHECK(s.router.TooltipShown());
+    menu->visibility = Visibility::Hidden;
+    s.router.Tick(1.0f);
+    AETHER_CHECK(!slider->IsHovered() && s.router.Hovered() == nullptr);
+    AETHER_CHECK(!s.router.TooltipShown() && s.router.TooltipText().empty());
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    s.router.PointerMove({120, 200});
+    menu->visibility = Visibility::Hidden; // hide during the delay, before a tooltip is open
+    s.router.Tick(1.0f);
+    AETHER_CHECK(!s.router.TooltipShown());
+
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    AETHER_CHECK(s.router.PointerDown({130, 200}, 0, 5));
+    AETHER_CHECK(s.router.Captured(5) == slider);
+    const int before_hide = changes;
+    menu->visibility = Visibility::Collapsed;
+    s.router.PointerMove({275, 200}, 5);
+    AETHER_CHECK(s.router.Captured(5) == nullptr && changes == before_hide);
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    s.router.PointerMove({290, 200}, 5);
+    s.router.PointerUp({290, 200}, 0, 5);
+    AETHER_CHECK(changes == before_hide);
+}
+
+AETHER_TEST(UI_PopupClosesWhenItsOwnerIsHiddenOrRemoved) {
+    Screen s;
+    auto* menu = s.Place<Canvas>({100, 100, 300, 220});
+    auto* dropdown = menu->Add<Dropdown>();
+    dropdown->slot.size = {200, 40};
+    dropdown->options = {"First", "Second"};
+    auto* fallback = s.Place<Button>({600, 100, 200, 40});
+    s.Layout();
+    s.Click({120, 120});
+    AETHER_CHECK(dropdown->IsOpen() && s.router.PopupOpen());
+    AETHER_CHECK(s.router.Navigate(NavDirection::Next));
+    menu->visibility = Visibility::Collapsed;
+    AETHER_CHECK(!s.router.Accept() && dropdown->selected == -1);
+    AETHER_CHECK(!dropdown->IsOpen() && !s.router.PopupOpen() && s.viewport.LayerCount() == 1);
+    AETHER_CHECK(s.router.Navigate(NavDirection::Next) && s.router.Focused() == fallback);
+
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    s.Click({120, 120});
+    AETHER_CHECK(s.router.PopupOpen());
+    bool accepted_after_hide = true;
+    dropdown->on_changed = [&](i32) {
+        menu->visibility = Visibility::Hidden;
+        accepted_after_hide = s.router.Accept(); // nested input cannot use a closing popup
+    };
+    AETHER_CHECK(s.router.Accept() && dropdown->selected == 0);
+    AETHER_CHECK(!accepted_after_hide && !s.router.PopupOpen() && s.router.Focused() == nullptr);
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    s.Click({120, 120});
+    AETHER_CHECK(s.router.PopupOpen());
+    // Do not accept an orphaned option: its callback references the old owner.
+    s.canvas->RemoveChild(menu);
+    s.router.Tick(0.0f);
+    AETHER_CHECK(!s.router.PopupOpen() && s.router.Focused() == nullptr && s.viewport.LayerCount() == 1);
+
+    auto popup = std::make_unique<Button>();
+    auto* standalone = s.router.OpenPopup(std::move(popup), {0, 0, 200, 40}, nullptr);
+    s.router.SetFocus(standalone);
+    s.router.Tick(0.0f);
+    AETHER_CHECK(s.router.PopupOpen() && s.router.Focused() == standalone);
+    AETHER_CHECK(s.router.Cancel() && !s.router.PopupOpen());
+}
+
 AETHER_TEST(UI_PointerButtonsTogglesAndSliders) {
     Screen s;
     Button* play = s.Place<Button>({100, 100, 200, 50});

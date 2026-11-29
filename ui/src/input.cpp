@@ -153,28 +153,37 @@ u64 UIInputRouter::InputBinding(const Widget* w) {
 }
 
 void UIInputRouter::Sanitize() {
+    const bool popup_alive = Alive(popup_);
+    if (popup_ != nullptr && (!popup_alive ||
+        (popup_owner_ != nullptr && (!Alive(popup_owner_) || !Shown(popup_owner_))))) {
+        // A popup lives in a separate layer, so it doesn't inherit the
+        // owner's visibility. Make it inert even during deferred close.
+        if (popup_alive) popup_->visibility = Visibility::Collapsed;
+        ClosePopup();
+    }
     if (!Alive(hovered_)) hovered_ = nullptr;
-    else if (InputBinding(hovered_) != hovered_binding_) {
+    else if (!Shown(hovered_) || InputBinding(hovered_) != hovered_binding_) {
         hovered_->hovered_ = false;
         hovered_ = nullptr;
     }
     if (!Alive(focused_)) focused_ = nullptr;
-    else if (InputBinding(focused_) != focused_binding_) {
+    else if (!Shown(focused_) || InputBinding(focused_) != focused_binding_) {
         focused_->focused_ = false;
         focused_ = nullptr;
     }
     for (auto it = captured_.begin(); it != captured_.end();) {
         Widget* widget = it->second.widget;
         if (!Alive(widget)) it = captured_.erase(it);
-        else if (InputBinding(widget) != it->second.binding) {
+        else if (!Shown(widget) || InputBinding(widget) != it->second.binding) {
             it = captured_.erase(it);
             widget->OnPointerCaptureLost();
         } else ++it;
     }
-    if (!Alive(popup_)) popup_ = nullptr, popup_owner_ = nullptr;
-    if (!Alive(popup_owner_)) popup_owner_ = nullptr;
-    if (!Alive(tooltip_source_)) tooltip_source_ = nullptr;
     if (!Alive(tooltip_)) tooltip_ = nullptr, tooltip_text_.clear();
+    if (tooltip_source_ != nullptr && (!Alive(tooltip_source_) || !Shown(tooltip_source_))) {
+        tooltip_source_ = nullptr;
+        HideTooltip();
+    }
 }
 
 Widget* UIInputRouter::InteractiveOf(Widget* w) {
@@ -205,6 +214,7 @@ void UIInputRouter::SetHovered(Widget* w) {
 
 void UIInputRouter::SetFocus(Widget* w) {
     Sanitize();
+    if (w != nullptr && (!Alive(w) || !Shown(w))) return;
     if (w == focused_) return;
     if (focused_ != nullptr) {
         focused_->focused_ = false;
@@ -265,7 +275,7 @@ bool UIInputRouter::PointerDown(Vec2 pixel, int button, u32 pointer) {
     tooltip_source_ = nullptr;
     const Vec2 p = ToLayout(pixel);
     Widget* hit = viewport_.HitTest(pixel);
-    if (popup_ != nullptr && !Within(hit, popup_)) {
+    if (popup_ != nullptr && Shown(popup_) && !Within(hit, popup_)) {
         // A click outside a popup only closes it.
         Widget* owner = popup_owner_;
         ClosePopup();
@@ -276,7 +286,7 @@ bool UIInputRouter::PointerDown(Vec2 pixel, int button, u32 pointer) {
     if (target != nullptr && target->IsEnabled()) {
         const u64 binding = InputBinding(target);
         if (target->Focusable()) SetFocus(target);
-        if (Alive(target) && InputBinding(target) == binding) {
+        if (Alive(target) && Shown(target) && InputBinding(target) == binding) {
             Dispatch d(dispatching_);
             if (target->OnPointerDown({p, button, pointer}, *this)) captured_[pointer] = {target, binding};
         }
@@ -340,7 +350,7 @@ bool UIInputRouter::Wheel(Vec2 pixel, f32 delta) {
 
 std::vector<Widget*> UIInputRouter::Candidates() const {
     std::vector<Widget*> out;
-    if (popup_ != nullptr) {
+    if (popup_ != nullptr && Shown(popup_)) {
         Collect(popup_, out);
         return out;
     }
@@ -407,11 +417,13 @@ bool UIInputRouter::Navigate(NavDirection dir) {
     Sanitize();
     HideTooltip();
     if (focused_ != nullptr) {
-        Dispatch d(dispatching_);
-        if (focused_->IsEnabled() && focused_->OnNavigate(dir, *this)) {
-            Finish();
-            return true;
+        bool used;
+        {
+            Dispatch d(dispatching_);
+            used = focused_->IsEnabled() && focused_->OnNavigate(dir, *this);
         }
+        Finish();
+        if (used) return true;
     }
     Widget* next = NavigationTarget(focused_, dir);
     if (next == nullptr) return focused_ != nullptr;
@@ -433,7 +445,7 @@ bool UIInputRouter::Accept() {
 
 bool UIInputRouter::Cancel() {
     Sanitize();
-    if (popup_ != nullptr) {
+    if (popup_ != nullptr && Shown(popup_)) {
         Widget* owner = popup_owner_;
         ClosePopup();
         if (owner != nullptr) SetFocus(owner);
@@ -451,18 +463,26 @@ bool UIInputRouter::Cancel() {
 bool UIInputRouter::Text(std::string_view utf8) {
     Sanitize();
     if (focused_ == nullptr || !focused_->WantsText() || !focused_->IsEnabled()) return false;
-    Dispatch d(dispatching_);
-    const bool used = focused_->OnText(utf8, *this);
-    Relayout();
+    bool used;
+    {
+        Dispatch d(dispatching_);
+        used = focused_->OnText(utf8, *this);
+        Relayout();
+    }
+    Finish();
     return used;
 }
 
 bool UIInputRouter::Key(EditKey key, bool shift) {
     Sanitize();
     if (focused_ == nullptr || !focused_->WantsText() || !focused_->IsEnabled()) return false;
-    Dispatch d(dispatching_);
-    const bool used = focused_->OnKey(key, shift, *this);
-    Relayout();
+    bool used;
+    {
+        Dispatch d(dispatching_);
+        used = focused_->OnKey(key, shift, *this);
+        Relayout();
+    }
+    Finish();
     return used;
 }
 
@@ -486,7 +506,9 @@ void UIInputRouter::ClosePopup() {
         return;
     }
     if (popup_ == nullptr) return;
-    if (auto* dd = dynamic_cast<Dropdown*>(popup_owner_)) dd->open_ = false;
+    if (Alive(popup_owner_)) {
+        if (auto* dd = dynamic_cast<Dropdown*>(popup_owner_)) dd->open_ = false;
+    }
     Widget* doomed = popup_;
     popup_ = nullptr;
     popup_owner_ = nullptr;

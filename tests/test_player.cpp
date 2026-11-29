@@ -1200,14 +1200,17 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     const stdfs::path dir = TestDir("UiPointers");
     auto root = std::make_unique<ui::Canvas>();
     root->name = "Hud";
-    auto* play = root->Add<ui::Button>();
+    auto* controls = root->Add<ui::Canvas>();
+    controls->name = "TouchControls";
+    controls->slot.anchors = ui::Anchors::Stretch();
+    auto* play = controls->Add<ui::Button>();
     play->name = "Play";
     play->hold_key = "GamepadA";
     play->slot.anchors = ui::Anchors::Point(0, 0);
     play->slot.position = {100, 100};
     play->slot.size = {200, 80};
     play->Add<ui::Text>("Play");
-    auto* stick = root->Add<ui::VirtualStick>();
+    auto* stick = controls->Add<ui::VirtualStick>();
     stick->name = "Stick";
     stick->radius = 60.0f;
     stick->slot.anchors = ui::Anchors::Point(0, 0);
@@ -1364,6 +1367,41 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
 
     ApplyWindowEvents(down, in);
     game.Tick(1.0f / 60.0f);
+    ApplyWindowEvents(std::span{&release, 1}, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 1);
+
+    // Collapsing the packaged HUD cancels a held touch stick and button
+    // even if there is no new device sample on the frame that hides it.
+    auto* touch_controls = viewport->Find("TouchControls");
+    CHECK(touch_controls != nullptr);
+    if (touch_controls == nullptr) return;
+    touch(WindowEventType::Touch, true, 500, 200);
+    game.Tick(1.0f / 60.0f);
+    touch(WindowEventType::TouchMove, true, 530, 200);
+    game.Tick(1.0f / 60.0f);
+    CHECK(std::fabs(in.Value(Key::GamepadLeftStickX) - 0.5f) < 1e-3f);
+    touch_controls->visibility = ui::Visibility::Collapsed;
+    game.Tick(1.0f / 60.0f);
+    CHECK(in.Value(Key::GamepadLeftStickX) == 0.0f && in.Value(Key::GamepadLeftStickY) == 0.0f);
+    touch_controls->visibility = ui::Visibility::Visible;
+    viewport->Layout(font);
+    touch(WindowEventType::TouchMove, true, 550, 200);
+    game.Tick(1.0f / 60.0f);
+    CHECK(in.Value(Key::GamepadLeftStickX) == 0.0f && in.Value(Key::GamepadLeftStickY) == 0.0f);
+    touch(WindowEventType::Touch, false, 550, 200);
+    game.Tick(1.0f / 60.0f);
+
+    ApplyWindowEvents(down, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(live_button->IsPressed() && in.IsDown(Key::GamepadX));
+    touch_controls->visibility = ui::Visibility::Collapsed;
+    game.Tick(1.0f / 60.0f);
+    CHECK(!live_button->IsPressed() && !in.IsDown(Key::GamepadX) && clicks == 1);
+    touch_controls->visibility = ui::Visibility::Visible;
+    viewport->Layout(font);
+    game.Tick(1.0f / 60.0f);
+    CHECK(!live_button->IsPressed() && !in.IsDown(Key::GamepadX));
     ApplyWindowEvents(std::span{&release, 1}, in);
     game.Tick(1.0f / 60.0f);
     CHECK(clicks == 1);
