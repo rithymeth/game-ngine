@@ -589,3 +589,83 @@ AETHER_TEST(UI_ListViewNeverActivatesASelectionRemovedByDataShrink) {
     s.Layout();
     AETHER_CHECK(s.router.Accept() && activated == std::vector<i64>({0, 0})); // surviving index is kept
 }
+
+AETHER_TEST(UI_DropdownKeepsLongMenusInTheSafeArea) {
+    Screen s;
+    s.viewport.scale_settings.rule = ScaleSettings::Rule::None;
+    s.viewport.SetSize({480, 240});
+    s.viewport.SetSafeArea({28, 14, 16, 20});
+    auto* dd = s.Place<Dropdown>({250, 82, 160, 40});
+    for (int i = 0; i < 12; ++i) dd->options.push_back("Wide option " + std::to_string(i));
+    dd->selected = 10;
+    std::vector<i32> picked;
+    dd->on_changed = [&](i32 i) { picked.push_back(i); };
+    s.Layout();
+    s.router.SetFocus(dd);
+    AETHER_CHECK(s.router.Accept() && s.router.PopupOpen());
+    auto* root = s.router.Popup();
+    if (root == nullptr) return;
+    const auto fits = [](const Rect& inner, const Rect& outer) {
+        return !inner.Empty() && inner.x >= outer.x && inner.y >= outer.y &&
+            inner.Right() <= outer.Right() && inner.Bottom() <= outer.Bottom();
+    };
+    const Rect panel = root->Child(0)->Geometry(), safe = s.viewport.SafeRect();
+    AETHER_CHECK(fits(panel, safe));
+    auto* selected = root->Find("option10");
+    auto* last = root->Find("option11");
+    AETHER_CHECK(selected != nullptr && last != nullptr);
+    if (!selected || !last) return;
+    AETHER_CHECK(s.router.Focused() == selected && fits(selected->Geometry(), panel));
+    UIInputBridge bridge(s.router);
+    InputState in;
+    const auto tap = [&](Key key) {
+        in.SetButton(key, true);
+        bridge.Update(in, 0.016f);
+        in.SetButton(key, false);
+        bridge.Update(in, 0.016f);
+    };
+    tap(Key::GamepadDPadDown);
+    AETHER_CHECK(s.router.Focused() == last && fits(last->Geometry(), panel));
+    tap(Key::GamepadA);
+    AETHER_CHECK(picked == std::vector<i32>{11} && s.router.Focused() == dd && !s.router.PopupOpen());
+
+    dd->selected = 0;
+    tap(Key::Enter);
+    root = s.router.Popup();
+    if (root == nullptr) { AETHER_CHECK(false); return; }
+    last = root->Find("option11");
+    s.viewport.SetSize({420, 180});
+    s.Layout();
+    const Rect reopened = root->Child(0)->Geometry();
+    AETHER_CHECK(fits(reopened, s.viewport.SafeRect()));
+    const Vec2 center{reopened.x + reopened.w * 0.5f, reopened.y + reopened.h * 0.5f};
+    for (int i = 0; i < 10; ++i) AETHER_CHECK(s.router.Wheel(center, -1));
+    const Rect last_row = last->Geometry();
+    AETHER_CHECK(fits(last_row, reopened));
+    s.Click({last_row.x + 8, last_row.y + 8});
+    AETHER_CHECK(picked == std::vector<i32>({11, 11}) && !s.router.PopupOpen());
+}
+
+AETHER_TEST(UI_DropdownUsesTheMirroredOwnerEdge) {
+    Screen s;
+    s.viewport.scale_settings.rule = ScaleSettings::Rule::None;
+    s.viewport.SetSize({480, 240});
+    s.viewport.SetSafeArea({30, 14, 19, 20});
+    s.viewport.direction = FlowDirection::RightToLeft;
+    auto* dd = s.Place<Dropdown>({70, 40, 122, 40});
+    dd->options = {"Long option caption", "Two"};
+    s.Layout();
+    s.router.SetFocus(dd);
+    s.router.Accept();
+    auto* popup = s.router.Popup();
+    AETHER_CHECK(popup != nullptr);
+    if (!popup) return;
+    const Rect panel = popup->Child(0)->Geometry();
+    AETHER_CHECK(Near(panel.Right(), dd->Geometry().Right()));
+    AETHER_CHECK(Near(panel.y, dd->Geometry().Bottom()));
+    auto* two = popup->Find("option1");
+    if (!two) { AETHER_CHECK(false); return; }
+    const Rect option = two->Geometry();
+    s.Click({option.x + 6, option.y + 4});
+    AETHER_CHECK(dd->selected == 1 && !s.router.PopupOpen());
+}

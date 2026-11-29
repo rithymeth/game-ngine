@@ -39,8 +39,8 @@ public:
     // Where focus would go from `from` (tests and the designer's preview).
     Widget* NavigationTarget(Widget* from, NavDirection direction) const;
 
-    // A popup (a dropdown's list): `content` sits just below `below` (above it
-    // if there's no room), over everything, until closed, a click lands
+    // A popup (a dropdown's list): `content` is placed near `below` and
+    // constrained to the safe area, over everything, until closed, a click lands
     // outside it, or Cancel. Focus stays inside it while it's open.
     Widget* OpenPopup(std::unique_ptr<Widget> content, const Rect& below, Widget* owner);
     void ClosePopup(); // deferred to the end of the event when called from a handler
