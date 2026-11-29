@@ -1738,7 +1738,7 @@ void Game::UpdateUiPointers(f32 dt) {
             const auto sample = text_samples[text++];
             route_until(sample.preceding_pointers);
             if (sample.key != input::Key::None) {
-                if (runtime_->ui_bridge) runtime_->ui_bridge->ReplayOrderedKey(sample.key, sample.down);
+                if (runtime_->ui_bridge) runtime_->ui_bridge->ReplayOrderedKey(sample.key, sample.down, sample.shift);
             } else {
                 char bytes[4];
                 router.Text(EncodeCommittedText(sample.codepoint, bytes));
