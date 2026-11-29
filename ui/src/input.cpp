@@ -19,16 +19,54 @@ bool Shown(const Widget* w) {
     return true;
 }
 
-// Not entirely clipped away by a clipping parent (a scroll box scrolled past it).
-bool InView(const Widget* w) {
-    for (const Widget* p = w->Parent(); p != nullptr; p = p->Parent()) {
-        if (p->clip_children && p->Geometry().Intersect(w->Geometry()).Empty()) return false;
+struct ScrollMove {
+    ScrollBox* box;
+    f32 offset;
+};
+
+bool IsWithin(const Widget* child, const Widget* ancestor) {
+    for (; child != nullptr; child = child->Parent()) {
+        if (child == ancestor) return true;
     }
-    return true;
+    return false;
+}
+
+bool InView(const Widget* w) {
+    Rect visible = w->Geometry();
+    for (const Widget* p = w->Parent(); p != nullptr && !visible.Empty(); p = p->Parent()) {
+        if (p->clip_children) visible = p->Geometry().Intersect(visible);
+    }
+    return !visible.Empty();
+}
+
+// Project the surviving part through each clip from the inside out. A scroll
+// can move its contents, but it cannot restore pixels removed by an inner clip.
+bool RevealPath(Widget* w, std::vector<ScrollMove>* moves = nullptr,
+                const Widget* from = nullptr, NavDirection dir = NavDirection::Next) {
+    Rect visible = w->Geometry();
+    for (Widget* p = w->Parent(); p != nullptr && !visible.Empty(); p = p->Parent()) {
+        if (auto* scroll = dynamic_cast<ScrollBox*>(p)) {
+            if (from != nullptr && p->clip_children && visible.Intersect(p->Geometry()).Empty()) {
+                // Automatic arrow/D-pad navigation may only reach a hidden
+                // row in the scroller it is already navigating, along its axis.
+                const bool horizontal = dir == NavDirection::Left || dir == NavDirection::Right;
+                if (horizontal != scroll->horizontal || !IsWithin(from, p)) return false;
+            }
+            const f32 offset = scroll->OffsetToReveal(visible);
+            const f32 delta = scroll->Offset() - offset;
+            if (delta != 0.0f) {
+                if (scroll->horizontal) visible.x += delta;
+                else visible.y += delta;
+                if (moves != nullptr) moves->push_back({scroll, offset});
+            }
+        }
+        if (p->clip_children) visible = p->Geometry().Intersect(visible);
+    }
+    return !visible.Empty();
 }
 
 void Collect(Widget* w, std::vector<Widget*>& out) {
-    if (w->Focusable() && w->IsEnabled() && Shown(w) && !w->Geometry().Empty() && InView(w)) out.push_back(w);
+    if (w->Focusable() && w->IsEnabled() && Shown(w) && (InView(w) || RevealPath(w))) out.push_back(w);
     for (usize i = 0; i < w->ChildCount(); ++i) Collect(w->Child(i), out);
 }
 
@@ -57,10 +95,7 @@ Vec2 UIInputRouter::ToLayout(Vec2 pixel) const {
 }
 
 bool UIInputRouter::Within(const Widget* w, const Widget* root) {
-    for (; w != nullptr; w = w->Parent()) {
-        if (w == root) return true;
-    }
-    return false;
+    return IsWithin(w, root);
 }
 
 bool UIInputRouter::Alive(const Widget* w) const {
@@ -117,9 +152,11 @@ void UIInputRouter::SetFocus(Widget* w) {
     if (focused_ == nullptr) return;
     focused_->focused_ = true;
     focused_->OnFocus(true);
-    // Bring it into view in every scroll box it's inside.
-    for (Widget* p = focused_->Parent(); p != nullptr; p = p->Parent()) {
-        if (auto* scroll = dynamic_cast<ScrollBox*>(p)) scroll->ScrollIntoView(focused_->Geometry());
+    // Use the same projection as navigation so nested scroll boxes
+    // reveal the target together, with only one layout pass.
+    std::vector<ScrollMove> moves;
+    if (RevealPath(focused_, &moves)) {
+        for (const auto& move : moves) move.box->ScrollTo(move.offset);
     }
     Relayout();
 }
@@ -250,7 +287,12 @@ std::vector<Widget*> UIInputRouter::Candidates() const {
 Widget* UIInputRouter::NavigationTarget(Widget* from, NavDirection dir) const {
     const std::vector<Widget*> all = Candidates();
     if (all.empty()) return nullptr;
-    if (from == nullptr) return dir == NavDirection::Previous ? all.back() : all.front();
+    if (from == nullptr) {
+        if (dir == NavDirection::Previous) return all.back();
+        if (dir == NavDirection::Next) return all.front();
+        const auto visible = std::find_if(all.begin(), all.end(), InView);
+        return visible == all.end() ? nullptr : *visible;
+    }
     // An explicit target by name wins.
     const std::string* named = nullptr;
     switch (dir) {
@@ -277,7 +319,7 @@ Widget* UIInputRouter::NavigationTarget(Widget* from, NavDirection dir) const {
     Widget* best = nullptr;
     f32 best_score = 1e30f;
     for (Widget* w : all) {
-        if (w == from) continue;
+        if (w == from || (!InView(w) && !RevealPath(w, nullptr, from, dir))) continue;
         const Vec2 d = Center(w->Geometry()) - c0;
         f32 along = 0.0f, across = 0.0f;
         switch (dir) {

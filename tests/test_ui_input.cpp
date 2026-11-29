@@ -276,6 +276,92 @@ AETHER_TEST(UI_FocusNavigationAndDeviceBridge) {
     AETHER_CHECK(game.IsTriggered("Jump") && !game.HasContext(UIInputBridge::kModalContext));
 }
 
+AETHER_TEST(UI_ScrollNavigationReachesOffscreenRows) {
+    Screen s;
+    auto* scroll = s.Place<ScrollBox>({100, 100, 200, 120});
+    auto* stack = scroll->Add<VerticalBox>();
+    std::vector<Button*> rows;
+    std::vector<int> accepted;
+    for (int i = 0; i < 4; ++i) {
+        auto* row = stack->Add<Button>();
+        row->Add<Spacer>(Vec2{100, 44}); // height 60
+        row->on_clicked = [&, i] { accepted.push_back(i); };
+        rows.push_back(row);
+    }
+    rows[3]->enabled = false;
+    auto* clipped = s.Place<Canvas>({148, 225, 120, 20});
+    clipped->clip_children = true;
+    auto* impossible = clipped->Add<Button>();
+    impossible->slot.position = {0, 25};
+    impossible->slot.size = {120, 29};
+    s.Layout();
+    AETHER_CHECK(rows[2]->Geometry().Intersect(scroll->Geometry()).Empty());
+
+    UIInputBridge bridge(s.router);
+    InputState in;
+    const auto tap = [&](Key key) {
+        in.SetButton(key, true);
+        bridge.Update(in, 0.016f);
+        in.SetButton(key, false);
+        bridge.Update(in, 0.016f);
+    };
+    for (auto [direction, accept] : {std::pair{Key::Down, Key::Enter}, std::pair{Key::GamepadDPadDown, Key::GamepadA}}) {
+        scroll->ScrollTo(0);
+        s.Layout();
+        s.router.SetFocus(rows[1]);
+        accepted.clear();
+        tap(direction);
+        tap(accept);
+        AETHER_CHECK(s.router.Focused() == rows[2] && Near(scroll->Offset(), 60));
+        AETHER_CHECK(accepted == std::vector<int>{2});
+        AETHER_CHECK(s.viewport.HitTest({150, 200}) == rows[2]); // geometry has actually moved
+        tap(direction);
+        AETHER_CHECK(s.router.Focused() == rows[2] && Near(scroll->Offset(), 60)); // disabled row is skipped
+        tap(accept);
+        AETHER_CHECK(accepted == std::vector<int>({2, 2}));
+    }
+    tap(Key::Up);
+    tap(Key::Up);
+    AETHER_CHECK(s.router.Focused() == rows[0] && Near(scroll->Offset(), 0));
+
+    s.router.SetFocus(rows[1]);
+    tap(Key::Tab);
+    AETHER_CHECK(s.router.Focused() == rows[2] && Near(scroll->Offset(), 60));
+    tap(Key::Tab);
+    AETHER_CHECK(s.router.Focused() == rows[0] && Near(scroll->Offset(), 0));
+}
+
+AETHER_TEST(UI_ScrollNavigationRevealsNestedTargetWithoutStealingSideFocus) {
+    Screen s;
+    auto* launcher = s.Place<Button>({350, 100, 100, 40});
+    auto* outer = s.Place<ScrollBox>({100, 100, 200, 120});
+    auto* content = outer->Add<Canvas>();
+    auto* inner = content->Add<ScrollBox>();
+    inner->slot.position = {0, 130};
+    inner->slot.size = {200, 120};
+    auto* stack = inner->Add<VerticalBox>();
+    Button* last = nullptr;
+    for (int i = 0; i < 3; ++i) {
+        last = stack->Add<Button>();
+        last->Add<Spacer>(Vec2{100, 44});
+    }
+    last->name = "LastRow";
+    s.Layout();
+    s.router.SetFocus(launcher);
+    s.router.Navigate(NavDirection::Left);
+    AETHER_CHECK(s.router.Focused() == launcher && Near(outer->Offset(), 0) && Near(inner->Offset(), 0));
+
+    // Authored links can enter an offscreen nested list. Each scroller
+    // must reveal the portion its child scroller can actually show.
+    launcher->navigation.left = "LastRow";
+    s.router.Navigate(NavDirection::Left);
+    AETHER_CHECK(s.router.Focused() == last);
+    AETHER_CHECK(Near(outer->Offset(), 130) && Near(inner->Offset(), 60));
+    AETHER_CHECK(last->Geometry().Bottom() <= outer->Geometry().Bottom());
+    AETHER_CHECK(last->Geometry().Bottom() <= inner->Geometry().Bottom());
+    AETHER_CHECK(s.viewport.HitTest({150, 200}) == last);
+}
+
 AETHER_TEST(UI_TextInputDropdownListAndTooltips) {
     Screen s;
     TextInput* name = s.Place<TextInput>({100, 100, 300, 40});

@@ -202,13 +202,15 @@ bool ScrollBox::OnWheel(f32 delta, UIInputRouter&) {
     return true; // even at an end, so the page behind doesn't scroll instead
 }
 
-void ScrollBox::ScrollIntoView(const Rect& r) {
+f32 ScrollBox::OffsetToReveal(const Rect& r) const {
     const Rect& g = Geometry();
     const f32 lo = horizontal ? r.x - g.x : r.y - g.y, len = horizontal ? r.w : r.h, view = horizontal ? g.w : g.h;
     // `lo` is where it is now in the view; move the view the least that shows it.
-    if (lo < 0.0f) ScrollBy(lo);
-    else if (lo + len > view) ScrollBy(lo + len - view);
+    const f32 delta = lo < 0.0f ? lo : std::max(0.0f, lo + len - view);
+    return std::clamp(offset_ + delta, 0.0f, MaxOffset());
 }
+
+void ScrollBox::ScrollIntoView(const Rect& r) { ScrollTo(OffsetToReveal(r)); }
 
 void ScrollBox::ArrangeChildren(const LayoutContext& ctx) {
     const Rect& g = Geometry();

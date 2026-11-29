@@ -1691,6 +1691,33 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     CHECK(commits == std::vector<Commit>{{1, "D"}} && first_entry->text.empty());
     game.Tick(1.0f / 60.0f);
     CHECK(commits.size() == 1);
+
+    // Row 2 is below the viewport when row 1 has focus. Verify both
+    // navigation devices activate it and move it fully into view.
+    game.SetUiPointerScale(0.75f, 0.75f);
+    auto* third_row = dynamic_cast<ui::Button*>(viewport->Find("LogRow2"));
+    CHECK(third_row != nullptr);
+    if (third_row == nullptr) return;
+    third_row->on_clicked = [&] { selected.push_back(2); };
+    const WindowEvent row1_pos{.type = WindowEventType::MouseMove, .x = 900, .y = 380};
+    const WindowEvent focus_second_row[] = {row1_pos, press, release};
+    const auto tap_navigation = [&](Key key) {
+        in.SetButton(key, true);
+        game.Tick(1.0f / 60.0f);
+        in.SetButton(key, false);
+        game.Tick(1.0f / 60.0f);
+    };
+    for (auto [direction, accept] : {std::pair{Key::Down, Key::Enter}, std::pair{Key::GamepadDPadDown, Key::GamepadA}}) {
+        reset_rows();
+        ApplyWindowEvents(focus_second_row, in);
+        game.Tick(1.0f / 60.0f);
+        CHECK(selected == std::vector<int>{1} && third_row->Geometry().Intersect(log->Geometry()).Empty());
+        tap_navigation(direction);
+        tap_navigation(accept);
+        CHECK(selected == std::vector<int>({1, 2}) && log->Offset() == 54.0f);
+        CHECK(third_row->Geometry().Bottom() <= log->Geometry().Bottom());
+    }
+
     game.EndPlay();
 }
 
