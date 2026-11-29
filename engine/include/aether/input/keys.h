@@ -175,21 +175,23 @@ public:
     std::span<const WheelSample> WheelSamples() const { return wheel_samples_; }
     f32 WheelWithoutPosition() const { return wheel_without_position_; }
 
-    // Committed printable Unicode or an ordered text-edit/accept key edge.
-    // Other keyboard controls remain device snapshots, not text.
+    // Committed printable Unicode or an ordered UI edit, accept, or Tab edge.
+    // Other keyboard controls remain device snapshots.
     struct TextSample {
         u32 codepoint;
         usize preceding_pointers, order;
         Key key = Key::None;
         bool down = false;
+        bool shift = false; // sampled at the key edge, not at frame end
     };
     void AddTextSample(u32 codepoint) {
         if (codepoint < 0x20 || codepoint == 0x7F || (codepoint >= 0xD800 && codepoint <= 0xDFFF) || codepoint > 0x10FFFF) return;
         text_samples_.push_back({codepoint, pointer_samples_.size(), sample_order_++});
     }
     void AddTextKeyTransition(Key key, bool down) {
-        if ((key != Key::Backspace && key != Key::Delete && key != Key::Enter) || IsDown(key) == down) return;
-        text_samples_.push_back({0, pointer_samples_.size(), sample_order_++, key, down});
+        if ((key != Key::Backspace && key != Key::Delete && key != Key::Enter && key != Key::Tab) || IsDown(key) == down) return;
+        const bool shift = IsDown(Key::LeftShift) || IsDown(Key::RightShift);
+        text_samples_.push_back({0, pointer_samples_.size(), sample_order_++, key, down, shift});
     }
     std::span<const TextSample> TextSamples() const { return text_samples_; }
 

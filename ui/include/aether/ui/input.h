@@ -94,8 +94,8 @@ public:
     void Update(const input::InputState& state, f32 dt);
     // Hosts replay ordered platform keyboard edges before updating the
     // remaining snapshot controls and repeat timers.
-    void ReplayOrderedKey(input::Key key, bool down);
-    void Update(const input::InputState& state, f32 dt, bool deletion_edges_replayed);
+    void ReplayOrderedKey(input::Key key, bool down, bool shift = false);
+    void Update(const input::InputState& state, f32 dt, bool key_edges_replayed);
     void CancelOrderedKeys();
     f32 repeat_delay = 0.4f, repeat_interval = 0.08f;
     f32 stick_threshold = 0.5f;

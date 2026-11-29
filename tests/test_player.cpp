@@ -1634,6 +1634,63 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     const WindowEvent enter_after_regain[] = {lost, gained, enter_down, enter_up};
     send(enter_after_regain);
     CHECK(commits == std::vector<Commit>{{1, "R"}, {1, "R"}, {1, "R"}});
+
+    const WindowEvent tab_down{.type = WindowEventType::Key, .key = Key::Tab, .down = true};
+    const WindowEvent tab_up{.type = WindowEventType::Key, .key = Key::Tab};
+    const WindowEvent shift_down{.type = WindowEventType::Key, .key = Key::RightShift, .down = true};
+    const WindowEvent shift_up{.type = WindowEventType::Key, .key = Key::RightShift};
+    const std::array forward{field0, press, release, tab_down, tab_up, typed(0x1780), enter_down, enter_up};
+    const std::array backward{field1, press, release, shift_down, tab_down, shift_up, tab_up, typed('B'), enter_down, enter_up};
+    const auto check_navigation = [&](auto events, bool split, int target, const std::string& content) {
+        commits.clear();
+        first_entry->SetText("");
+        second_entry->SetText("");
+        if (split) {
+            for (const auto& event : events) send(std::span{&event, 1});
+        } else {
+            send(events);
+        }
+        CHECK(commits == std::vector<Commit>{{target, content}});
+        CHECK(first_entry->text == (target == 0 ? content : ""));
+        CHECK(second_entry->text == (target == 1 ? content : ""));
+    };
+    check_navigation(forward, true, 1, "\xE1\x9E\x80");
+    check_navigation(forward, false, 1, "\xE1\x9E\x80");
+    check_navigation(backward, true, 0, "B");
+    check_navigation(backward, false, 0, "B");
+    const std::array modifier_after_tab{field0, press, release, tab_down, shift_down, tab_up, shift_up,
+                                       typed('C'), enter_down, enter_up};
+    check_navigation(modifier_after_tab, false, 1, "C");
+    first_entry->SetText("B");
+    second_entry->SetText("");
+
+    // A native held Tab takes one immediate step, then repeats with the
+    // current modifier state only after the normal delay.
+    commits.clear();
+    const WindowEvent held_tab[] = {field0, press, release, tab_down, tab_down, typed('C'), enter_down, enter_up};
+    send(held_tab);
+    game.Tick(0.2f);
+    send(enter_tap);
+    CHECK(commits == std::vector<Commit>{{1, "C"}, {1, "C"}});
+    const WindowEvent reverse_repeat[] = {shift_down};
+    send(reverse_repeat);
+    for (int i = 0; i < 14; ++i) game.Tick(1.0f / 60.0f);
+    const WindowEvent stop_tab[] = {tab_up, shift_up, enter_down, enter_up};
+    send(stop_tab);
+    CHECK(commits == std::vector<Commit>{{1, "C"}, {1, "C"}, {0, "B"}});
+
+    // Losing and immediately regaining window focus resets the held
+    // Tab latch and drops the abandoned tap before replaying newer events.
+    send(std::span{&tab_down, 1});
+    commits.clear();
+    first_entry->SetText("");
+    second_entry->SetText("");
+    const WindowEvent regain_tab[] = {tab_up, tab_down, tab_up, lost, gained,
+                                     field0, press, release, tab_down, tab_up, typed('D'), enter_down, enter_up};
+    send(regain_tab);
+    CHECK(commits == std::vector<Commit>{{1, "D"}} && first_entry->text.empty());
+    game.Tick(1.0f / 60.0f);
+    CHECK(commits.size() == 1);
     game.EndPlay();
 }
 

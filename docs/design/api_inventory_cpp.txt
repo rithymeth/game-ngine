@@ -7331,13 +7331,13 @@
   void Finish()
   void HideTooltip()
   void Relayout()
-  void ReplayOrderedKey(input::Key key,bool down)
+  void ReplayOrderedKey(input::Key key,bool down,bool shift=false)
   void Sanitize()
   void SetFocus(Widget*widget)
   void SetHovered(Widget*w)
   void Tick(f32 dt)
   void Update(const input::InputState&state,f32 dt)
-  void Update(const input::InputState&state,f32 dt,bool deletion_edges_replayed)
+  void Update(const input::InputState&state,f32 dt,bool key_edges_replayed)
 [ui/include/aether/ui/layout_file.h] experimental
   type struct LayoutDocument
   type struct WidgetType
