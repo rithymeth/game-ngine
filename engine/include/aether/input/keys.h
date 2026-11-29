@@ -174,17 +174,19 @@ public:
     f32 Value(Key key) const { return values_[Index(key)]; }
     bool IsDown(Key key) const { return values_[Index(key)] >= 0.5f; }
 
-    // After the frame's input has been processed: resets per-frame deltas.
+    // After frame input has been processed: resets deltas and pointer samples.
     void EndFrame() {
         for (Key key : {Key::MouseX, Key::MouseY, Key::MouseWheel}) {
             SetAxis(key, 0.0f);
         }
+        pointer_samples_.clear();
     }
     // Everything released and centred (e.g. the window lost focus).
     void Clear() {
         values_.fill(0.0f);
         pointers_ = {};
         touch_ids_ = {};
+        pointer_samples_.clear();
         wheel_samples_.clear();
         wheel_without_position_ = 0.0f;
         ++clear_generation_;
@@ -207,6 +209,17 @@ public:
     void SetPointer(usize index, f32 x, f32 y, bool down, bool active) {
         if (index < kMaxPointers) pointers_[index] = {x, y, down, active};
     }
+    // A platform event also records changes in arrival order so a complete
+    // click, drag, or tap between two ticks does not collapse to a snapshot.
+    struct PointerSample { usize index; Pointer pointer; };
+    void AddPointerSample(usize index, f32 x, f32 y, bool down, bool active) {
+        if (index >= kMaxPointers) return;
+        const Pointer& before = pointers_[index];
+        if (before.x == x && before.y == y && before.down == down && before.active == active) return;
+        SetPointer(index, x, y, down, active);
+        pointer_samples_.push_back({index, pointers_[index]});
+    }
+    std::span<const PointerSample> PointerSamples() const { return pointer_samples_; }
     // The slot (1 ..) a touch id uses: its own if it has one, else (with `create`) the lowest free one; -1 if none is free or it has none.
     i32 TouchSlot(u32 touch_id, bool create) {
         for (usize i = 1; i < kMaxPointers; ++i) {
@@ -239,6 +252,7 @@ private:
     std::array<f32, kKeyCount> values_{};
     std::array<Pointer, kMaxPointers> pointers_{};
     std::array<TouchId, kMaxPointers> touch_ids_{};
+    std::vector<PointerSample> pointer_samples_;
     u64 clear_generation_ = 0;
     std::vector<WheelSample> wheel_samples_;
     f32 wheel_without_position_ = 0.0f;

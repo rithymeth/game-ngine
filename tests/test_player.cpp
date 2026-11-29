@@ -1355,6 +1355,47 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     game.Tick(1.0f / 60.0f);
     CHECK(clicks == 1);
 
+    // The window may deliver a complete gesture between simulation ticks.
+    // Keep the original positions and releases, even when the final state is up.
+    const WindowEvent away{.type = WindowEventType::MouseMove, .x = 900, .y = 600};
+    const WindowEvent quick_mouse[] = {move, press, release, away};
+    ApplyWindowEvents(quick_mouse, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 2 && !live_button->IsPressed() && !in.IsDown(Key::GamepadX) && !in.IsDown(Key::MouseLeft));
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 2); // do not replay after the frame has consumed the gesture
+
+    const WindowEvent finger_down{.type = WindowEventType::Touch, .down = true, .x = 150, .y = 130, .pointer = 5};
+    const WindowEvent finger_up{.type = WindowEventType::Touch, .x = 150, .y = 130, .pointer = 5};
+    const WindowEvent quick_touch[] = {finger_down, finger_up, finger_down, finger_up}; // slot reused in the same batch
+    ApplyWindowEvents(quick_touch, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 4 && !live_button->IsPressed() && !in.IsDown(Key::GamepadX) && !in.IsDown(Key::MouseLeft));
+
+    const WindowEvent release_outside[] = {move, press, away, release, move};
+    ApplyWindowEvents(release_outside, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 4 && !live_button->IsPressed());
+
+    // Focus loss invalidates any earlier pending pointer input, but new
+    // input immediately after regain still reaches the menu.
+    const WindowEvent interrupted[] = {move, press, lost, gained, move, release};
+    ApplyWindowEvents(interrupted, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 4 && !live_button->IsPressed() && !in.IsDown(Key::GamepadX));
+    const WindowEvent regain_click[] = {lost, gained, move, press, release};
+    ApplyWindowEvents(regain_click, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 5 && !live_button->IsPressed() && !in.IsDown(Key::GamepadX));
+
+    const WindowEvent ui_then_gameplay[] = {move, press, release, away, press};
+    ApplyWindowEvents(ui_then_gameplay, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 6 && !live_button->IsPressed() && in.IsDown(Key::MouseLeft));
+    ApplyWindowEvents(std::span{&release, 1}, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 6 && !in.IsDown(Key::MouseLeft));
+
     // The wheel hits and scrolls the UI at scaled pointer coordinates. It
     // reaches gameplay only when the hovered UI did not handle the wheel.
     input::InputMappingContext wheel_context;
