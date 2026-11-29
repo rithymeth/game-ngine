@@ -7371,6 +7371,7 @@
   const std::vector<f32>&RowHeights()const
   f32 MaxOffset()const
   f32 Offset()const
+  f32 OffsetToReveal(const Rect&r)const
   i32 MaxChildren()const override
   private:void Sizes(std::vector<f32>&widths,std::vector<f32>&heights)const
   protected:Vec2 ComputeDesired(const LayoutContext&)override

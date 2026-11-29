@@ -129,6 +129,8 @@ public:
     f32 MaxOffset() const; // after a layout
     void ScrollTo(f32 offset);
     void ScrollBy(f32 delta) { ScrollTo(offset_ + delta); }
+    // Computes the clamped offset needed to show `r` without changing the layout.
+    f32 OffsetToReveal(const Rect& r) const;
     // Scrolls just enough to show `r` (in layout units), e.g. a focused child.
     void ScrollIntoView(const Rect& r);
     f32 wheel_step = 60.0f; // layout units per wheel notch
