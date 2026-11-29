@@ -29,15 +29,15 @@ struct WindowEvent {
     bool down = false;                 // Key: pressed; Focus: gained
     f32 x = 0, y = 0;                  // MouseMove: the cursor (pixels); Resize: the size; Axis: x is the value
     f32 dx = 0, dy = 0;                // MouseMove: the movement; Scroll: the wheel (dy is vertical)
-    u32 codepoint = 0;                 // Char: the Unicode character typed
+    u32 codepoint = 0;                 // Char: one committed Unicode scalar
     u32 pointer = 0;                   // Touch, TouchMove: the finger's id (any number, stable while it is down)
 };
 // Touch: `down` true is a finger landing at (x, y), false is it lifting (or the system cancelling it). TouchMove: a finger that is down moved to
 // (x, y). Both in window pixels. ApplyWindowEvents turns them into input::InputState pointers.
 
 // Applies a frame's window events to the raw input state: keys and buttons,
-// mouse movement and wheel (accumulated), gamepad axes; losing focus
-// releases everything. Characters, resizes and closing aren't input state.
+// mouse movement and wheel (accumulated), committed text, and gamepad axes.
+// Losing focus releases everything; resizes and closing are not input state.
 void ApplyWindowEvents(std::span<const WindowEvent> events, input::InputState& state);
 
 // The engine's key for a platform key code: Win32 virtual-key codes
@@ -115,7 +115,12 @@ public:
     // Called by the platform backend; not for external use.
     void NotifyResized(u32 width, u32 height);
     void NotifyClosed();
-    void PushEvent(const WindowEvent& event) { events_.push_back(event); }
+    void PushEvent(const WindowEvent& event) {
+        if (event.type == WindowEventType::Focus && !event.down) pending_high_surrogate_ = 0;
+        events_.push_back(event);
+    }
+    // Unicode Win32's WM_CHAR delivers UTF-16 code units, not scalars.
+    void PushUtf16Character(u16 unit);
 
 private:
     void* native_handle_ = nullptr;
@@ -126,6 +131,7 @@ private:
     bool should_close_ = false;
     f32 last_mouse_x_ = 0, last_mouse_y_ = 0;
     bool has_mouse_ = false;
+    u16 pending_high_surrogate_ = 0;
     CursorMode cursor_mode_ = CursorMode::Normal;
     std::vector<WindowEvent> events_;
     friend struct WindowBackendAccess;

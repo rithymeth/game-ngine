@@ -1226,6 +1226,12 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
         row->slot.size = {180, 34};
         row->Add<ui::Text>(row->name);
     }
+    for (int i = 0; i < 2; ++i) {
+        auto* field = root->Add<ui::TextInput>();
+        field->name = "Entry" + std::to_string(i);
+        field->slot.position = {100.0f + i * 230.0f, 410.0f};
+        field->slot.size = {200, 50};
+    }
     root->Add<ui::Text>("idle")->name = "Status";
     const std::string layout = ui::SaveLayout(*root);
     const std::string script_guid = assets::ToString(assets::NewAssetGuid());
@@ -1477,6 +1483,29 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     game.Tick(1.0f / 60.0f);
     CHECK(selected == std::vector<int>{0} && log->Offset() == log->wheel_step &&
           game.InputActions().GetAxis1D("Zoom") == 0.0f);
+
+    // Committed characters must go to the field focused at their point in
+    // the batch, not to the last field that happened to receive a click.
+    game.SetUiPointerScale(1.0f, 1.0f);
+    const WindowEvent field0{.type = WindowEventType::MouseMove, .x = 140, .y = 430};
+    const WindowEvent field1{.type = WindowEventType::MouseMove, .x = 365, .y = 430};
+    const auto typed = [](u32 cp) { return WindowEvent{.type = WindowEventType::Char, .codepoint = cp}; };
+    const WindowEvent writes[] = {typed('Z'), field0, press, release, typed('A'), typed(0x1780),
+        typed(0xD800), typed(0x110000), typed(0x08), field1, press, release, typed(0x1F600)};
+    ApplyWindowEvents(writes, in);
+    game.Tick(1.0f / 60.0f);
+    auto* first_entry = dynamic_cast<ui::TextInput*>(viewport->Find("Entry0"));
+    auto* second_entry = dynamic_cast<ui::TextInput*>(viewport->Find("Entry1"));
+    CHECK(first_entry != nullptr && first_entry->text == "A\xE1\x9E\x80");
+    CHECK(second_entry != nullptr && second_entry->text == "\xF0\x9F\x98\x80");
+    game.Tick(1.0f / 60.0f);
+    CHECK(first_entry != nullptr && first_entry->text == "A\xE1\x9E\x80");
+    CHECK(second_entry != nullptr && second_entry->text == "\xF0\x9F\x98\x80");
+    const WindowEvent refocus[] = {typed('X'), lost, gained, field0, press, release, typed('B')};
+    ApplyWindowEvents(refocus, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(first_entry != nullptr && first_entry->text == "A\xE1\x9E\x80" "B");
+    CHECK(second_entry != nullptr && second_entry->text == "\xF0\x9F\x98\x80");
     game.EndPlay();
 }
 

@@ -92,6 +92,22 @@ bool Fail(std::string* error, std::string message) {
     return false;
 }
 
+// The platform has already validated the scalar. Keep encoding local to
+// the UI dispatch so the raw input journal remains compact.
+std::string_view EncodeCommittedText(u32 cp, char (&bytes)[4]) {
+    if (cp < 0x80) {
+        bytes[0] = static_cast<char>(cp);
+        return {bytes, 1};
+    }
+    const usize length = cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    for (usize i = length - 1; i > 0; --i) {
+        bytes[i] = static_cast<char>(0x80 | (cp & 0x3F));
+        cp >>= 6;
+    }
+    bytes[0] = static_cast<char>((length == 2 ? 0xC0 : length == 3 ? 0xE0 : 0xF0) | cp);
+    return {bytes, length};
+}
+
 // A component that follows its entity from the scene being left to the next one: collected from the old world before it is replaced, put back
 // on the next scene's entity with the same GUID (the player is the usual one) after. An entity with no GUID, or with no counterpart in the next
 // scene, is not carried; a counterpart that already has the component has it overwritten.
@@ -1699,6 +1715,7 @@ void Game::UpdateUiPointers(f32 dt) {
     };
     const auto pointers = input_state_.PointerSamples();
     const auto wheel_samples = input_state_.WheelSamples();
+    const auto text_samples = input_state_.TextSamples();
     const auto reconcile_snapshots = [&] {
         for (usize i = 0; i < input::InputState::kMaxPointers; ++i) route_pointer(i, input_state_.GetPointer(i));
     };
@@ -1713,14 +1730,23 @@ void Game::UpdateUiPointers(f32 dt) {
             route_pointer(sample.index, sample.pointer);
         }
     };
-    if (!wheel_samples.empty()) {
-        f32 unhandled = input_state_.WheelWithoutPosition();
-        for (const auto& sample : wheel_samples) {
+    f32 unhandled = input_state_.WheelWithoutPosition();
+    usize wheel = 0, text = 0;
+    while (wheel < wheel_samples.size() || text < text_samples.size()) {
+        if (text < text_samples.size() && (wheel == wheel_samples.size() || text_samples[text].order < wheel_samples[wheel].order)) {
+            const auto sample = text_samples[text++];
+            route_until(sample.preceding_pointers);
+            char bytes[4];
+            router.Text(EncodeCommittedText(sample.codepoint, bytes));
+        } else {
+            const auto sample = wheel_samples[wheel++];
             route_until(sample.preceding_pointers);
             if (!router.Wheel({sample.x * ui_pointer_scale_x_, sample.y * ui_pointer_scale_y_}, sample.delta)) {
                 unhandled += sample.delta;
             }
         }
+    }
+    if (!wheel_samples.empty()) {
         input_state_.SetAxis(input::Key::MouseWheel, unhandled); // do not zoom gameplay behind a scrolling menu
     }
     if (!pointers.empty()) {
