@@ -124,6 +124,10 @@ vertices, a cluster's triangles against the index array, group references and me
 `MeshCook_RefusesClusterHierarchiesThatPointOutsideThemselves` tampers with each of those. A loaded hierarchy selects exactly the clusters the cooked one does. The fuzz
 corpus has a cluster seed (`tools/fuzz/corpus/amesh/valid_clusters.amesh`, about 28 KB for a 12 x 12 grid). The format-versions table row now says 3.
 
+Project cooks expose this as `aether_cook --clusters` and `aether_package --clusters`.
+It is off by default and uses separate derived mesh cache entries. Packages still retain
+their normal mesh data, and the runtime does not read the baked hierarchy yet.
+
 ### The draw: the cull list drives the GPU draw
 
 `ICommandList::DrawIndexedIndirect` reads one draw record from a storage buffer; `DrawIndexedIndirectCount` reads up to `max_draws` records and the number to draw from a second

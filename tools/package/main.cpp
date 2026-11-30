@@ -2,7 +2,7 @@
 // that runs on its own (Phase 25 step 5, docs/manual/06-packaging.md).
 //
 //   aether_package <project.aproject> --out <dir> [--config debug|development|shipping]
-//                   [--player <aether_player>] [--strict] [--verbose]
+//                   [--player <aether_player>] [--strict] [--clusters] [--verbose]
 //                   [--always <path-or-folder/>]... [--pak-name Game]
 //                   [--compression auto|lz4|zstd|none] [--key <64 hex digits>]
 //
@@ -47,7 +47,7 @@ namespace {
 int Usage() {
     std::fprintf(stderr,
                  "usage: aether_package <project.aproject> --out <dir> [--config debug|development|shipping]\n"
-                 "                    [--player <aether_player>] [--strict] [--verbose]\n"
+                 "                    [--player <aether_player>] [--strict] [--clusters] [--verbose]\n"
                  "                    [--always <path-or-folder/>]... [--pak-name Game]\n"
                  "                    [--compression auto|lz4|zstd|none] [--key <64 hex digits>]\n"
                  "                    [--smoke [--smoke-frames <n>] [--smoke-timeout <seconds>]]\n");
@@ -185,6 +185,8 @@ int main(int argc, char** argv) {
                                        : c == "zstd" ? pak::CompressionPolicy::Zstd
                                        : c == "none" ? pak::CompressionPolicy::None
                                                      : pak::CompressionPolicy::Auto;
+        } else if (arg == "--clusters") {
+            options.cook.cook_clusters = true;
         } else if (arg == "--strict") {
             options.cook.strict_validation = true;
         } else if (arg == "--key" && has_value) {

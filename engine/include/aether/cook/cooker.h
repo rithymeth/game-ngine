@@ -74,6 +74,10 @@ struct CookOptions {
     // the manifest goes to DLC/<dlc_name>.json, which the game merges.
     std::string dlc_name;
     std::filesystem::path dlc_base;
+
+    // Bake virtual-geometry cluster hierarchies into eligible .amesh primitives.
+    // Off by default. Requires both include_imported and cook_meshes.
+    bool cook_clusters = false;
 };
 
 struct CookedAsset {

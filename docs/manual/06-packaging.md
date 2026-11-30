@@ -246,6 +246,13 @@ Cooked textures are cached by source content and cook settings in the project's
 `Intermediate/DerivedDataCache` folder. A repeat cook reuses unchanged texture
 output; `aether_cook` reports how many textures were reused and cooked.
 
+For opt-in virtual geometry asset preparation, pass `--clusters` to
+`aether_cook` or `aether_package`. It adds cluster hierarchies for eligible
+static primitives to the existing `.amesh` format, with separate cache entries
+from ordinary cooks. It may increase cook time and package size. It does not
+turn on virtual geometry rendering or remove the player's current load-time
+build. Do not combine it with `aether_cook --no-imported`.
+
 For multiplayer games, `tools/package_server.sh` packages the same cook with the
 headless `aether_server` as a `.tar.gz` with SHA-256 checksums; see
 [Dedicated servers](15-dedicated-server.md).
