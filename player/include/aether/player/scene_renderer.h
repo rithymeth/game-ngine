@@ -102,6 +102,7 @@ public:
         u64 triangles_drawn = 0;
         u64 triangles_full = 0;
         u64 frames = 0; // frames that had at least one such draw
+        u32 baked_primitives = 0; // hierarchies uploaded from package data
     };
     VirtualGeometryStats VirtualGeometry();
 

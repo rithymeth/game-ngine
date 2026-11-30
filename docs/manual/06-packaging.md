@@ -249,9 +249,11 @@ output; `aether_cook` reports how many textures were reused and cooked.
 For opt-in virtual geometry asset preparation, pass `--clusters` to
 `aether_cook` or `aether_package`. It adds cluster hierarchies for eligible
 static primitives to the existing `.amesh` format, with separate cache entries
-from ordinary cooks. It may increase cook time and package size. It does not
-turn on virtual geometry rendering or remove the player's current load-time
-build. Do not combine it with `aether_cook --no-imported`.
+from ordinary cooks. It may increase cook time and package size. When virtual
+geometry is separately enabled with `AETHER_VIRTUAL_GEOMETRY=1`, the player
+can use a matching multilevel hierarchy instead of building it at load time;
+other meshes use the runtime builder as before. Do not combine it with
+`aether_cook --no-imported`.
 
 For multiplayer games, `tools/package_server.sh` packages the same cook with the
 headless `aether_server` as a `.tar.gz` with SHA-256 checksums; see
