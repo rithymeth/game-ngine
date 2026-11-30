@@ -1,3 +1,4 @@
+#include "aether/assets/gltf_loader.h"
 #include "aether/assets/procedural_mesh.h"
 #include "aether/assets/png_writer.h"
 #include "aether/cook/cooker.h"
@@ -9,6 +10,7 @@
 #include "aether/player/user_paths.h"
 #include "aether/reflection/serialize.h"
 #include "test_framework.h"
+#include "../player/src/model_glb.h"
 
 #include <algorithm>
 #include <chrono>
@@ -51,7 +53,8 @@ void SetEnvironmentVariableForTest(const char* name, const char* value) {
 // by the sun and the sky.
 fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale = {1.0f, 1.0f, 1.0f}, f32 z = 0.0f, f32 fov_degrees = 50.0f,
                          f32 ortho_height = 0.0f, f32 camera_z = 9.0f,
-                         const assets::MeshPrimitiveData* indexed_mesh = nullptr, bool bake_clusters = false, bool normal_map = false, bool two_instances = false) {
+                         const assets::MeshPrimitiveData* indexed_mesh = nullptr, bool bake_clusters = false, bool normal_map = false, bool two_instances = false,
+                         bool embed_normal_map = false) {
     fs::create_directories(root / "Content/models");
     fs::create_directories(root / "Content/Scenes");
     const fs::path games = fs::path(AETHER_REPO_ASSETS_DIR).parent_path() / "games/AETHER-01";
@@ -65,13 +68,16 @@ fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale 
     material.base_color = Vec4(0.7f, 0.45f, 0.3f, 1.0f);
     material.roughness = 0.5f;
     material.metallic = 0.0f;
+    std::vector<u8> normal_png;
     if (normal_map) {
         material.normal_texture = "tilted_normal.png";
         std::vector<u8> pixels;
         for (int i = 0; i < 16; ++i) pixels.insert(pixels.end(), {128, 240, 188});
-        const auto png = assets::EncodePngRgb8(4, 4, pixels);
-        std::ofstream(root / "Content/models" / material.normal_texture, std::ios::binary)
-            .write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        normal_png = assets::EncodePngRgb8(4, 4, pixels);
+        if (!embed_normal_map) {
+            std::ofstream(root / "Content/models" / material.normal_texture, std::ios::binary)
+                .write(reinterpret_cast<const char*>(normal_png.data()), static_cast<std::streamsize>(normal_png.size()));
+        }
     }
     mesh.materials.push_back(material);
     if (indexed_mesh != nullptr) {
@@ -81,7 +87,22 @@ fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale 
         sphere.IcoSphere(6);
         mesh.mesh.primitives.push_back(sphere.Finish(Shading::Smooth, UvMode::Given, 0));
     }
-    const std::vector<u8> glb = EncodeGlb(mesh);
+    std::vector<u8> glb = EncodeGlb(mesh);
+    if (normal_map && embed_normal_map) {
+        std::string json;
+        std::vector<u8> bin;
+        const bool split = assets::ReadGlbChunks(glb, json, bin);
+        AETHER_CHECK(split && !normal_png.empty());
+        if (!split || normal_png.empty()) return {};
+        auto doc = reflect::Json::parse(json);
+        const usize view = doc["bufferViews"].size();
+        const usize offset = bin.size(); // GLB BIN is already aligned to 4 bytes
+        doc["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", offset}, {"byteLength", normal_png.size()}});
+        doc["images"][0] = {{"bufferView", view}, {"mimeType", "image/png"}};
+        bin.insert(bin.end(), normal_png.begin(), normal_png.end());
+        doc["buffers"][0]["byteLength"] = bin.size();
+        glb = player::MakeGlb(doc.dump(), bin);
+    }
     std::ofstream(root / "Content/models/ball.glb", std::ios::binary).write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
     reflect::Json entities = {
         SceneEntity({{"Transform", TransformJson({0.0f, 0.0f, camera_z})},
@@ -462,7 +483,9 @@ AETHER_TEST(VirtualGeometryPlayer_FullDetailPreservesNormalMappedCornerShading) 
             }
         }
     }
-    const auto baked_pak = CookSphereScene(root / "baked", {1, 1, 1}, 0, 50, 6, 9, &split, true, true);
+    // The baked model embeds the normal map in its BIN chunk; the rebuilt
+    // model reads the same PNG as a separate packaged asset.
+    const auto baked_pak = CookSphereScene(root / "baked", {1, 1, 1}, 0, 50, 6, 9, &split, true, true, false, true);
     const auto rebuilt_pak = CookSphereScene(root / "rebuilt", {1, 1, 1}, 0, 50, 6, 9, &split, false, true);
     const auto flat_pak = CookSphereScene(root / "flat", {1, 1, 1}, 0, 50, 6, 9, &split, false, false);
     if (baked_pak.empty() || rebuilt_pak.empty() || flat_pak.empty()) return;

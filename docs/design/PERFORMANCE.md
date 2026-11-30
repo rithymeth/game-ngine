@@ -1521,3 +1521,10 @@ No. The player retains its CPU bind pose and animated vertex buffers only for sk
 81,920-triangle split-vertex sphere (245,760 vertices at 48 bytes each) went from retaining two 11.25 MiB renderer-side pose buffers to none.
 That removes 22.5 MiB of CPU backing storage for that loaded primitive, not its source geometry or GPU buffers. Before-and-after readbacks were
 byte-identical for ordinary and virtual-geometry rendering, and for two instances of one skinned rig showing different poses.
+
+## Copying GLB binary data in the player (2026-11-30)
+
+The synchronous in-memory glTF parser now reads the GLB BIN chunk directly from the input rather than making its own temporary copy.
+On the packaged 81,920-triangle sphere this removed a 12,779,520-byte allocation (12.2 MiB) while parsing. All four software Vulkan
+captures (ordinary, full-detail baked, coarse baked and coarse rebuilt) matched the previous build byte for byte. This does not remove
+the renderer's separate BIN copy used for embedded texture views. The parsed scene still owns its decoded geometry and animation data.

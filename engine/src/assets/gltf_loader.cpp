@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 
 namespace aether::assets {
@@ -138,7 +139,8 @@ u32 ReadU32(std::span<const u8> bytes, usize offset) {
 
 bool IsGlb(std::span<const u8> bytes) { return bytes.size() >= 4 && ReadU32(bytes, 0) == kGlbMagic; }
 
-bool SplitGlb(std::span<const u8> bytes, std::string& json, std::vector<u8>& bin, bool& has_bin) {
+bool SplitGlb(std::span<const u8> bytes, std::string& json, std::span<const u8>& bin, bool& has_bin) {
+    bin = {};
     has_bin = false;
     if (!IsGlb(bytes)) {
         GltfError("Not a GLB file (no \"glTF\" magic)");
@@ -182,7 +184,7 @@ bool SplitGlb(std::span<const u8> bytes, std::string& json, std::vector<u8>& bin
                 GltfError("GLB BIN chunk is larger than the %zu-byte buffer budget", kMaxBufferBytes);
                 return false;
             }
-            bin.assign(bytes.data() + offset, bytes.data() + offset + chunk_length);
+            bin = bytes.subspan(offset, chunk_length);
             has_bin = true;
         } // other chunk types are reserved: skipped, as the spec says
         offset += (chunk_length + 3u) & ~usize{3}; // chunks are 4-byte aligned
@@ -194,10 +196,29 @@ bool SplitGlb(std::span<const u8> bytes, std::string& json, std::vector<u8>& bin
     return true;
 }
 
+// The public chunk-copy API and the disk loader retain their owned BIN.
+bool CopyGlbChunks(std::span<const u8> bytes, std::string& json, std::vector<u8>& bin, bool& has_bin) {
+    std::span<const u8> view;
+    const bool ok = SplitGlb(bytes, json, view, has_bin);
+    if (has_bin) bin.assign(view.begin(), view.end());
+    return ok;
+}
+
+// Accessors consume read-only bytes. Data URIs, external files and meshopt
+// output are owned; the GLB BIN can be borrowed for the synchronous parse.
+struct GltfBuffer {
+    std::vector<u8> owned;
+    std::optional<std::span<const u8>> borrowed;
+
+    std::span<const u8> View() const { return borrowed ? *borrowed : std::span<const u8>(owned); }
+    usize size() const { return View().size(); }
+    const u8* data() const { return View().data(); }
+};
+
 // The buffer data for one entry of "buffers". With no uri it is the GLB's BIN chunk (only buffer 0 may be that, per the spec), when the
 // file is a GLB that has one.
 bool ResolveBufferData(const Json& buffer_json, const std::string& base_dir, bool allow_external,
-                       usize remaining_budget, std::vector<u8>& out_data, std::vector<u8>* glb_bin = nullptr) {
+                       usize remaining_budget, GltfBuffer& out, const std::span<const u8>* glb_bin) {
     if (!buffer_json.contains("uri")) {
         if (glb_bin == nullptr) {
             GltfError("Buffer with no uri, but the file is not a GLB with a BIN chunk");
@@ -207,6 +228,7 @@ bool ResolveBufferData(const Json& buffer_json, const std::string& base_dir, boo
             GltfError("GLB BIN chunk exceeds the glTF buffer budget");
             return false;
         }
+        usize size = glb_bin->size();
         if (buffer_json.contains("byteLength")) {
             if (!buffer_json["byteLength"].is_number_integer()) {
                 GltfError("Buffer byteLength is not a whole number");
@@ -218,16 +240,16 @@ bool ResolveBufferData(const Json& buffer_json, const std::string& base_dir, boo
                 GltfError("GLB BIN chunk (%zu bytes) does not match the buffer's byteLength (%zu)", glb_bin->size(), declared);
                 return false;
             }
-            glb_bin->resize(declared);
+            size = declared;
         }
-        out_data = std::move(*glb_bin);
-        glb_bin->clear();
+        out.borrowed = glb_bin->first(size);
         return true;
     }
     if (!buffer_json["uri"].is_string()) {
         GltfError("Buffer uri is not a string");
         return false;
     }
+    std::vector<u8>& out_data = out.owned;
     std::string uri = buffer_json["uri"].get<std::string>();
     if (uri.rfind("data:", 0) == 0) {
         usize comma = uri.find(',');
@@ -302,7 +324,7 @@ struct AccessorInfo {
     usize stride = 0;
 };
 
-bool ResolveAccessor(const Json& gltf, usize accessor_index, const std::vector<std::vector<u8>>& buffers,
+bool ResolveAccessor(const Json& gltf, usize accessor_index, const std::vector<GltfBuffer>& buffers,
                       AccessorInfo& out) {
     t_accessor_problem.clear();
     if (!gltf.is_object() || !gltf.contains("accessors") || !gltf["accessors"].is_array()) return AccessorProblem("the file has no \"accessors\" array");
@@ -659,7 +681,7 @@ void ParseNodeHierarchy(const Json& gltf, GltfScene& out_scene) {
 // ReadFloatN 16 components at a time rather than a dedicated MAT4 reader,
 // since ReadFloatN already handles the only componentType (FLOAT) this
 // accessor is ever encoded as.
-void ParseSkins(const Json& gltf, const std::vector<std::vector<u8>>& buffers, GltfScene& out_scene) {
+void ParseSkins(const Json& gltf, const std::vector<GltfBuffer>& buffers, GltfScene& out_scene) {
     if (!gltf.contains("skins")) {
         return;
     }
@@ -695,7 +717,7 @@ GltfAnimationPath ParseAnimationPath(const std::string& path, bool& out_supporte
     return GltfAnimationPath::Translation;
 }
 
-void ParseAnimations(const Json& gltf, const std::vector<std::vector<u8>>& buffers, GltfScene& out_scene) {
+void ParseAnimations(const Json& gltf, const std::vector<GltfBuffer>& buffers, GltfScene& out_scene) {
     if (!gltf.contains("animations")) {
         return;
     }
@@ -900,7 +922,7 @@ bool MeshoptFilterFits(usize view_index, const std::string& mode, const std::str
 // EXT_meshopt_compression: the view's payload is a meshoptimizer blob. Decode it
 // into a fresh buffer and point the view at that, so the rest of the loader
 // reads plain bytes. The compressed source stays in its original buffer.
-bool DecodeMeshoptViews(Json& gltf, std::vector<std::vector<u8>>& buffers) {
+bool DecodeMeshoptViews(Json& gltf, std::vector<GltfBuffer>& buffers) {
     if (!gltf.contains("bufferViews") || !gltf["bufferViews"].is_array()) return true;
     for (usize view_index = 0; view_index < gltf["bufferViews"].size(); ++view_index) {
         Json& view = gltf["bufferViews"][view_index];
@@ -959,7 +981,7 @@ bool DecodeMeshoptViews(Json& gltf, std::vector<std::vector<u8>>& buffers) {
         } else if (filter == "EXPONENTIAL") {
             meshopt_decodeFilterExp(decoded.data(), count, stride);
         }
-        buffers.push_back(std::move(decoded));
+        buffers.push_back({std::move(decoded), std::nullopt});
         view["buffer"] = buffers.size() - 1;
         view["byteOffset"] = 0;
         view["byteLength"] = count * stride;
@@ -971,7 +993,7 @@ bool DecodeMeshoptViews(Json& gltf, std::vector<std::vector<u8>>& buffers) {
 }
 
 static bool ParseGltfText(const std::string& text, const std::string& path, bool allow_external,
-                          GltfScene& out_scene, std::vector<u8>* glb_bin = nullptr) {
+                          GltfScene& out_scene, const std::span<const u8>* glb_bin = nullptr) {
     // Parsed without exceptions. A malformed document used to die inside Json::parse itself -- the trace showed the call
     // entered and never reached the catch -- so the throwing path is avoided entirely and a discarded value is the error.
     // The try/catch below still covers the type errors that value() and get<>() raise on a well-formed but wrong-typed
@@ -1027,13 +1049,13 @@ static bool ParseGltfText(const std::string& text, const std::string& path, bool
 
     std::string base_dir = allow_external ? fs::ParentPath(path) : std::string();
 
-    std::vector<std::vector<u8>> buffers;
+    std::vector<GltfBuffer> buffers;
     usize buffer_budget = kMaxBufferBytes;
     if (gltf.contains("buffers")) {
         for (const auto& buffer_json : gltf["buffers"]) {
-            std::vector<u8> data;
+            GltfBuffer data;
             // Only the first buffer may be the GLB's BIN chunk.
-            std::vector<u8>* bin = buffers.empty() ? glb_bin : nullptr;
+            const auto* bin = buffers.empty() ? glb_bin : nullptr;
             if (!ResolveBufferData(buffer_json, base_dir, allow_external, buffer_budget, data, bin)) {
                 GltfError("Failed to resolve a buffer referenced by \"%s\"", path.c_str());
                 return false;
@@ -1382,7 +1404,7 @@ bool LoadGltf(const std::string& path, GltfScene& out_scene) {
     std::vector<u8> bin;
     bool has_bin = false;
     if (glb) {
-        if (!SplitGlb(bytes, text, bin, has_bin)) return false;
+        if (!CopyGlbChunks(bytes, text, bin, has_bin)) return false;
         bytes.clear();
         bytes.shrink_to_fit();
     } else if (!bytes.empty()) {
@@ -1394,7 +1416,8 @@ bool LoadGltf(const std::string& path, GltfScene& out_scene) {
                     glb ? " (GLB)" : "");
     GltfScene scene;
     try {
-        if (!ParseGltfText(text, path, true, scene, has_bin ? &bin : nullptr)) return false;
+        const std::span<const u8> bin_view = bin;
+        if (!ParseGltfText(text, path, true, scene, has_bin ? &bin_view : nullptr)) return false;
     } catch (const std::exception& e) {
         GltfError("Malformed \"%s\": %s", path.c_str(), e.what());
         return false;
@@ -1407,7 +1430,7 @@ bool LoadGltf(const std::string& path, GltfScene& out_scene) {
 bool ReadGlbChunks(std::span<const u8> bytes, std::string& json, std::vector<u8>& bin) {
     bool has_bin = false;
     bin.clear();
-    return SplitGlb(bytes, json, bin, has_bin);
+    return CopyGlbChunks(bytes, json, bin, has_bin);
 }
 
 bool LoadGltfFromMemory(std::span<const u8> json, GltfScene& out_scene, std::string* error) {
@@ -1425,7 +1448,9 @@ bool LoadGltfFromMemory(std::span<const u8> json, GltfScene& out_scene, std::str
 
 bool LoadGltfFromMemory(std::span<const u8> json, GltfScene& out_scene) {
     std::string text;
-    std::vector<u8> bin;
+    // All accessors are resolved before returning an owning GltfScene,
+    // so the BIN needs no allocation or copy in this memory entry point.
+    std::span<const u8> bin;
     bool has_bin = false;
     if (IsGlb(json)) {
         if (!SplitGlb(json, text, bin, has_bin)) return false;
