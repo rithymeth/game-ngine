@@ -197,6 +197,11 @@ It identifies the cooked mesh by its manifest sub-asset key and the original sou
 position, normal, UV and tangent against the model it is actually drawing before using the cooked indices. It also validates the complete original triangle
 corner indices in the leaves. Older bakes that replaced corner indices may be rebuilt; recook to restore baked adoption.
 Unbaked, unreadable, mismatched or single-level hierarchies still use the runtime builder, including older split-vertex bakes that did not simplify.
+
+A baked 81,920-triangle split-vertex sphere was profiled on Linux using Mesa llvmpipe. For its 23,654,320-byte cooked mesh, the inner IEEE CRC-32
+check went from 53.8 ms to 11.1 ms median (10 checks per implementation) when CRC began folding eight bytes per iteration. The median CPU time
+inside the first baked draw went from 234.0 ms to 121.8 ms across five isolated runs per implementation. That includes model loading and draw recording,
+not whole launch or GPU frame time. Both the package and mesh checksums are still verified; the file formats and stored checksums are unchanged.
 New cluster cooks share the player's weld and use a separate cache revision from those older bakes, without invalidating ordinary (non-cluster) cooks.
 No source glTF files are stripped and the default remains off.
 
