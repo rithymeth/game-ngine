@@ -1,4 +1,5 @@
 #include "aether/assets/gltf_loader.h"
+#include "aether/assets/glb_view.h"
 
 #include "aether/core/log.h"
 #include "aether/math/quaternion.h"
@@ -1425,6 +1426,14 @@ bool LoadGltf(const std::string& path, GltfScene& out_scene) {
     out_scene = std::move(scene);
     AETHER_LOG_INFO("glTF", "LoadGltf \"%s\": parsed", path.c_str());
     return true;
+}
+
+bool ViewGlbChunks(std::span<const u8> bytes, std::string& json, std::span<const u8>& bin) {
+    bool has_bin = false;
+    if (SplitGlb(bytes, json, bin, has_bin)) return true;
+    json.clear();
+    bin = {};
+    return false;
 }
 
 bool ReadGlbChunks(std::span<const u8> bytes, std::string& json, std::vector<u8>& bin) {

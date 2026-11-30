@@ -1,4 +1,5 @@
 #include "aether/assets/gltf_loader.h"
+#include "aether/assets/glb_view.h"
 #include "test_framework.h"
 
 #include <cstring>
@@ -140,6 +141,20 @@ AETHER_TEST(GltfGlb_ReadGlbChunksSplitsJsonAndBin) {
     // Not a GLB at all: refused.
     const std::string text = TriangleJson();
     AETHER_CHECK(!ReadGlbChunks(std::span<const u8>(reinterpret_cast<const u8*>(text.data()), text.size()), json, bin));
+}
+
+AETHER_TEST(GltfGlb_ViewBorrowsBoundedBinAndClearsFailedOutput) {
+    const std::vector<u8> glb = MakeGlb(TriangleJson(), TriangleBin());
+    std::string text;
+    std::span<const u8> bin;
+    const bool ok = ViewGlbChunks(glb, text, bin);
+    AETHER_CHECK(ok && bin.size() == 104 && bin.data() == glb.data() + glb.size() - 104);
+    AETHER_CHECK(text.starts_with(TriangleJson()));
+    const auto no_bin = MakeGlb(R"({"asset":{"version":"2.0"}})", {}, false);
+    AETHER_CHECK(ViewGlbChunks(no_bin, text, bin) && bin.empty());
+    AETHER_CHECK(ViewGlbChunks(glb, text, bin) && !bin.empty());
+    AETHER_CHECK(!ViewGlbChunks(std::span<const u8>(glb).first(glb.size() - 1), text, bin));
+    AETHER_CHECK(text.empty() && bin.empty());
 }
 
 AETHER_TEST(GltfGlb_MalformedContainersAreRefused) {

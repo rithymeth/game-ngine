@@ -7,6 +7,7 @@
 #include "aether/renderer/decal.h"
 
 #include "aether/assets/gltf_loader.h"
+#include "aether/assets/glb_view.h"
 #include "aether/assets/skinning.h"
 #include "aether/job/job_system.h"
 #include "aether/assets/image.h"
@@ -2208,7 +2209,7 @@ struct SceneRenderer::Impl {
     // An image embedded in a model's buffer (images[i].bufferView), decoded and uploaded with its mips like LoadTexture's, cached
     // under `key` (the model's path and the image's index).
     bool LoadEmbeddedTexture(const std::string& key, const json& document, usize view_index, const std::vector<std::vector<u8>>& buffers,
-                             SampledTextureHandle& out, assets::MipFilter filter) {
+                             std::span<const u8> glb_bin, SampledTextureHandle& out, assets::MipFilter filter) {
         const std::string cache_key = key + (filter == assets::MipFilter::Srgb ? "" : filter == assets::MipFilter::NormalMap ? "#normal" : "#linear");
         if (const auto found = textures.find(cache_key); found != textures.end()) {
             out = found->second;
@@ -2225,9 +2226,12 @@ struct SceneRenderer::Impl {
         const usize offset = view.value("byteOffset", usize(0));
         const usize length = view.value("byteLength", usize(0));
         assets::ImageData image;
-        if (buffer_index >= buffers.size() || length == 0 || offset > buffers[buffer_index].size() ||
-            length > buffers[buffer_index].size() - offset ||
-            !assets::DecodeImageFromMemory(std::span<const u8>(buffers[buffer_index].data() + offset, length), image)) {
+        std::span<const u8> bytes;
+        if (buffer_index < buffers.size()) {
+            bytes = buffer_index == 0 && !glb_bin.empty() ? glb_bin : std::span<const u8>(buffers[buffer_index]);
+        }
+        if (length == 0 || offset > bytes.size() || length > bytes.size() - offset ||
+            !assets::DecodeImageFromMemory(bytes.subspan(offset, length), image)) {
             AETHER_LOG_WARN("PlayerRenderer", "Couldn't decode embedded texture '%s'; using the white fallback", key.c_str());
             textures.emplace(cache_key, white_texture);
             return false;
@@ -2251,12 +2255,11 @@ struct SceneRenderer::Impl {
             AETHER_LOG_WARN("PlayerRenderer", "Couldn't read cooked model '%s'", path.c_str());
             return false;
         }
-        // A .glb: its JSON chunk is the document and its BIN chunk becomes buffer 0's data URI (the parser below reads only
-        // self-contained documents).
+        // A GLB can lend buffer 0 to the texture decoder while source is alive.
         std::string glb_json;
-        std::vector<u8> glb_bin;
+        std::span<const u8> glb_bin;
         const bool glb = source.size() >= 4 && std::memcmp(source.data(), "glTF", 4) == 0;
-        if (glb && !assets::ReadGlbChunks(source, glb_json, glb_bin)) {
+        if (glb && !assets::ViewGlbChunks(source, glb_json, glb_bin)) {
             AETHER_LOG_WARN("PlayerRenderer", "Cooked model '%s' isn't a valid GLB", path.c_str());
             return false;
         }
@@ -2270,14 +2273,15 @@ struct SceneRenderer::Impl {
         }
         if (glb && !document.is_discarded() && document.is_object() && document.contains("buffers") && document["buffers"].is_array() &&
             !document["buffers"].empty() && document["buffers"][0].is_object() && !document["buffers"][0].contains("uri")) {
-            json& buffer = document["buffers"][0];
-            // The data URI holds byteLength exactly (the chunk's alignment padding is not the buffer's).
+            const json& buffer = document["buffers"][0];
+            // Buffer views must not include the BIN chunk's alignment padding.
             if (buffer.contains("byteLength") && buffer["byteLength"].is_number_unsigned()) {
                 const usize declared = buffer["byteLength"].get<usize>();
-                if (declared <= glb_bin.size()) glb_bin.resize(declared);
+                if (declared <= glb_bin.size()) glb_bin = glb_bin.first(declared);
             }
             parse_glb = true; // the file as it is: buffer 0 is its BIN chunk
-            buffer_bytes[0] = std::move(glb_bin);
+        } else {
+            glb_bin = {}; // no embedded buffer 0; use the existing owned URI buffers
         }
         if (document.is_discarded() || !document.is_object()) {
             AETHER_LOG_WARN("PlayerRenderer", "Cooked model '%s' isn't valid glTF JSON", path.c_str());
@@ -2351,7 +2355,7 @@ struct SceneRenderer::Impl {
             const json& image = document["images"][image_index];
             if (image.contains("bufferView") && image["bufferView"].is_number_unsigned()) {
                 return LoadEmbeddedTexture(path + "#image" + std::to_string(image_index), document, image["bufferView"].get<usize>(),
-                                           buffer_bytes, texture, filter);
+                                           buffer_bytes, glb_bin, texture, filter);
             }
             if (!image.contains("uri") || !image["uri"].is_string()) return false;
             const std::string uri = image["uri"].get<std::string>();

@@ -54,7 +54,7 @@ void SetEnvironmentVariableForTest(const char* name, const char* value) {
 fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale = {1.0f, 1.0f, 1.0f}, f32 z = 0.0f, f32 fov_degrees = 50.0f,
                          f32 ortho_height = 0.0f, f32 camera_z = 9.0f,
                          const assets::MeshPrimitiveData* indexed_mesh = nullptr, bool bake_clusters = false, bool normal_map = false, bool two_instances = false,
-                         bool embed_normal_map = false) {
+                         bool embed_normal_map = false, bool image_into_padding = false) {
     fs::create_directories(root / "Content/models");
     fs::create_directories(root / "Content/Scenes");
     const fs::path games = fs::path(AETHER_REPO_ASSETS_DIR).parent_path() / "games/AETHER-01";
@@ -100,6 +100,12 @@ fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale 
         doc["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", offset}, {"byteLength", normal_png.size()}});
         doc["images"][0] = {{"bufferView", view}, {"mimeType", "image/png"}};
         bin.insert(bin.end(), normal_png.begin(), normal_png.end());
+        if (image_into_padding) {
+            // Force alignment padding beyond the declared buffer. A decoder
+            // that sees this whole PNG would accept the harmless trailing byte.
+            if (bin.size() % 4 == 0) bin.push_back(0);
+            doc["bufferViews"][view]["byteLength"] = bin.size() - offset + 1;
+        }
         doc["buffers"][0]["byteLength"] = bin.size();
         glb = player::MakeGlb(doc.dump(), bin);
     }
@@ -488,7 +494,8 @@ AETHER_TEST(VirtualGeometryPlayer_FullDetailPreservesNormalMappedCornerShading) 
     const auto baked_pak = CookSphereScene(root / "baked", {1, 1, 1}, 0, 50, 6, 9, &split, true, true, false, true);
     const auto rebuilt_pak = CookSphereScene(root / "rebuilt", {1, 1, 1}, 0, 50, 6, 9, &split, false, true);
     const auto flat_pak = CookSphereScene(root / "flat", {1, 1, 1}, 0, 50, 6, 9, &split, false, false);
-    if (baked_pak.empty() || rebuilt_pak.empty() || flat_pak.empty()) return;
+    const auto padded_pak = CookSphereScene(root / "padded", {1, 1, 1}, 0, 50, 6, 9, &split, false, true, false, true, true);
+    if (baked_pak.empty() || rebuilt_pak.empty() || flat_pak.empty() || padded_pak.empty()) return;
 
     // Emulate an older bake that changed one leaf corner to a position/
     // normal/UV duplicate with the opposite handedness. The file, counts
@@ -523,6 +530,8 @@ AETHER_TEST(VirtualGeometryPlayer_FullDetailPreservesNormalMappedCornerShading) 
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     const Frame direct = Render(root, baked_pak, w, h);
     const Frame flat = Render(root, flat_pak, w, h);
+    const Frame padded = Render(root, padded_pak, w, h);
+    AETHER_CHECK(Compare(flat.pixels, padded.pixels).differing == 0);
     AETHER_CHECK(!direct.pixels.empty() && !flat.pixels.empty());
     if (direct.pixels.empty() || flat.pixels.empty()) return;
     if (!direct.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
