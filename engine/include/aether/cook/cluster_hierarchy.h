@@ -26,6 +26,11 @@
 #include <string>
 #include <vector>
 
+namespace aether::assets {
+struct GltfPrimitive;
+struct MeshPrimitiveData;
+}
+
 namespace aether::cook {
 
 struct ClusterParams {
@@ -74,6 +79,15 @@ struct ClusterHierarchy {
 // nothing. Deterministic.
 bool BuildClusterHierarchy(std::span<const Vec3> positions, std::span<const u32> indices, const ClusterParams& params, ClusterHierarchy& out,
                            std::string* error = nullptr);
+
+// Identical position/normal/UV corner copies may share a representative;
+// UV seams and hard normals do not. Tangent-only differences use the first
+// referenced copy, as in the player. Output indices still address the original
+// vertex stream, and only referenced vertices enter the simplifier.
+bool BuildWeldedClusterHierarchy(const assets::MeshPrimitiveData& primitive, const ClusterParams& params, ClusterHierarchy& out,
+                                 std::string* error = nullptr);
+bool BuildWeldedClusterHierarchy(const assets::GltfPrimitive& primitive, const ClusterParams& params, ClusterHierarchy& out,
+                                 std::string* error = nullptr);
 
 // What the viewer is: where it is, how tall the picture is and how wide it sees, and optionally its frustum as six inward-facing planes (a point is inside
 // when dot(normal, p) + d >= 0 for all of them).

@@ -3,6 +3,7 @@
 #include "aether/cook/mesh_cook.h"
 #include "aether/pak/pak.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -269,4 +270,41 @@ AETHER_TEST(MeshCook_RefusesClusterHierarchiesThatPointOutsideThemselves) {
     refused("infinite parent sphere", [](ClusterHierarchy& h) { h.clusters[0].parent_radius = INFINITY; });
     refused("negative extent", [](ClusterHierarchy& h) { h.mesh_extent = -1.0f; });
     refused("absurd level count", [](ClusterHierarchy& h) { h.level_count = 100000; });
+}
+
+AETHER_TEST(MeshCook_ClusterBakeWeldsCornerCopiesWithoutJoiningSeams) {
+    assets::MeshData mesh = MakeGridMesh(20);
+    auto& source = mesh.primitives.front();
+    std::vector<assets::MeshVertex> split;
+    std::vector<u32> center_copies;
+    const u32 center = 10 * 21 + 10;
+    for (u32& index : source.indices) {
+        if (index == center) center_copies.push_back(static_cast<u32>(split.size()));
+        split.push_back(source.vertices[index]);
+        index = static_cast<u32>(split.size() - 1);
+    }
+    AETHER_CHECK(center_copies.size() >= 4);
+    if (center_copies.size() < 4) return;
+    split[center_copies[1]].uv[0] += 0.25f;
+    split[center_copies[2]].normal[0] = 1.0f;
+    split[center_copies[3]].tangent[0] = 1.0f; // existing runtime weld ignores tangent-only differences
+    source.vertices = std::move(split);
+
+    MeshCookSettings settings;
+    settings.build_clusters = true;
+    CookedMesh cooked;
+    const bool ok = CookMesh(mesh, settings, cooked);
+    AETHER_CHECK(ok && cooked.primitives.size() == 1);
+    if (!ok || cooked.primitives.size() != 1) return;
+    const auto& prim = cooked.primitives.front();
+    AETHER_CHECK(prim.vertices.size() == source.vertices.size() && prim.lods.front().indices == source.indices);
+    AETHER_CHECK(prim.clusters.level_count > 1 && prim.clusters.leaf_triangles() == source.indices.size() / 3);
+    const auto first_tier_end = prim.clusters.indices.begin() + prim.clusters.leaf_triangles() * 3;
+    const auto in_leaves = [&](u32 vertex) { return std::find(prim.clusters.indices.begin(), first_tier_end, vertex) != first_tier_end; };
+    AETHER_CHECK(in_leaves(center_copies[0]));
+    AETHER_CHECK(in_leaves(center_copies[1])); // a UV seam keeps its own index
+    AETHER_CHECK(in_leaves(center_copies[2])); // a hard normal keeps its own index
+    AETHER_CHECK(!in_leaves(center_copies[3]));
+    CookedMesh copy;
+    AETHER_CHECK(CookMesh(mesh, settings, copy) && SaveAmesh(cooked) == SaveAmesh(copy));
 }

@@ -10,6 +10,7 @@
 #include "test_framework.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -96,6 +97,7 @@ struct Frame {
     std::vector<u8> pixels;
     player::SceneRenderer::VirtualGeometryStats stats;
     bool supported = false; // the device could draw through clusters
+    double first_draw_ms = 0.0; // CPU recording, including first-use model loading
 };
 
 // The scene drawn a few frames (the renderer's own resources settle in the first), the last one read, with the environment as the caller set it.
@@ -126,7 +128,9 @@ Frame Render(const fs::path& root, const fs::path& pak_file, u32 width, u32 heig
         for (u32 index = 0; index < 5; ++index) {
             target->AcquireNextImage();
             cmd->Reset();
+            const auto start = std::chrono::steady_clock::now();
             renderer.Draw(game, *cmd, index % 2);
+            if (index == 0) frame.first_draw_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             cmd->Close();
             device->WaitForFence(device->Submit(*cmd, target.get()));
             if (index == 4) {
@@ -388,4 +392,39 @@ AETHER_TEST(VirtualGeometryPlayer_UsesMatchingBakedClustersAndFallsBack) {
     AETHER_CHECK(coarse.stats.triangles_drawn > 0 && coarse.stats.triangles_drawn < tris);
     AETHER_CHECK(coarse.stats.triangles_drawn == rebuilt.stats.triangles_drawn);
     AETHER_CHECK(Compare(coarse.pixels, rebuilt.pixels).differing == 0);
+}
+
+AETHER_TEST(VirtualGeometryPlayer_UsesBakedClustersOnDenseSplitVertexMesh) {
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
+    SetEnvironmentVariableForTest("AETHER_RENDER_TAA", "0");
+    const fs::path root = fs::temp_directory_path() / "aether_vg_dense_baked" / assets::ToString(assets::NewAssetGuid());
+    const auto baked_pak = CookSphereScene(root / "baked", {1, 1, 1}, 0, 50, 0, 9, nullptr, true);
+    const auto plain_pak = CookSphereScene(root / "unbaked");
+    if (baked_pak.empty() || plain_pak.empty()) return;
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
+    const Frame direct = Render(root, plain_pak, kW, kH);
+    AETHER_CHECK(!direct.pixels.empty());
+    if (direct.pixels.empty()) return;
+    if (!direct.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
+
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "1");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "0");
+    const Frame exact = Render(root, baked_pak, kW, kH);
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "1");
+    const Frame baked = Render(root, baked_pak, kW, kH);
+    const Frame rebuilt = Render(root, plain_pak, kW, kH);
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "");
+
+    AETHER_CHECK(exact.stats.baked_primitives == 1 && exact.stats.draws == 1);
+    AETHER_CHECK(Compare(direct.pixels, exact.pixels).differing == 0);
+    AETHER_CHECK(baked.stats.baked_primitives == 1 && rebuilt.stats.baked_primitives == 0);
+    AETHER_CHECK(baked.stats.draws == 1 && rebuilt.stats.draws == 1);
+    AETHER_CHECK(baked.stats.triangles_full == kSphereTriangles);
+    AETHER_CHECK(baked.stats.triangles_drawn > 0 && baked.stats.triangles_drawn < kSphereTriangles / 4);
+    AETHER_CHECK(baked.stats.triangles_drawn == rebuilt.stats.triangles_drawn);
+    AETHER_CHECK(Compare(baked.pixels, rebuilt.pixels).differing == 0);
+    std::printf("    Dense split sphere: %llu / %llu triangles; first CPU draw %.1f ms baked, %.1f ms rebuilt (one sample each)\n",
+                static_cast<unsigned long long>(baked.stats.triangles_drawn), static_cast<unsigned long long>(baked.stats.triangles_full),
+                baked.first_draw_ms, rebuilt.first_draw_ms);
 }

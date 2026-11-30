@@ -1,10 +1,15 @@
 #include "aether/cook/cluster_hierarchy.h"
 
+#include "aether/assets/gltf_loader.h"
+#include "aether/assets/model_importer.h"
+
 #include <meshoptimizer.h>
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
@@ -229,6 +234,73 @@ bool BuildClusterHierarchy(std::span<const Vec3> positions, std::span<const u32>
         current = std::move(next);
     }
     return true;
+}
+
+namespace {
+
+template <class Primitive>
+bool BuildWelded(const Primitive& primitive, const ClusterParams& params, ClusterHierarchy& out, std::string* error) {
+    out = {};
+    const auto& vertices = primitive.vertices;
+    constexpr u32 unused = std::numeric_limits<u32>::max();
+    if (vertices.size() > unused) return Fail(error, "too many vertices for a cluster hierarchy");
+    std::vector<u32> canonical(vertices.size(), unused);
+    std::vector<u32> order;
+    order.reserve(std::min(vertices.size(), primitive.indices.size()));
+    for (const u32 id : primitive.indices) {
+        if (id >= vertices.size()) return Fail(error, "cluster weld index out of range");
+        if (canonical[id] == unused) {
+            canonical[id] = id;
+            order.push_back(id);
+        }
+    }
+    const auto compare = [&](u32 i, u32 j) {
+        const auto& a = vertices[i];
+        const auto& b = vertices[j];
+        if (const int c = std::memcmp(a.position, b.position, sizeof(a.position)); c != 0) return c;
+        if (const int c = std::memcmp(a.normal, b.normal, sizeof(a.normal)); c != 0) return c;
+        return std::memcmp(a.uv, b.uv, sizeof(a.uv));
+    };
+    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) {
+        const int c = compare(a, b);
+        return c != 0 ? c < 0 : a < b;
+    });
+    for (usize i = 0; i < order.size();) {
+        usize j = i + 1;
+        while (j < order.size() && compare(order[i], order[j]) == 0) {
+            canonical[order[j]] = order[i];
+            ++j;
+        }
+        i = j;
+    }
+    // Build on representatives alone, in their original order. Leaving unused
+    // copies in this array can make meshoptimizer lock otherwise weldable seams.
+    std::vector<Vec3> positions;
+    std::vector<u32> original_ids;
+    std::vector<u32> compact(vertices.size(), unused);
+    for (usize i = 0; i < canonical.size(); ++i) {
+        if (canonical[i] != i) continue;
+        compact[i] = static_cast<u32>(positions.size());
+        const auto& p = vertices[i].position;
+        positions.emplace_back(p[0], p[1], p[2]);
+        original_ids.push_back(static_cast<u32>(i));
+    }
+    std::vector<u32> indices;
+    indices.reserve(primitive.indices.size());
+    for (const u32 id : primitive.indices) indices.push_back(compact[canonical[id]]);
+    if (!BuildClusterHierarchy(positions, indices, params, out, error)) return false;
+    for (u32& id : out.indices) id = original_ids[id];
+    return true;
+}
+
+} // namespace
+
+bool BuildWeldedClusterHierarchy(const assets::MeshPrimitiveData& primitive, const ClusterParams& params, ClusterHierarchy& out, std::string* error) {
+    return BuildWelded(primitive, params, out, error);
+}
+
+bool BuildWeldedClusterHierarchy(const assets::GltfPrimitive& primitive, const ClusterParams& params, ClusterHierarchy& out, std::string* error) {
+    return BuildWelded(primitive, params, out, error);
 }
 
 f32 ProjectedError(const Vec3& center, f32 radius, f32 error, const ClusterView& view) {

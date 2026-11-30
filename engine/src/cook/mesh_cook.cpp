@@ -262,7 +262,7 @@ bool CookMesh(const assets::MeshData& mesh, const MeshCookSettings& settings, Co
             prim.lods.push_back(std::move(cl));
         }
         if (settings.build_clusters && !skinned && !src.indices.empty()) {
-            if (!BuildClusterHierarchy(positions, src.indices, settings.clusters, prim.clusters, &reason)) return Fail(error, label + reason);
+            if (!BuildWeldedClusterHierarchy(src, settings.clusters, prim.clusters, &reason)) return Fail(error, label + reason);
         }
         out.primitives.push_back(std::move(prim));
     }

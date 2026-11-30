@@ -2546,41 +2546,9 @@ struct SceneRenderer::Impl {
                         destination_mesh.push_back(std::move(draw));
                         continue;
                     }
-                    std::vector<Vec3> positions;
-                    positions.reserve(vertices.size());
-                    for (const SceneVertex& v : vertices) positions.push_back(Vec3(v.position[0], v.position[1], v.position[2]));
-                    // A model is often stored with a vertex for every corner of every triangle, which leaves the cluster builder no neighbours to merge. Vertices with the same
-                    // position, normal and UV stand for each other, and the hierarchy is built on the first of each. Their tangents may differ a little (they are made a
-                    // triangle at a time): the first one's is used, which only matters to a normal-mapped surface. A hard edge or a UV seam keeps its separate vertices.
-                    constexpr usize kWeldBytes = offsetof(SceneVertex, tangent);
-                    std::vector<u32> order(vertices.size());
-                    for (usize i = 0; i < order.size(); ++i) order[i] = static_cast<u32>(i);
-                    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) {
-                        const int c = std::memcmp(&vertices[a], &vertices[b], kWeldBytes);
-                        return c != 0 ? c < 0 : a < b;
-                    });
-                    std::vector<u32> canonical(vertices.size());
-                    for (usize i = 0; i < order.size();) {
-                        usize j = i + 1;
-                        while (j < order.size() && std::memcmp(&vertices[order[i]], &vertices[order[j]], kWeldBytes) == 0) ++j;
-                        for (usize k = i; k < j; ++k) canonical[order[k]] = order[i];
-                        i = j;
-                    }
-                    // The hierarchy is built on the welded vertices alone (the simplifier must not see the others), then its indices go back to the draw's numbering.
-                    std::vector<u32> compact(vertices.size(), 0xFFFFFFFFu);
-                    std::vector<Vec3> welded_positions;
-                    std::vector<u32> welded_ids;
-                    for (usize i = 0; i < canonical.size(); ++i) {
-                        if (canonical[i] != i) continue;
-                        compact[i] = static_cast<u32>(welded_positions.size());
-                        welded_positions.push_back(positions[i]);
-                        welded_ids.push_back(static_cast<u32>(i));
-                    }
-                    std::vector<u32> welded(primitive.indices.size());
-                    for (usize i = 0; i < welded.size(); ++i) welded[i] = compact[canonical[primitive.indices[i]]];
                     std::string cluster_error;
                     const auto started = std::chrono::steady_clock::now();
-                    if (model->Build(device, welded_positions, welded, welded_ids, &cluster_error)) {
+                    if (model->Build(device, primitive, &cluster_error)) {
                         AETHER_LOG_INFO("PlayerRenderer", "Virtual geometry: %zu triangles -> %zu clusters in %zu levels (%.0f ms)", primitive.indices.size() / 3,
                                         model->Hierarchy().clusters.size(), static_cast<usize>(model->Hierarchy().level_count),
                                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
