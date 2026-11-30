@@ -193,7 +193,8 @@ flight, so a cull never overwrites what an earlier frame's draw is still reading
 
 With both `--clusters` at cook time and virtual geometry enabled in the player, the renderer can upload a compatible multilevel hierarchy directly.
 It identifies the cooked mesh by its manifest sub-asset key and the original source primitive index. It checks the full-detail index stream and each vertex's
-position, normal, UV and tangent against the model it is actually drawing before using the cooked indices.
+position, normal, UV and tangent against the model it is actually drawing before using the cooked indices. It also validates the complete original triangle
+corner indices in the leaves. Older bakes that replaced corner indices may be rebuilt; recook to restore baked adoption.
 Unbaked, unreadable, mismatched or single-level hierarchies still use the runtime builder, including older split-vertex bakes that did not simplify.
 New cluster cooks share the player's weld and use a separate cache revision from those older bakes, without invalidating ordinary (non-cluster) cooks.
 No source glTF files are stripped and the default remains off.
@@ -212,8 +213,9 @@ finds neighbours by shared vertex numbers, so such a mesh is a pile of unconnect
 levels), builds on the welded vertices **alone**, and maps the hierarchy's indices back into the draw's own vertex numbering. Two details cost time to find:
 
 - Leaving the unused duplicates in the position array makes meshoptimizer treat them as seam partners and lock the mesh: the simplifier then removes nothing.
-- Tangents differ between the copies (they are made a triangle at a time), so they cannot be part of the weld; the first copy's tangent is used. That only matters to
-  a normal-mapped surface, and only by the difference between neighbouring triangles' tangents. A hard edge or a UV seam has different normals or UVs and stays split.
+- Tangents can differ between copies. The original corners and their tangents are restored for leaf draws; coarse proxies still use the representative's tangent.
+  At a zero-pixel budget the CPU and compute selectors take only the original leaves, even when a simplified proxy has zero positional error. A hard edge or UV
+  seam remains split even for the coarse proxies.
 
 ### What the tests prove (Vulkan, lavapipe)
 

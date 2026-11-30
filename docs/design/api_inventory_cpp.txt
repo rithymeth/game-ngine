@@ -1649,6 +1649,7 @@
   bool BuildClusterHierarchy(std::span<const Vec3>positions,std::span<const u32>indices,const ClusterParams&params,ClusterHierarchy&out,std::string*error=nullptr)
   bool BuildWeldedClusterHierarchy(const assets::GltfPrimitive&primitive,const ClusterParams&params,ClusterHierarchy&out,std::string*error=nullptr)
   bool BuildWeldedClusterHierarchy(const assets::MeshPrimitiveData&primitive,const ClusterParams&params,ClusterHierarchy&out,std::string*error=nullptr)
+  bool ClusterLeavesMatch(const ClusterHierarchy&hierarchy,std::span<const u32>source_indices)
   bool SelectClusters(const ClusterHierarchy&hierarchy,const ClusterView&view,f32 threshold_pixels,ClusterSelection&out)
   f32 ProjectedError(const Vec3&center,f32 radius,f32 error,const ClusterView&view)
   usize leaf_triangles()const

@@ -264,3 +264,31 @@ AETHER_TEST(ClusterCullGpu_OrthographicCutFollowsZoomNotCameraDistance) {
         }
     }
 }
+
+AETHER_TEST(ClusterCullGpu_ZeroErrorUsesOriginalLeavesNotZeroErrorParents) {
+    if (!IsBackendAvailable(Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
+    auto device = MakeDevice();
+    CHECK(device != nullptr);
+    if (!device) return;
+    Cluster leaf, root;
+    leaf.triangle_count = 4;
+    leaf.group = 0;
+    leaf.parent_error = root.error = 0.0f;
+    root.level = 1;
+    root.triangle_count = 2;
+    root.parent_error = FLT_MAX;
+    ClusterHierarchy h;
+    h.clusters = {leaf, root};
+    h.leaf_count = 1;
+    ClusterCullPass pass;
+    CHECK(pass.Initialize(*device, h));
+    if (!pass.Valid()) return;
+    for (const f32 threshold : {0.0f, 1.0f}) {
+        ClusterSelection cpu;
+        GpuClusterSelection gpu;
+        CHECK(SelectClusters(h, ViewAt(3.0f), threshold, cpu));
+        CHECK(RunGpu(*device, pass, ViewAt(3.0f), threshold, gpu));
+        const std::vector<u32> expected = {threshold == 0.0f ? 0u : 1u};
+        CHECK(cpu.clusters == expected && gpu.clusters == expected && cpu.triangles == gpu.triangles);
+    }
+}

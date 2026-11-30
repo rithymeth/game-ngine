@@ -1,4 +1,5 @@
 #include "aether/assets/procedural_mesh.h"
+#include "aether/assets/png_writer.h"
 #include "aether/cook/cooker.h"
 #include "aether/cook/mesh_cook.h"
 #include "aether/gfx/rhi/command_list.h"
@@ -50,7 +51,7 @@ void SetEnvironmentVariableForTest(const char* name, const char* value) {
 // by the sun and the sky.
 fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale = {1.0f, 1.0f, 1.0f}, f32 z = 0.0f, f32 fov_degrees = 50.0f,
                          f32 ortho_height = 0.0f, f32 camera_z = 9.0f,
-                         const assets::MeshPrimitiveData* indexed_mesh = nullptr, bool bake_clusters = false) {
+                         const assets::MeshPrimitiveData* indexed_mesh = nullptr, bool bake_clusters = false, bool normal_map = false) {
     fs::create_directories(root / "Content/models");
     fs::create_directories(root / "Content/Scenes");
     const fs::path games = fs::path(AETHER_REPO_ASSETS_DIR).parent_path() / "games/AETHER-01";
@@ -64,6 +65,14 @@ fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale 
     material.base_color = Vec4(0.7f, 0.45f, 0.3f, 1.0f);
     material.roughness = 0.5f;
     material.metallic = 0.0f;
+    if (normal_map) {
+        material.normal_texture = "tilted_normal.png";
+        std::vector<u8> pixels;
+        for (int i = 0; i < 16; ++i) pixels.insert(pixels.end(), {128, 240, 188});
+        const auto png = assets::EncodePngRgb8(4, 4, pixels);
+        std::ofstream(root / "Content/models" / material.normal_texture, std::ios::binary)
+            .write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    }
     mesh.materials.push_back(material);
     if (indexed_mesh != nullptr) {
         mesh.mesh.primitives.push_back(*indexed_mesh);
@@ -427,4 +436,84 @@ AETHER_TEST(VirtualGeometryPlayer_UsesBakedClustersOnDenseSplitVertexMesh) {
     std::printf("    Dense split sphere: %llu / %llu triangles; first CPU draw %.1f ms baked, %.1f ms rebuilt (one sample each)\n",
                 static_cast<unsigned long long>(baked.stats.triangles_drawn), static_cast<unsigned long long>(baked.stats.triangles_full),
                 baked.first_draw_ms, rebuilt.first_draw_ms);
+}
+
+AETHER_TEST(VirtualGeometryPlayer_FullDetailPreservesNormalMappedCornerShading) {
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
+    SetEnvironmentVariableForTest("AETHER_RENDER_TAA", "0");
+    const fs::path root = fs::temp_directory_path() / "aether_vg_tangents" / assets::ToString(assets::NewAssetGuid());
+    assets::MeshPrimitiveData split;
+    split.material = 0;
+    constexpr u32 n = 24;
+    for (u32 y = 0; y < n; ++y) {
+        for (u32 x = 0; x < n; ++x) {
+            // Each corner has the same position/normal/UV as its neighbours,
+            // but the two triangles use opposite tangent handedness.
+            const u32 dx[6] = {0, 1, 0, 1, 1, 0};
+            const u32 dy[6] = {0, 0, 1, 0, 1, 1};
+            for (u32 c = 0; c < 6; ++c) {
+                const f32 u = static_cast<f32>(x + dx[c]) / n, v = static_cast<f32>(y + dy[c]) / n;
+                split.indices.push_back(static_cast<u32>(split.vertices.size()));
+                split.vertices.push_back({{(u - 0.5f) * 4, (v - 0.5f) * 4, 0}, {0, 0, 1}, {u, v}, {1, 0, 0, c < 3 ? 1.0f : -1.0f}});
+            }
+        }
+    }
+    const auto baked_pak = CookSphereScene(root / "baked", {1, 1, 1}, 0, 50, 6, 9, &split, true, true);
+    const auto rebuilt_pak = CookSphereScene(root / "rebuilt", {1, 1, 1}, 0, 50, 6, 9, &split, false, true);
+    const auto flat_pak = CookSphereScene(root / "flat", {1, 1, 1}, 0, 50, 6, 9, &split, false, false);
+    if (baked_pak.empty() || rebuilt_pak.empty() || flat_pak.empty()) return;
+
+    // Emulate an older bake that changed one leaf corner to a position/
+    // normal/UV duplicate with the opposite handedness. The file, counts
+    // and original source vertex/index streams all remain valid.
+    pak::PakReader reader;
+    const bool opened = reader.Open(baked_pak.string());
+    AETHER_CHECK(opened);
+    if (!opened) return;
+    const auto entry = std::find_if(reader.Entries().begin(), reader.Entries().end(), [](const pak::PakEntry& e) {
+        return e.path.starts_with("Cooked/") && e.path.ends_with(".amesh");
+    });
+    AETHER_CHECK(entry != reader.Entries().end());
+    if (entry == reader.Entries().end()) return;
+    std::vector<u8> bytes;
+    cook::CookedMesh old;
+    const bool decoded = reader.Read(entry->path, bytes) && cook::LoadAmesh(bytes, old);
+    AETHER_CHECK(decoded && old.primitives.size() == 1);
+    if (!decoded || old.primitives.size() != 1) return;
+    auto& hierarchy = old.primitives.front().clusters;
+    const auto leaf_end = hierarchy.indices.begin() + hierarchy.leaf_triangles() * 3;
+    const auto corner = std::find(hierarchy.indices.begin(), leaf_end, 1u);
+    AETHER_CHECK(corner != leaf_end);
+    if (corner == leaf_end) return;
+    *corner = 3; // same geometric vertex in the second triangle
+    const fs::path patch = root / "old-bake.apak";
+    pak::PakWriter writer;
+    const bool written = writer.Add(entry->path, cook::SaveAmesh(old)) && writer.Write(patch.string());
+    AETHER_CHECK(written);
+    if (!written) return;
+
+    constexpr u32 w = 320, h = 180;
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
+    const Frame direct = Render(root, baked_pak, w, h);
+    const Frame flat = Render(root, flat_pak, w, h);
+    AETHER_CHECK(!direct.pixels.empty() && !flat.pixels.empty());
+    if (direct.pixels.empty() || flat.pixels.empty()) return;
+    if (!direct.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
+    AETHER_CHECK(Compare(direct.pixels, flat.pixels).differing > 100); // confirm the normal map actually affects the render
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "1");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_MIN_TRIANGLES", "1000");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "0");
+    const Frame baked = Render(root, baked_pak, w, h);
+    const Frame rebuilt = Render(root, rebuilt_pak, w, h);
+    const Frame older = Render(root, baked_pak, w, h, patch);
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_MIN_TRIANGLES", "");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "");
+    AETHER_CHECK(baked.stats.baked_primitives == 1 && rebuilt.stats.baked_primitives == 0);
+    AETHER_CHECK(baked.stats.draws == 1 && rebuilt.stats.draws == 1);
+    AETHER_CHECK(baked.stats.triangles_drawn == split.indices.size() / 3 && rebuilt.stats.triangles_drawn == baked.stats.triangles_drawn);
+    AETHER_CHECK(Compare(direct.pixels, baked.pixels).differing == 0);
+    AETHER_CHECK(Compare(direct.pixels, rebuilt.pixels).differing == 0);
+    AETHER_CHECK(older.stats.baked_primitives == 0 && older.stats.draws == 1);
+    AETHER_CHECK(Compare(direct.pixels, older.pixels).differing == 0);
 }
