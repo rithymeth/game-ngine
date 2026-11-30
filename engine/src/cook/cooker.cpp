@@ -574,7 +574,7 @@ constexpr u32 kMeshCookCacheVersion = 1;
 
 // Everything in MeshCookSettings that decides the cooked bytes, for the derived data cache key.
 std::string MeshCookSettingsKey(const MeshCookSettings& s) {
-    return json{{"max_vertices", s.meshlets.max_vertices},
+    json key{{"max_vertices", s.meshlets.max_vertices},
                 {"max_triangles", s.meshlets.max_triangles},
                 {"cone_weight", s.meshlets.cone_weight},
                 {"ratios", s.lods.ratios},
@@ -583,8 +583,20 @@ std::string MeshCookSettingsKey(const MeshCookSettings& s) {
                 {"build_lods", s.build_lods},
                 {"build_meshlets", s.build_meshlets},
                 {"build_hlod", s.build_hlod},
-                {"hlod_cluster_radius", s.hlod_cluster_radius}}
-        .dump();
+                {"hlod_cluster_radius", s.hlod_cluster_radius}};
+    // Preserve the existing cache keys when clusters are disabled. Enabled
+    // cooks use a separate key containing every hierarchy parameter.
+    if (s.build_clusters) {
+        const auto& c = s.clusters;
+        key["clusters"] = {{"max_vertices", c.meshlets.max_vertices},
+                           {"max_triangles", c.meshlets.max_triangles},
+                           {"cone_weight", c.meshlets.cone_weight},
+                           {"group_size", c.group_size},
+                           {"reduction", c.reduction},
+                           {"min_progress", c.min_progress},
+                           {"max_levels", c.max_levels}};
+    }
+    return key.dump();
 }
 
 } // namespace
@@ -609,6 +621,10 @@ CookReport Cook(const CookOptions& options) {
     if (options.pak_name.empty() || options.pak_name.find_first_of("/\\:") != std::string::npos ||
         options.pak_name.find('\0') != std::string::npos) {
         return fail("Invalid pak name: expected a single filename stem without path separators, ':' or NUL");
+    }
+
+    if (options.cook_clusters && (!options.include_imported || !options.cook_meshes)) {
+        return fail("Cluster baking requires imported and cooked meshes");
     }
 
     progress(0.0f, "Scanning the project");
@@ -767,6 +783,7 @@ CookReport Cook(const CookOptions& options) {
                         // cook's time when they are redone (docs/design/PERFORMANCE.md), so they go through the derived data cache.
                         MeshCookSettings mesh_settings;
                         mesh_settings.build_hlod = options.cook_hlod;
+                        mesh_settings.build_clusters = options.cook_clusters;
                         const std::string key = assets::DerivedDataCache::MakeKey(
                             "CookedMesh", kMeshCookCacheVersion,
                             std::string_view(reinterpret_cast<const char*>(sub.data.data()), sub.data.size()),

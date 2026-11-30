@@ -2,6 +2,7 @@
 #include "aether/assets/image.h"
 #include "aether/assets/png_writer.h"
 #include "aether/cook/cooker.h"
+#include "aether/cook/mesh_cook.h"
 #include "aether/core/log.h"
 #include "aether/cook/texture_cook.h"
 #include "aether/pak/pak.h"
@@ -957,6 +958,84 @@ u32 EnvCount(const char* name, u32 fallback) {
 }
 
 } // namespace
+
+AETHER_TEST(Cook_ClusterBakeIsOptInAndSeparatesWarmMeshCache) {
+    const stdfs::path project = MakeScaleProject("ClusterBake", 0, 1, 33);
+    const auto root = project.parent_path();
+    cook::CookOptions options;
+    options.project_file = project;
+    options.configuration = cook::BuildConfiguration::Shipping;
+    const auto run = [&](const char* name) {
+        options.output_dir = root / name;
+        auto report = cook::Cook(options);
+        CHECK(report.ok);
+        return report;
+    };
+    const auto mesh_payload = [](const cook::CookReport& report) {
+        pak::PakReader reader;
+        const bool opened = reader.Open(report.pak_file.string());
+        CHECK(opened && reader.Verify().empty());
+        if (!opened) return std::vector<u8>{};
+        std::vector<u8> payload;
+        usize meshes = 0;
+        for (const auto& entry : reader.Entries()) {
+            if (!entry.path.starts_with("Cooked/") || !entry.path.ends_with(".amesh")) continue;
+            ++meshes;
+            CHECK(reader.Read(entry.path, payload));
+        }
+        CHECK(meshes == 1 && !payload.empty());
+        return payload;
+    };
+
+    const auto off = run("Off");
+    CHECK(off.mesh_cache_hits == 0 && off.mesh_cache_misses == 1);
+    const auto plain_bytes = mesh_payload(off);
+    cook::CookedMesh plain;
+    const bool plain_loaded = cook::LoadAmesh(plain_bytes, plain);
+    CHECK(plain_loaded && plain.primitives.size() == 1);
+    if (!plain_loaded || plain.primitives.size() != 1) return;
+    CHECK(plain.primitives.front().clusters.clusters.empty());
+
+    options.cook_clusters = true;
+    const auto on = run("On");
+    CHECK(on.mesh_cache_hits == 0 && on.mesh_cache_misses == 1);
+    CHECK(on.import_cache_hits == off.import_cache_misses);
+    const auto baked_bytes = mesh_payload(on);
+    CHECK(baked_bytes != plain_bytes);
+    cook::CookedMesh baked;
+    const bool baked_loaded = cook::LoadAmesh(baked_bytes, baked);
+    CHECK(baked_loaded && baked.primitives.size() == 1);
+    if (!baked_loaded || baked.primitives.size() != 1) return;
+    const auto& prim = baked.primitives.front();
+    CHECK(!prim.clusters.clusters.empty() && prim.clusters.level_count > 1);
+    CHECK(!prim.lods.empty() && prim.lods.front().indices.size() == 32 * 32 * 6);
+    cook::ClusterSelection cut;
+    CHECK(cook::SelectClusters(prim.clusters, {}, 0.0f, cut) && cut.triangles == 32 * 32 * 2);
+
+    const auto warm_on = run("WarmOn");
+    CHECK(warm_on.mesh_cache_hits == 1 && warm_on.mesh_cache_misses == 0);
+    CHECK(mesh_payload(warm_on) == baked_bytes);
+    options.cook_clusters = false;
+    const auto warm_off = run("WarmOff");
+    CHECK(warm_off.mesh_cache_hits == 1 && warm_off.mesh_cache_misses == 0);
+    CHECK(mesh_payload(warm_off) == plain_bytes);
+}
+
+AETHER_TEST(Cook_ClusterBakeRequiresImportedAndCookedMeshes) {
+    cook::CookOptions options;
+    options.project_file = MakeScaleProject("ClusterBakeDisabled", 0, 1, 5);
+    options.output_dir = options.project_file.parent_path() / "Invalid";
+    options.cook_clusters = true;
+    options.include_imported = false;
+    const auto no_import = cook::Cook(options);
+    CHECK(!no_import.ok && no_import.error.find("Cluster baking requires") != std::string::npos);
+    CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+    options.include_imported = true;
+    options.cook_meshes = false;
+    const auto no_mesh = cook::Cook(options);
+    CHECK(!no_mesh.ok && no_mesh.error.find("Cluster baking requires") != std::string::npos);
+    CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+}
 
 // The numbers in docs/design/PERFORMANCE.md ("Cooking at scale") come from this; it does nothing unless a size is given:
 //   AETHER_TEST_FILTER=Cook_ScaleMeasure AETHER_COOK_SCALE_TEXTURES=2000 AETHER_COOK_SCALE_MODELS=1000 aether_tests

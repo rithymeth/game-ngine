@@ -4,7 +4,7 @@
 //   aether_cook <project.aproject> --out <dir> [--config debug|development|shipping]
 //               [--always <path-or-folder/>]... [--compression auto|lz4|zstd|none]
 //               [--no-imported] [--pak-name Game] [--strict] [--verbose]
-//               [--key <64 hex digits>] [--patch-of <base.apak>]
+//               [--hlod] [--clusters] [--key <64 hex digits>] [--patch-of <base.apak>]
 //               [--dlc <Name> [--dlc-base <base.apak>]]
 //
 // Phase 25 step 6 (§25.6): --key encrypts the archive; --patch-of writes
@@ -26,7 +26,7 @@ int Usage() {
                  "usage: aether_cook <project.aproject> --out <dir> [--config debug|development|shipping]\n"
                  "                   [--always <path-or-folder/>]... [--compression auto|lz4|zstd|none]\n"
                  "                   [--no-imported] [--pak-name Game] [--strict] [--verbose]\n"
-                 "                   [--hlod] [--key <64 hex digits>] [--patch-of <base.apak>]\n"
+                 "                   [--hlod] [--clusters] [--key <64 hex digits>] [--patch-of <base.apak>]\n"
                  "                   [--dlc <Name> [--dlc-base <base.apak>]]\n");
     return 2;
 }
@@ -55,6 +55,8 @@ int main(int argc, char** argv) {
                                                 : pak::CompressionPolicy::Auto;
         } else if (arg == "--no-imported") {
             options.include_imported = false;
+        } else if (arg == "--clusters") {
+            options.cook_clusters = true;
         } else if (arg == "--strict") {
             options.strict_validation = true;
         } else if (arg == "--hlod") {
