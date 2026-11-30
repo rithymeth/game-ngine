@@ -90,10 +90,13 @@ struct ClusterView {
     bool cull_backfaces = false;   // drop clusters whose triangles all face away: dot(normalize(centre - position), cone axis) >= cone cutoff + radius / distance
     bool has_frustum = false;
     std::array<ClusterPlane, 6> frustum{};
+    // Zero selects perspective. Positive selects an orthographic view with
+    // a constant pixel scale per object-space unit and no positional cone test.
+    f32 orthographic_pixels_per_unit = 0.0f;
 };
 
 // How many pixels an object-space error of `error` at a sphere of `radius` around `center` covers, for the nearest point of that sphere. A bigger
-// error or a closer sphere is a bigger number. Infinite for a +FLT_MAX error, 0 for an error of 0.
+// error is a bigger number; a closer sphere is bigger only in perspective. Infinite for a +FLT_MAX error, 0 for an error of 0.
 f32 ProjectedError(const Vec3& center, f32 radius, f32 error, const ClusterView& view);
 
 struct ClusterSelection {

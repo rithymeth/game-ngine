@@ -185,6 +185,12 @@ storage-buffer reads, or when this draw's model matrix scales its axes unequally
 pixel-error number per draw and the cones one winding. A model drawn by several entities gets a cull for each (up to 8 a frame); a slot's passes are per frame in
 flight, so a cull never overwrites what an earlier frame's draw is still reading.
 
+### Orthographic cameras
+
+The cut uses a constant pixel scale in orthographic views, from the viewport height and camera's orthographic height, adjusted for the model scale.
+Moving an orthographic camera forward or back does not change the LOD of geometry that stays inside the frustum. Zoom still changes the cut.
+The perspective-only normal-cone test is skipped; frustum culling and the main draw's triangle back-face setting still apply.
+
 ### Welding, and why
 
 glTF models are very often stored with a vertex for every corner of every triangle (the test sphere has 245,760 vertices for 40,962 positions). The hierarchy builder

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -45,7 +46,8 @@ void SetEnvironmentVariableForTest(const char* name, const char* value) {
 
 // A sphere of 20 * 4^6 = 81,920 triangles and a radius of 1 m (times the scale asked), 9 m from the camera (which looks straight at it, down -Z) unless `z` moves it, lit
 // by the sun and the sky.
-fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale = {1.0f, 1.0f, 1.0f}, f32 z = 0.0f, f32 fov_degrees = 50.0f) {
+fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale = {1.0f, 1.0f, 1.0f}, f32 z = 0.0f, f32 fov_degrees = 50.0f,
+                         f32 ortho_height = 0.0f, f32 camera_z = 9.0f) {
     fs::create_directories(root / "Content/models");
     fs::create_directories(root / "Content/Scenes");
     const fs::path games = fs::path(AETHER_REPO_ASSETS_DIR).parent_path() / "games/AETHER-01";
@@ -66,8 +68,8 @@ fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale 
     const std::vector<u8> glb = EncodeGlb(mesh);
     std::ofstream(root / "Content/models/ball.glb", std::ios::binary).write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
     const reflect::Json entities = {
-        SceneEntity({{"Transform", TransformJson({0.0f, 0.0f, 9.0f})},
-                     {"Camera", {{"$v", 1}, {"projection", "Perspective"}, {"fov_degrees", fov_degrees}, {"near_plane", 0.1f}, {"far_plane", 100.0f}, {"ortho_height", 10.0f}, {"priority", 0}}}}),
+        SceneEntity({{"Transform", TransformJson({0.0f, 0.0f, camera_z})},
+                     {"Camera", {{"$v", 1}, {"projection", ortho_height > 0.0f ? "Orthographic" : "Perspective"}, {"fov_degrees", fov_degrees}, {"near_plane", 0.1f}, {"far_plane", 100.0f}, {"ortho_height", ortho_height}, {"priority", 0}}}}),
         SceneEntity({{"Transform", TransformJson({0, 0, 0}, {-0.26f, 0.9f, 0.1f, 0.34f})},
                      {"DirectionalLight", {{"$v", 1}, {"color", {1.0f, 0.95f, 0.88f}}, {"intensity", 3.0f}, {"cast_shadows", false}}}}),
         SceneEntity({{"Transform", TransformJson({0, 0, 0})},
@@ -259,4 +261,38 @@ AETHER_TEST(VirtualGeometryPlayer_ClustersOutsideTheViewAreLeftOut) {
     if (!whole.supported || whole.pixels.empty()) return;
     AETHER_CHECK(whole.stats.draws == 1 && cropped.stats.draws == 1);
     AETHER_CHECK(cropped.stats.triangles_drawn > 0 && cropped.stats.triangles_drawn < whole.stats.triangles_drawn * 9 / 10);
+}
+
+AETHER_TEST(VirtualGeometryPlayer_OrthographicCutIsStableWhenTheCameraDollies) {
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
+    SetEnvironmentVariableForTest("AETHER_RENDER_TAA", "0");
+    const fs::path root = fs::temp_directory_path() / "aether_vg_scene" / assets::ToString(assets::NewAssetGuid());
+    const fs::path near_pak = CookSphereScene(root / "near", {1, 1, 1}, 0.0f, 50.0f, 4.0f, 3.0f);
+    const fs::path far_pak = CookSphereScene(root / "far", {1, 1, 1}, 0.0f, 50.0f, 4.0f, 80.0f);
+    if (near_pak.empty() || far_pak.empty()) return;
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
+    const Frame plain = Render(root / "near", near_pak, kW, kH);
+    AETHER_CHECK(!plain.pixels.empty());
+    if (plain.pixels.empty()) return;
+    if (!plain.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
+
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "1");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "0");
+    const Frame exact = Render(root / "near", near_pak, kW, kH);
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "1");
+    const Frame near = Render(root / "near", near_pak, kW, kH);
+    const Frame far = Render(root / "far", far_pak, kW, kH);
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "");
+
+    AETHER_CHECK(exact.stats.draws == 1 && exact.stats.triangles_drawn == kSphereTriangles);
+    AETHER_CHECK(!exact.pixels.empty() && Compare(plain.pixels, exact.pixels).differing == 0);
+    AETHER_CHECK(near.stats.draws == 1 && far.stats.draws == 1);
+    AETHER_CHECK(near.stats.triangles_drawn > 0 && near.stats.triangles_drawn < kSphereTriangles);
+    const Difference at_one_pixel = Compare(plain.pixels, near.pixels);
+    std::printf("    Orthographic cut: %llu / %llu triangles at 3 m, %llu at 80 m; mean pixel difference %.4f / 255\n",
+                static_cast<unsigned long long>(near.stats.triangles_drawn), static_cast<unsigned long long>(near.stats.triangles_full),
+                static_cast<unsigned long long>(far.stats.triangles_drawn), at_one_pixel.mean);
+    AETHER_CHECK(near.stats.triangles_drawn == far.stats.triangles_drawn);
+    AETHER_CHECK(at_one_pixel.mean < 0.5);
 }
