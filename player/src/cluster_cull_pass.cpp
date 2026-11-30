@@ -20,7 +20,7 @@ constexpr u32 kOutputHeaderWords = 2; // count, triangles
 struct Constants {
     f32 camera[4];                    // position, pixels per unit
     f32 params[4];                    // near distance, threshold (pixels), cluster count (as bits), capacity (as bits)
-    f32 flags[4];                     // frustum on, cone culling on (as bits), 0, 0
+    f32 flags[4];                     // frustum on, cone culling on (as bits), orthographic (1.0 or 0.0), unused
     f32 planes[6][4];
 };
 static_assert(sizeof(Constants) == 144, "the shader's constant buffer is 9 float4s");
@@ -38,13 +38,14 @@ RWByteAddressBuffer Draws : register(u2); // one indexed-draw record per selecte
 cbuffer Constants : register(b0, space1) {
     float4 Camera;   // xyz position, w pixels per unit
     float4 Params;   // x near, y threshold, z cluster count (bits), w capacity (bits)
-    float4 Flags;    // x frustum on (bits), y cone culling on (bits)
+    float4 Flags;    // x frustum on (bits), y cone culling on (bits), z orthographic
     float4 Planes[6];
 };
 
 float Projected(float3 center, float radius, float error) {
     if (!(error > 0.0)) return 0.0;
     if (error >= 3.0e38) return asfloat(0x7f800000); // infinity: no parent
+    if (Flags.z > 0.0) return error * Camera.w;
     float distance = max(length(center - Camera.xyz) - radius, max(Params.x, 1.0e-6));
     return error * Camera.w / distance;
 }
@@ -150,13 +151,14 @@ void ClusterCullPass::Release() {
 }
 
 bool ClusterCullPass::Record(ICommandList& cmd, const cook::ClusterView& view, f32 threshold_pixels) {
-    if (!valid_ || std::isnan(threshold_pixels) || !std::isfinite(view.position.x) || !std::isfinite(view.position.y) || !std::isfinite(view.position.z) ||
-        !std::isfinite(view.vertical_fov) || !(view.vertical_fov > 0.0f) || !(view.vertical_fov < 3.1f) || !std::isfinite(view.viewport_height) ||
-        !(view.viewport_height > 0.0f)) {
-        return false;
-    }
+    const f32 ortho = view.orthographic_pixels_per_unit;
+    const bool finite_camera = std::isfinite(view.position.x) && std::isfinite(view.position.y) && std::isfinite(view.position.z);
+    const bool valid_projection = std::isfinite(ortho) && (ortho > 0.0f ||
+                                  (ortho == 0.0f && view.vertical_fov > 0.0f && view.vertical_fov < 3.1f &&
+                                   std::isfinite(view.viewport_height) && view.viewport_height > 0.0f));
+    if (!valid_ || !finite_camera || !valid_projection || std::isnan(threshold_pixels)) return false;
     Constants k{};
-    const f32 pixels_per_unit = view.viewport_height * 0.5f / std::tan(view.vertical_fov * 0.5f);
+    const f32 pixels_per_unit = ortho > 0.0f ? ortho : view.viewport_height * 0.5f / std::tan(view.vertical_fov * 0.5f);
     k.camera[0] = view.position.x;
     k.camera[1] = view.position.y;
     k.camera[2] = view.position.z;
@@ -166,7 +168,8 @@ bool ClusterCullPass::Record(ICommandList& cmd, const cook::ClusterView& view, f
     k.params[2] = Bits(cluster_count_);
     k.params[3] = Bits(capacity_);
     k.flags[0] = Bits(view.has_frustum ? 1u : 0u);
-    k.flags[1] = Bits(view.cull_backfaces ? 1u : 0u);
+    k.flags[1] = Bits(view.cull_backfaces && ortho == 0.0f ? 1u : 0u);
+    k.flags[2] = ortho > 0.0f ? 1.0f : 0.0f;
     for (u32 p = 0; p < 6; ++p) {
         k.planes[p][0] = view.frustum[p].normal.x;
         k.planes[p][1] = view.frustum[p].normal.y;

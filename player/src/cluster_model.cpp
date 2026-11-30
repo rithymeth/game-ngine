@@ -64,11 +64,19 @@ bool LocalClusterView(const Mat4& model, const Vec3& camera_world, const ViewFru
     if (!(std::abs(at.w) > 1e-9f)) return false;
     out = cook::ClusterView{};
     out.position = Vec3(at.x / at.w, at.y / at.w, at.z / at.w);
-    // The projection's size of one unit one unit away is half the viewport height over tan(fov / 2).
-    out.vertical_fov = 2.0f * std::atan((0.5f * viewport_height) / frustum.pixels_per_unit_at_one);
+    // Orthographic clip w is constant, so changing camera distance cannot
+    // change detail. The frustum's scale is in world units; convert to local units.
+    const bool ortho = frustum.row3.x == 0.0f && frustum.row3.y == 0.0f && frustum.row3.z == 0.0f;
+    if (ortho) {
+        if (!(frustum.row3.w > 0.0f) || !std::isfinite(frustum.row3.w)) return false;
+        out.orthographic_pixels_per_unit = frustum.pixels_per_unit_at_one * hi / frustum.row3.w;
+        if (!(out.orthographic_pixels_per_unit > 0.0f) || !std::isfinite(out.orthographic_pixels_per_unit)) return false;
+    } else {
+        out.vertical_fov = 2.0f * std::atan((0.5f * viewport_height) / frustum.pixels_per_unit_at_one);
+        out.cull_backfaces = cull_backfaces;
+    }
     out.viewport_height = viewport_height;
     out.near_distance = 0.05f;
-    out.cull_backfaces = cull_backfaces;
     const Vec3 translation(model.cols[3].x, model.cols[3].y, model.cols[3].z);
     for (usize p = 0; p < 6; ++p) {
         // dot(n, A l + t) + d = dot(A^T n, l) + dot(n, t) + d: the plane in the primitive's space, brought to unit length.

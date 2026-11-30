@@ -226,3 +226,41 @@ AETHER_TEST(ClusterCullGpu_RefusesWhatItCannotUse) {
     CHECK(!pass.Valid() && !pass.Read(out));
     pass.Release(); // twice is fine
 }
+
+AETHER_TEST(ClusterCullGpu_OrthographicCutFollowsZoomNotCameraDistance) {
+    if (!IsBackendAvailable(Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
+    std::unique_ptr<IDevice> device = MakeDevice();
+    CHECK(device != nullptr);
+    if (!device) return;
+
+    // One leaf and its coarser replacement. A 0.02-unit error crosses
+    // the 1-pixel budget at 50 pixels per object-space unit.
+    Cluster leaf, root;
+    leaf.triangle_count = 10;
+    leaf.group = 0;
+    leaf.parent_error = root.error = 0.02f;
+    root.level = 1;
+    root.triangle_count = 2;
+    root.parent_error = FLT_MAX;
+    // This cone would be rejected by the perspective position-based test.
+    leaf.bounds.cone_axis = root.bounds.cone_axis = Vec3(0, 0, -1);
+    leaf.bounds.cone_cutoff = root.bounds.cone_cutoff = 0.0f;
+    ClusterHierarchy h;
+    h.clusters = {leaf, root};
+    ClusterCullPass pass;
+    CHECK(pass.Initialize(*device, h));
+    if (!pass.Valid()) return;
+    for (const f32 scale : {20.0f, 100.0f}) {
+        for (const f32 distance : {3.0f, 80.0f}) {
+            ClusterView view = ViewAt(distance);
+            view.orthographic_pixels_per_unit = scale;
+            view.cull_backfaces = true;
+            ClusterSelection cpu;
+            GpuClusterSelection gpu;
+            CHECK(SelectClusters(h, view, 1.0f, cpu));
+            CHECK(RunGpu(*device, pass, view, 1.0f, gpu));
+            const std::vector<u32> expected = {scale < 50.0f ? 1u : 0u};
+            CHECK(cpu.clusters == expected && gpu.clusters == expected && gpu.triangles == cpu.triangles && !gpu.overflow);
+        }
+    }
+}

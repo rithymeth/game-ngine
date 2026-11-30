@@ -234,6 +234,7 @@ bool BuildClusterHierarchy(std::span<const Vec3> positions, std::span<const u32>
 f32 ProjectedError(const Vec3& center, f32 radius, f32 error, const ClusterView& view) {
     if (!(error > 0.0f)) return 0.0f;
     if (error >= FLT_MAX) return INFINITY;
+    if (view.orthographic_pixels_per_unit > 0.0f) return error * view.orthographic_pixels_per_unit;
     const f32 distance = std::max((center - view.position).Length() - radius, std::max(view.near_distance, 1e-6f));
     const f32 pixels_per_unit = view.viewport_height * 0.5f / std::tan(view.vertical_fov * 0.5f);
     return error * pixels_per_unit / distance;
@@ -241,9 +242,12 @@ f32 ProjectedError(const Vec3& center, f32 radius, f32 error, const ClusterView&
 
 bool SelectClusters(const ClusterHierarchy& h, const ClusterView& view, f32 threshold_pixels, ClusterSelection& out) {
     out = ClusterSelection();
-    const bool finite_view = std::isfinite(view.position.x) && std::isfinite(view.position.y) && std::isfinite(view.position.z) && std::isfinite(view.vertical_fov) &&
-                             view.vertical_fov > 0.0f && view.vertical_fov < 3.1f && std::isfinite(view.viewport_height) && view.viewport_height > 0.0f;
-    if (!finite_view || std::isnan(threshold_pixels)) return false;
+    const f32 ortho = view.orthographic_pixels_per_unit;
+    const bool finite_camera = std::isfinite(view.position.x) && std::isfinite(view.position.y) && std::isfinite(view.position.z);
+    const bool valid_projection = std::isfinite(ortho) && (ortho > 0.0f ||
+                                  (ortho == 0.0f && view.vertical_fov > 0.0f && view.vertical_fov < 3.1f &&
+                                   std::isfinite(view.viewport_height) && view.viewport_height > 0.0f));
+    if (!finite_camera || !valid_projection || std::isnan(threshold_pixels)) return false;
     const f32 threshold = std::max(threshold_pixels, 0.0f);
     for (u32 i = 0; i < h.clusters.size(); ++i) {
         const Cluster& c = h.clusters[i];
@@ -260,7 +264,7 @@ bool SelectClusters(const ClusterHierarchy& h, const ClusterView& view, f32 thre
             }
             if (!inside) continue;
         }
-        if (view.cull_backfaces) {
+        if (view.cull_backfaces && ortho == 0.0f) {
             // A cluster whose normal cone points away from the viewer (cutoff 1 means it has no useful cone: never culled).
             const Vec3 to_cluster = c.bounds.center - view.position;
             const f32 distance = to_cluster.Length();
