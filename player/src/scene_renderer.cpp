@@ -1296,15 +1296,16 @@ struct SceneRenderer::Impl {
     u32 sampled_texture_count = 0;
     u32 seen_critical_pressure = 0;
     f32 view_distance = 0.0f;
-    // Virtual geometry, stage 4 (docs/design/VIRTUAL_GEOMETRY.md). Opt-in: AETHER_VIRTUAL_GEOMETRY=1 builds a cluster hierarchy for each still, opaque primitive of at least
-    // AETHER_VIRTUAL_GEOMETRY_MIN_TRIANGLES (default 20000) when its model loads, and each frame the GPU picks the clusters whose error projects to at most
+    // Virtual geometry, stage 4 (docs/design/VIRTUAL_GEOMETRY.md). Opt-in: AETHER_VIRTUAL_GEOMETRY=1 loads or builds a hierarchy for each still, opaque primitive of at least
+    // AETHER_VIRTUAL_GEOMETRY_MIN_TRIANGLES (default 20000), and each frame the GPU picks the clusters whose error projects to at most
     // AETHER_VIRTUAL_GEOMETRY_PIXELS (default 1) for each such draw seen by the main camera; the main colour pass draws them with one indirect draw. Shadows, the water's
     // mirror, TAA's velocity and ray tracing keep the whole mesh.
     struct VirtualGeometryState {
         bool enabled = false;
         f32 pixels = 1.0f;
         u32 min_triangles = 20000;
-        u32 primitives = 0;                                       // built so far
+        u32 primitives = 0;                                       // uploaded so far
+        u32 baked_primitives = 0;
         std::vector<std::unique_ptr<ICommandList>> compute_lists; // per frame slot
         std::vector<u64> compute_fences;                          // the fence of each slot's last submission (0: none)
         std::vector<std::vector<std::pair<ClusterModel*, ClusterCullPass*>>> last_draws; // per slot: what its last frame drew through the cluster path
@@ -2393,11 +2394,16 @@ struct SceneRenderer::Impl {
 
         std::vector<SampledTextureHandle> extension_textures;
         out.meshes.resize(out.scene.meshes.size());
+        const bool cluster_rendering = vg.enabled && device.SupportsIndirectCount() && device.SupportsIndirectDraw();
+        const GameManifest::Asset* model_asset = cluster_rendering ? package.FindAsset(path) : nullptr;
         for (usize mesh_index = 0; mesh_index < out.scene.meshes.size(); ++mesh_index) {
             const auto& source_mesh = out.scene.meshes[mesh_index];
             auto& destination_mesh = out.meshes[mesh_index];
             destination_mesh.reserve(source_mesh.primitives.size());
-            for (const assets::GltfPrimitive& primitive : source_mesh.primitives) {
+            cook::CookedMesh baked_mesh;
+            bool tried_baked_mesh = false;
+            for (usize primitive_index = 0; primitive_index < source_mesh.primitives.size(); ++primitive_index) {
+                const auto& primitive = source_mesh.primitives[primitive_index];
                 if (primitive.vertices.empty() || primitive.indices.empty()) continue;
                 std::vector<SceneVertex> vertices;
                 vertices.reserve(primitive.vertices.size());
@@ -2516,8 +2522,30 @@ struct SceneRenderer::Impl {
                 } else {
                     draw.base_color_texture = white_texture;
                 }
-                if (vg.enabled && !has_skinning && draw.wind_level == 0 && !draw.water && draw.alpha_mode == assets::MaterialAlphaMode::Opaque &&
-                    primitive.indices.size() / 3 >= vg.min_triangles && device.SupportsIndirectCount() && device.SupportsIndirectDraw()) {
+                if (cluster_rendering && !has_skinning && draw.wind_level == 0 && !draw.water &&
+                    draw.alpha_mode == assets::MaterialAlphaMode::Opaque && primitive.indices.size() / 3 >= vg.min_triangles) {
+                    auto model = std::make_shared<ClusterModel>();
+                    if (!tried_baked_mesh) {
+                        tried_baked_mesh = true;
+                        if (model_asset != nullptr) {
+                            const auto sub = model_asset->mesh_subassets.find("mesh:" + std::to_string(mesh_index));
+                            std::vector<u8> bytes;
+                            if (sub != model_asset->mesh_subassets.end() && package.Files().Read("Cooked/" + sub->second + ".amesh", bytes) &&
+                                !cook::LoadAmesh(bytes, baked_mesh)) {
+                                baked_mesh = {};
+                            }
+                        }
+                    }
+                    // Use the source primitive index, not the draw index: empty primitives were skipped above.
+                    if (baked_mesh.primitives.size() == source_mesh.primitives.size() &&
+                        model->UseBaked(device, baked_mesh.primitives[primitive_index], primitive)) {
+                        AETHER_LOG_INFO("PlayerRenderer", "Virtual geometry: using baked clusters for '%s' mesh %zu primitive %zu", path.c_str(), mesh_index, primitive_index);
+                        draw.cluster = std::move(model);
+                        ++vg.primitives;
+                        ++vg.baked_primitives;
+                        destination_mesh.push_back(std::move(draw));
+                        continue;
+                    }
                     std::vector<Vec3> positions;
                     positions.reserve(vertices.size());
                     for (const SceneVertex& v : vertices) positions.push_back(Vec3(v.position[0], v.position[1], v.position[2]));
@@ -2550,7 +2578,6 @@ struct SceneRenderer::Impl {
                     }
                     std::vector<u32> welded(primitive.indices.size());
                     for (usize i = 0; i < welded.size(); ++i) welded[i] = compact[canonical[primitive.indices[i]]];
-                    auto model = std::make_shared<ClusterModel>();
                     std::string cluster_error;
                     const auto started = std::chrono::steady_clock::now();
                     if (model->Build(device, welded_positions, welded, welded_ids, &cluster_error)) {
@@ -2655,6 +2682,7 @@ SceneRenderer::VirtualGeometryStats SceneRenderer::VirtualGeometry() {
     Impl::VirtualGeometryState& vg = impl_->vg;
     stats.enabled = vg.enabled;
     stats.primitives = vg.primitives;
+    stats.baked_primitives = vg.baked_primitives;
     stats.frames = vg.frames_with_draws;
     if (vg.last_slot >= vg.last_draws.size() || vg.last_slot >= vg.compute_fences.size() || vg.compute_fences[vg.last_slot] == 0) return stats;
     impl_->device.WaitForComputeFence(vg.compute_fences[vg.last_slot]);

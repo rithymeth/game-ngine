@@ -1,5 +1,6 @@
 #include "aether/assets/procedural_mesh.h"
 #include "aether/cook/cooker.h"
+#include "aether/cook/mesh_cook.h"
 #include "aether/gfx/rhi/command_list.h"
 #include "aether/gfx/rhi/device.h"
 #include "aether/player/game.h"
@@ -47,7 +48,8 @@ void SetEnvironmentVariableForTest(const char* name, const char* value) {
 // A sphere of 20 * 4^6 = 81,920 triangles and a radius of 1 m (times the scale asked), 9 m from the camera (which looks straight at it, down -Z) unless `z` moves it, lit
 // by the sun and the sky.
 fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale = {1.0f, 1.0f, 1.0f}, f32 z = 0.0f, f32 fov_degrees = 50.0f,
-                         f32 ortho_height = 0.0f, f32 camera_z = 9.0f) {
+                         f32 ortho_height = 0.0f, f32 camera_z = 9.0f,
+                         const assets::MeshPrimitiveData* indexed_mesh = nullptr, bool bake_clusters = false) {
     fs::create_directories(root / "Content/models");
     fs::create_directories(root / "Content/Scenes");
     const fs::path games = fs::path(AETHER_REPO_ASSETS_DIR).parent_path() / "games/AETHER-01";
@@ -56,15 +58,19 @@ fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale 
     project["startup_scene"] = "Scenes/Main.ascene";
     project["always_cook"] = reflect::Json::array();
     std::ofstream(root / "ClusterScene.aproject") << project.dump(2);
-    MeshBuilder sphere;
-    sphere.IcoSphere(6);
     ProceduralMesh mesh;
     assets::MaterialData material;
     material.base_color = Vec4(0.7f, 0.45f, 0.3f, 1.0f);
     material.roughness = 0.5f;
     material.metallic = 0.0f;
     mesh.materials.push_back(material);
-    mesh.mesh.primitives.push_back(sphere.Finish(Shading::Smooth, UvMode::Given, 0));
+    if (indexed_mesh != nullptr) {
+        mesh.mesh.primitives.push_back(*indexed_mesh);
+    } else {
+        MeshBuilder sphere;
+        sphere.IcoSphere(6);
+        mesh.mesh.primitives.push_back(sphere.Finish(Shading::Smooth, UvMode::Given, 0));
+    }
     const std::vector<u8> glb = EncodeGlb(mesh);
     std::ofstream(root / "Content/models/ball.glb", std::ios::binary).write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
     const reflect::Json entities = {
@@ -80,6 +86,7 @@ fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale 
     cook::CookOptions options;
     options.project_file = root / "ClusterScene.aproject";
     options.output_dir = root / "cooked";
+    options.cook_clusters = bake_clusters;
     const auto cooked = cook::Cook(options);
     AETHER_CHECK(cooked.ok);
     return cooked.ok ? cooked.pak_file : fs::path();
@@ -92,7 +99,7 @@ struct Frame {
 };
 
 // The scene drawn a few frames (the renderer's own resources settle in the first), the last one read, with the environment as the caller set it.
-Frame Render(const fs::path& root, const fs::path& pak_file, u32 width, u32 height) {
+Frame Render(const fs::path& root, const fs::path& pak_file, u32 width, u32 height, const fs::path& patch = {}) {
     Frame frame;
     std::unique_ptr<rhi::IDevice> device;
     try {
@@ -103,7 +110,10 @@ Frame Render(const fs::path& root, const fs::path& pak_file, u32 width, u32 heig
     frame.supported = device->SupportsIndirectDraw() && device->SupportsIndirectCount() && device->SupportsStorageBufferRead();
     player::GamePackage package;
     std::string error;
-    AETHER_CHECK(package.Mount(pak_file.string(), 0, &error) && package.LoadManifest(&error));
+    const bool mounted = package.Mount(pak_file.string(), 0, &error) &&
+                         (patch.empty() || package.Mount(patch.string(), 1, &error)) && package.LoadManifest(&error);
+    AETHER_CHECK(mounted);
+    if (!mounted) return frame;
     player::Game game(package);
     game.SetUserPaths(player::ResolveUserPaths("ClusterScene", root / "user"));
     AETHER_CHECK(game.LoadStartupScene(&error));
@@ -295,4 +305,87 @@ AETHER_TEST(VirtualGeometryPlayer_OrthographicCutIsStableWhenTheCameraDollies) {
                 static_cast<unsigned long long>(far.stats.triangles_drawn), at_one_pixel.mean);
     AETHER_CHECK(near.stats.triangles_drawn == far.stats.triangles_drawn);
     AETHER_CHECK(at_one_pixel.mean < 0.5);
+}
+
+AETHER_TEST(VirtualGeometryPlayer_UsesMatchingBakedClustersAndFallsBack) {
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
+    SetEnvironmentVariableForTest("AETHER_RENDER_TAA", "0");
+    const fs::path root = fs::temp_directory_path() / "aether_vg_baked" / assets::ToString(assets::NewAssetGuid());
+    // An indexed, slightly curved grid; unlike the split-vertex sphere, this
+    // has connected source triangles and a useful multilevel offline cut.
+    constexpr u32 side = 33;
+    constexpr u32 tris = (side - 1) * (side - 1) * 2;
+    assets::MeshPrimitiveData grid;
+    grid.material = 0;
+    for (u32 y = 0; y < side; ++y) {
+        for (u32 x = 0; x < side; ++x) {
+            const f32 px = (static_cast<f32>(x) / (side - 1) - 0.5f) * 4.0f;
+            const f32 py = (static_cast<f32>(y) / (side - 1) - 0.5f) * 4.0f;
+            const f32 z = (px * px + py * py) * 0.03f;
+            grid.vertices.push_back({{px, py, z}, {0, 0, 1}, {px, py}, {1, 0, 0, 1}});
+            if (x + 1 < side && y + 1 < side) {
+                const u32 a = y * side + x;
+                grid.indices.insert(grid.indices.end(), {a, a + 1, a + side, a + 1, a + side + 1, a + side});
+            }
+        }
+    }
+    const fs::path baked_pak = CookSphereScene(root / "baked", {1, 1, 1}, 0, 50, 6, 9, &grid, true);
+    const fs::path unbaked_pak = CookSphereScene(root / "unbaked", {1, 1, 1}, 0, 50, 6, 9, &grid);
+    if (baked_pak.empty() || unbaked_pak.empty()) return;
+
+    pak::PakReader reader;
+    const bool opened = reader.Open(baked_pak.string());
+    AETHER_CHECK(opened);
+    if (!opened) return;
+    const auto entry = std::find_if(reader.Entries().begin(), reader.Entries().end(), [](const pak::PakEntry& e) {
+        return e.path.starts_with("Cooked/") && e.path.ends_with(".amesh");
+    });
+    AETHER_CHECK(entry != reader.Entries().end());
+    if (entry == reader.Entries().end()) return;
+    std::vector<u8> payload;
+    cook::CookedMesh stale;
+    const bool loaded = reader.Read(entry->path, payload) && cook::LoadAmesh(payload, stale);
+    AETHER_CHECK(loaded && stale.primitives.size() == 1);
+    if (!loaded || stale.primitives.size() != 1) return;
+    auto& prim = stale.primitives.front();
+    AETHER_CHECK(prim.clusters.level_count > 1 && !prim.vertices.empty());
+    if (prim.vertices.empty()) return;
+    prim.vertices[0].uv[0] += 0.25f; // valid archive and hierarchy, wrong vertex stream
+    const fs::path mismatch = root / "mismatch.apak";
+    const fs::path corrupt = root / "corrupt.apak";
+    pak::PakWriter stale_writer, corrupt_writer;
+    AETHER_CHECK(stale_writer.Add(entry->path, cook::SaveAmesh(stale)) && stale_writer.Write(mismatch.string()));
+    payload[0] ^= 0xff; // valid patch archive around unreadable cooked mesh bytes
+    AETHER_CHECK(corrupt_writer.Add(entry->path, payload) && corrupt_writer.Write(corrupt.string()));
+
+    constexpr u32 w = 320, h = 180;
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
+    const Frame direct = Render(root, baked_pak, w, h);
+    AETHER_CHECK(!direct.pixels.empty() && direct.stats.primitives == 0);
+    if (direct.pixels.empty()) return;
+    if (!direct.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "1");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_MIN_TRIANGLES", "1000");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "0");
+    const Frame exact = Render(root, baked_pak, w, h);
+    const Frame stale_fallback = Render(root, baked_pak, w, h, mismatch);
+    const Frame corrupt_fallback = Render(root, baked_pak, w, h, corrupt);
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "1");
+    const Frame coarse = Render(root, baked_pak, w, h);
+    const Frame rebuilt = Render(root, unbaked_pak, w, h);
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_MIN_TRIANGLES", "");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "");
+
+    AETHER_CHECK(exact.stats.baked_primitives == 1 && exact.stats.draws == 1 && exact.stats.triangles_drawn == tris);
+    AETHER_CHECK(Compare(direct.pixels, exact.pixels).differing == 0);
+    for (const Frame* fallback : {&stale_fallback, &corrupt_fallback}) {
+        AETHER_CHECK(fallback->stats.baked_primitives == 0 && fallback->stats.draws == 1);
+        AETHER_CHECK(Compare(direct.pixels, fallback->pixels).differing == 0);
+    }
+    AETHER_CHECK(coarse.stats.baked_primitives == 1 && rebuilt.stats.baked_primitives == 0);
+    AETHER_CHECK(coarse.stats.draws == 1 && rebuilt.stats.draws == 1);
+    AETHER_CHECK(coarse.stats.triangles_drawn > 0 && coarse.stats.triangles_drawn < tris);
+    AETHER_CHECK(coarse.stats.triangles_drawn == rebuilt.stats.triangles_drawn);
+    AETHER_CHECK(Compare(coarse.pixels, rebuilt.pixels).differing == 0);
 }

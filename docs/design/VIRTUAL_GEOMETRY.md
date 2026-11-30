@@ -126,7 +126,7 @@ corpus has a cluster seed (`tools/fuzz/corpus/amesh/valid_clusters.amesh`, about
 
 Project cooks expose this as `aether_cook --clusters` and `aether_package --clusters`.
 It is off by default and uses separate derived mesh cache entries. Packages still retain
-their normal mesh data, and the runtime does not read the baked hierarchy yet.
+their normal mesh data. The opted-in player can reuse a matching multilevel hierarchy (see stage 4).
 
 ### The draw: the cull list drives the GPU draw
 
@@ -174,7 +174,7 @@ The scene renderer can draw a still, opaque, large primitive as the clusters tha
 
 | Environment variable | Meaning |
 | --- | --- |
-| `AETHER_VIRTUAL_GEOMETRY=1` | build a cluster hierarchy for each qualifying primitive when its model loads, and draw those primitives through it |
+| `AETHER_VIRTUAL_GEOMETRY=1` | load or build a cluster hierarchy for each qualifying primitive, and draw those primitives through it |
 | `AETHER_VIRTUAL_GEOMETRY_MIN_TRIANGLES` | the smallest primitive that gets one (default 20,000) |
 | `AETHER_VIRTUAL_GEOMETRY_PIXELS` | the error, in pixels, the cut may leave (default 1; 0 draws the finest clusters, which is the mesh) |
 | `AETHER_PLAYER_VIRTUAL_GEOMETRY_STATS=1` | `aether_player` logs the triangles chosen against the triangles of the same draws' meshes, twice a second |
@@ -188,6 +188,14 @@ A primitive is left to the plain draw when it is skinned, wind-swayed, water, no
 storage-buffer reads, or when this draw's model matrix scales its axes unequally (more than 1% apart) or mirrors. The first two limits are because the cull needs one
 pixel-error number per draw and the cones one winding. A model drawn by several entities gets a cull for each (up to 8 a frame); a slot's passes are per frame in
 flight, so a cull never overwrites what an earlier frame's draw is still reading.
+
+### Loading baked clusters
+
+With both `--clusters` at cook time and virtual geometry enabled in the player, the renderer can upload a compatible multilevel hierarchy directly.
+It identifies the cooked mesh by its manifest sub-asset key and the original source primitive index. It checks the full-detail index stream and each vertex's
+position, normal, UV and tangent against the model it is actually drawing before using the cooked indices.
+Unbaked, unreadable, mismatched or single-level hierarchies still use the existing runtime builder. This also preserves the welded fallback for
+split-vertex sources when their raw bake did not simplify. No source glTF files are stripped and the default remains off.
 
 ### Orthographic cameras
 
@@ -225,8 +233,8 @@ scene's primitives are all small. It will pay off on heavy meshes (scans, sculpt
 
 ### Known limits of stage 4
 
-- The hierarchy is built when the model loads, on the CPU (17 ms on average here, 1.2 s for 82k triangles). The cooked one (AMSC v3, opt-in at cook time) is not read by
-  the player yet: the pak carries the cooked mesh, the player loads the glTF.
+- The player still has to load the source glTF, even when it can reuse a baked hierarchy. The fallback builds the hierarchy on the CPU (17 ms on average in the
+  Woodland example above, 1.2 s for the 82k-triangle split-vertex sphere). These are runtime build times, not launch benchmarks for baked packages.
 - One cull and one indirect draw per draw of a primitive: for many instances of one mesh that is the wrong shape (instancing is the answer there), which is why it
   is opt-in and bounded to 8 draws a primitive a frame.
 - No Hi-Z occlusion, no streaming, no D3D12 (no indirect-count draw there yet), no skinned meshes.

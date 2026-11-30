@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <utility>
 
 namespace aether::player {
 
@@ -13,26 +15,43 @@ ClusterModel::~ClusterModel() {
 }
 
 bool ClusterModel::Build(IDevice& device, std::span<const Vec3> positions, std::span<const u32> indices, std::span<const u32> vertex_ids, std::string* error) {
-    cook::ClusterParams params;
-    if (!cook::BuildClusterHierarchy(positions, indices, params, hierarchy_, error)) return false;
-    if (hierarchy_.clusters.empty() || hierarchy_.indices.empty()) {
-        if (error) *error = "the mesh has no clusters";
-        return false;
-    }
+    cook::ClusterHierarchy hierarchy;
+    if (!cook::BuildClusterHierarchy(positions, indices, {}, hierarchy, error)) return false;
     if (!vertex_ids.empty()) {
         if (vertex_ids.size() != positions.size()) {
             if (error) *error = "vertex_ids must have one entry for each position";
             return false;
         }
-        for (u32& index : hierarchy_.indices) index = vertex_ids[index];
+        for (u32& index : hierarchy.indices) index = vertex_ids[index];
     }
-    index_buffer_ = device.CreateIndexBuffer(hierarchy_.indices.data(), hierarchy_.indices.size() * sizeof(u32), IndexFormat::UInt32);
+    return Upload(device, std::move(hierarchy), indices.size() / 3, error);
+}
+
+bool ClusterModel::UseBaked(IDevice& device, cook::CookedMeshPrimitive& baked, const assets::GltfPrimitive& source) {
+    if (baked.clusters.level_count < 2 || baked.lods.empty() || baked.lods.front().indices != source.indices ||
+        baked.vertices.size() != source.vertices.size() || baked.clusters.leaf_triangles() != source.indices.size() / 3) return false;
+    for (usize i = 0; i < source.vertices.size(); ++i) {
+        const auto& a = baked.vertices[i];
+        const auto& b = source.vertices[i];
+        if (std::memcmp(a.position, b.position, sizeof(a.position)) != 0 || std::memcmp(a.normal, b.normal, sizeof(a.normal)) != 0 ||
+            std::memcmp(a.uv, b.uv, sizeof(a.uv)) != 0 || std::memcmp(a.tangent, b.tangent, sizeof(a.tangent)) != 0) return false;
+    }
+    return Upload(device, std::move(baked.clusters), source.indices.size() / 3, nullptr);
+}
+
+bool ClusterModel::Upload(IDevice& device, cook::ClusterHierarchy&& hierarchy, u64 full_triangles, std::string* error) {
+    if (hierarchy.clusters.empty() || hierarchy.indices.empty()) {
+        if (error) *error = "the mesh has no clusters";
+        return false;
+    }
+    index_buffer_ = device.CreateIndexBuffer(hierarchy.indices.data(), hierarchy.indices.size() * sizeof(u32), IndexFormat::UInt32);
     if (!index_buffer_.IsValid()) {
         if (error) *error = "the device could not make the cluster index buffer";
         return false;
     }
+    hierarchy_ = std::move(hierarchy);
     device_ = &device;
-    full_triangles_ = indices.size() / 3;
+    full_triangles_ = full_triangles;
     return true;
 }
 

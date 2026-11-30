@@ -189,6 +189,16 @@ bool ParseGameManifest(std::string_view text, GameManifest& out, std::string* er
                 asset.imported = a.value("imported", false);
                 asset.cooked = a.value("cooked", "");
                 asset.cooked_format = a.value("cooked_format", "");
+                if (const auto subs = a.find("sub_assets"); subs != a.end() && subs->is_array()) {
+                    for (const auto& sub : *subs) {
+                        if (!sub.is_object() || JsonString(sub, "importer") != "Mesh") continue;
+                        const std::string key = JsonString(sub, "key");
+                        assets::AssetGuid guid;
+                        if (key.starts_with("mesh:") && assets::ParseAssetGuid(JsonString(sub, "guid"), guid)) {
+                            asset.mesh_subassets.emplace(key, assets::ToString(guid));
+                        }
+                    }
+                }
                 if (asset.guid.empty() || asset.path.empty()) return Fail(error, "Manifest.json lists an asset with no GUID or path");
                 g.assets.push_back(std::move(asset));
             }

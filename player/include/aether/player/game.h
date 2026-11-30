@@ -116,6 +116,7 @@ struct GameManifest {
         bool imported = false;
         std::string cooked; // its cooked form in the archive (Cooked/<guid>.atex), or empty
         std::string cooked_format;
+        std::map<std::string, std::string> mesh_subassets; // importer key (mesh:<index>) to GUID
     };
     std::string project;
     cook::BuildConfiguration configuration = cook::BuildConfiguration::Development;
