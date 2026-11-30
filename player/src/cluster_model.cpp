@@ -22,7 +22,7 @@ bool ClusterModel::Build(IDevice& device, const assets::GltfPrimitive& primitive
 
 bool ClusterModel::UseBaked(IDevice& device, cook::CookedMeshPrimitive& baked, const assets::GltfPrimitive& source) {
     if (baked.clusters.level_count < 2 || baked.lods.empty() || baked.lods.front().indices != source.indices ||
-        baked.vertices.size() != source.vertices.size() || baked.clusters.leaf_triangles() != source.indices.size() / 3) return false;
+        baked.vertices.size() != source.vertices.size() || !cook::ClusterLeavesMatch(baked.clusters, source.indices)) return false;
     for (usize i = 0; i < source.vertices.size(); ++i) {
         const auto& a = baked.vertices[i];
         const auto& b = source.vertices[i];

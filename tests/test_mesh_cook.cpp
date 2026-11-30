@@ -4,6 +4,7 @@
 #include "aether/pak/pak.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 
@@ -304,7 +305,19 @@ AETHER_TEST(MeshCook_ClusterBakeWeldsCornerCopiesWithoutJoiningSeams) {
     AETHER_CHECK(in_leaves(center_copies[0]));
     AETHER_CHECK(in_leaves(center_copies[1])); // a UV seam keeps its own index
     AETHER_CHECK(in_leaves(center_copies[2])); // a hard normal keeps its own index
-    AETHER_CHECK(!in_leaves(center_copies[3]));
+    AETHER_CHECK(in_leaves(center_copies[3])); // preserve tangent-bearing original corners at full detail
+    const std::vector<u32> leaf_indices(prim.clusters.indices.begin(), first_tier_end);
+    const auto sorted_triangles = [](const std::vector<u32>& indices) {
+        std::vector<std::array<u32, 3>> tris;
+        for (usize i = 0; i < indices.size(); i += 3) {
+            std::array<u32, 3> tri{indices[i], indices[i + 1], indices[i + 2]};
+            std::rotate(tri.begin(), std::min_element(tri.begin(), tri.end()), tri.end());
+            tris.push_back(tri);
+        }
+        std::sort(tris.begin(), tris.end());
+        return tris;
+    };
+    AETHER_CHECK(sorted_triangles(source.indices) == sorted_triangles(leaf_indices));
     CookedMesh copy;
     AETHER_CHECK(CookMesh(mesh, settings, copy) && SaveAmesh(cooked) == SaveAmesh(copy));
 }

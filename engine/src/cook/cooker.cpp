@@ -588,8 +588,8 @@ std::string MeshCookSettingsKey(const MeshCookSettings& s) {
     // cooks use a separate key containing every hierarchy parameter.
     if (s.build_clusters) {
         const auto& c = s.clusters;
-        // Revision 2 welds before clustering, so old raw bakes must not hit.
-        key["clusters"] = {{"algorithm", 2},
+        // Revision 3 restores original corner indices at the leaves.
+        key["clusters"] = {{"algorithm", 3},
                            {"max_vertices", c.meshlets.max_vertices},
                            {"max_triangles", c.meshlets.max_triangles},
                            {"cone_weight", c.meshlets.cone_weight},

@@ -61,6 +61,7 @@ private:
     gfx::rhi::ComputePipelineHandle pipeline_;
     gfx::rhi::BufferHandle clusters_, output_, draws_, constants_;
     u32 cluster_count_ = 0;
+    u32 leaf_count_ = 0;
     u32 capacity_ = 0;
     bool valid_ = false;
 };

@@ -81,13 +81,17 @@ bool BuildClusterHierarchy(std::span<const Vec3> positions, std::span<const u32>
                            std::string* error = nullptr);
 
 // Identical position/normal/UV corner copies may share a representative;
-// UV seams and hard normals do not. Tangent-only differences use the first
-// referenced copy, as in the player. Output indices still address the original
-// vertex stream, and only referenced vertices enter the simplifier.
+// UV seams and hard normals do not. Coarse clusters use the first referenced
+// copy for tangent-only differences, but leaves retain every original corner.
+// Output indices address the original vertex stream.
 bool BuildWeldedClusterHierarchy(const assets::MeshPrimitiveData& primitive, const ClusterParams& params, ClusterHierarchy& out,
                                  std::string* error = nullptr);
 bool BuildWeldedClusterHierarchy(const assets::GltfPrimitive& primitive, const ClusterParams& params, ClusterHierarchy& out,
                                  std::string* error = nullptr);
+
+// Used before adopting a baked hierarchy. Checks the complete oriented
+// source triangle multiset by index, ignoring triangle order and cyclic rotations.
+bool ClusterLeavesMatch(const ClusterHierarchy& hierarchy, std::span<const u32> source_indices);
 
 // What the viewer is: where it is, how tall the picture is and how wide it sees, and optionally its frustum as six inward-facing planes (a point is inside
 // when dot(normal, p) + d >= 0 for all of them).

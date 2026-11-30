@@ -238,6 +238,48 @@ bool BuildClusterHierarchy(std::span<const Vec3> positions, std::span<const u32>
 
 namespace {
 
+using TriangleKey = std::array<u32, 3>;
+
+TriangleKey OrientedTriangle(std::span<const u32> indices, usize offset) {
+    const u32 a = indices[offset], b = indices[offset + 1], c = indices[offset + 2];
+    return std::min({TriangleKey{a, b, c}, TriangleKey{b, c, a}, TriangleKey{c, a, b}});
+}
+
+// Cooked and in-memory hierarchies both pack their leaves first. Check
+// the actual ranges before using that prefix, including for an older bake.
+bool LeafIndexCount(const ClusterHierarchy& h, usize& count) {
+    count = 0;
+    if (h.leaf_count > h.clusters.size()) return false;
+    for (u32 i = 0; i < h.leaf_count; ++i) {
+        const auto& leaf = h.clusters[i];
+        if (leaf.level != 0 || leaf.index_offset != count || leaf.triangle_count > (h.indices.size() - count) / 3) return false;
+        count += static_cast<usize>(leaf.triangle_count) * 3;
+    }
+    return true;
+}
+
+bool RestoreLeafCorners(std::span<const u32> source, std::span<const u32> welded, ClusterHierarchy& h, std::string* error) {
+    usize leaf_count;
+    if (!LeafIndexCount(h, leaf_count) || leaf_count != welded.size()) return Fail(error, "cluster leaves do not cover the source triangles");
+    using CornerOrder = std::pair<TriangleKey, usize>;
+    std::vector<CornerOrder> source_order, leaf_order;
+    source_order.reserve(leaf_count / 3);
+    leaf_order.reserve(leaf_count / 3);
+    for (usize i = 0; i < leaf_count; i += 3) {
+        source_order.emplace_back(OrientedTriangle(welded, i), i);
+        leaf_order.emplace_back(OrientedTriangle(h.indices, i), i);
+    }
+    // The offsets break ties deterministically for identical triangle keys.
+    std::sort(source_order.begin(), source_order.end());
+    std::sort(leaf_order.begin(), leaf_order.end());
+    for (usize i = 0; i < source_order.size(); ++i) {
+        if (source_order[i].first != leaf_order[i].first) return Fail(error, "cluster leaf triangles do not match the source mesh");
+        const usize from = source_order[i].second, to = leaf_order[i].second;
+        for (usize c = 0; c < 3; ++c) h.indices[to + c] = source[from + c];
+    }
+    return true;
+}
+
 template <class Primitive>
 bool BuildWelded(const Primitive& primitive, const ClusterParams& params, ClusterHierarchy& out, std::string* error) {
     out = {};
@@ -265,10 +307,12 @@ bool BuildWelded(const Primitive& primitive, const ClusterParams& params, Cluste
         const int c = compare(a, b);
         return c != 0 ? c < 0 : a < b;
     });
+    bool welded_corners = false;
     for (usize i = 0; i < order.size();) {
         usize j = i + 1;
         while (j < order.size() && compare(order[i], order[j]) == 0) {
             canonical[order[j]] = order[i];
+            welded_corners = true;
             ++j;
         }
         i = j;
@@ -289,8 +333,14 @@ bool BuildWelded(const Primitive& primitive, const ClusterParams& params, Cluste
     indices.reserve(primitive.indices.size());
     for (const u32 id : primitive.indices) indices.push_back(compact[canonical[id]]);
     if (!BuildClusterHierarchy(positions, indices, params, out, error)) return false;
-    for (u32& id : out.indices) id = original_ids[id];
-    return true;
+    if (!welded_corners) {
+        for (u32& id : out.indices) id = original_ids[id];
+        return true;
+    }
+    usize leaves;
+    if (!LeafIndexCount(out, leaves)) return Fail(error, "cluster leaf ranges are invalid");
+    for (usize i = leaves; i < out.indices.size(); ++i) out.indices[i] = original_ids[out.indices[i]];
+    return RestoreLeafCorners(primitive.indices, indices, out, error);
 }
 
 } // namespace
@@ -301,6 +351,19 @@ bool BuildWeldedClusterHierarchy(const assets::MeshPrimitiveData& primitive, con
 
 bool BuildWeldedClusterHierarchy(const assets::GltfPrimitive& primitive, const ClusterParams& params, ClusterHierarchy& out, std::string* error) {
     return BuildWelded(primitive, params, out, error);
+}
+
+bool ClusterLeavesMatch(const ClusterHierarchy& hierarchy, std::span<const u32> source_indices) {
+    usize leaves;
+    if (!LeafIndexCount(hierarchy, leaves) || leaves != source_indices.size()) return false;
+    const auto triangle_keys = [leaves](std::span<const u32> indices) {
+        std::vector<TriangleKey> keys;
+        keys.reserve(leaves / 3);
+        for (usize i = 0; i < leaves; i += 3) keys.push_back(OrientedTriangle(indices, i));
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    };
+    return triangle_keys(hierarchy.indices) == triangle_keys(source_indices);
 }
 
 f32 ProjectedError(const Vec3& center, f32 radius, f32 error, const ClusterView& view) {
@@ -323,9 +386,13 @@ bool SelectClusters(const ClusterHierarchy& h, const ClusterView& view, f32 thre
     const f32 threshold = std::max(threshold_pixels, 0.0f);
     for (u32 i = 0; i < h.clusters.size(); ++i) {
         const Cluster& c = h.clusters[i];
-        // Drawn when it is fine enough by itself and its parent is not. At a threshold of 0 "fine enough" means no error at all.
-        if (!(ProjectedError(c.center, c.radius, c.error, view) <= threshold)) continue;
-        if (c.group >= 0 && !(ProjectedError(c.parent_center, c.parent_radius, c.parent_error, view) > threshold)) continue;
+        if (threshold == 0.0f) {
+            if (i >= h.leaf_count) break;
+        } else {
+            // Drawn when it is fine enough by itself and its parent is not.
+            if (!(ProjectedError(c.center, c.radius, c.error, view) <= threshold)) continue;
+            if (c.group >= 0 && !(ProjectedError(c.parent_center, c.parent_radius, c.parent_error, view) > threshold)) continue;
+        }
         if (view.has_frustum) {
             bool inside = true;
             for (const ClusterPlane& plane : view.frustum) {

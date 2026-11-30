@@ -20,7 +20,7 @@ constexpr u32 kOutputHeaderWords = 2; // count, triangles
 struct Constants {
     f32 camera[4];                    // position, pixels per unit
     f32 params[4];                    // near distance, threshold (pixels), cluster count (as bits), capacity (as bits)
-    f32 flags[4];                     // frustum on, cone culling on (as bits), orthographic (1.0 or 0.0), unused
+    f32 flags[4];                     // frustum on, cone culling on (as bits), orthographic (1.0 or 0.0), leaf count (as bits)
     f32 planes[6][4];
 };
 static_assert(sizeof(Constants) == 144, "the shader's constant buffer is 9 float4s");
@@ -38,7 +38,7 @@ RWByteAddressBuffer Draws : register(u2); // one indexed-draw record per selecte
 cbuffer Constants : register(b0, space1) {
     float4 Camera;   // xyz position, w pixels per unit
     float4 Params;   // x near, y threshold, z cluster count (bits), w capacity (bits)
-    float4 Flags;    // x frustum on (bits), y cone culling on (bits), z orthographic
+    float4 Flags;    // x frustum on (bits), y cone culling on (bits), z orthographic, w leaf count (bits)
     float4 Planes[6];
 };
 
@@ -54,15 +54,17 @@ float Projected(float3 center, float radius, float error) {
 void CSMain(uint3 id : SV_DispatchThreadID) {
     uint index = id.x;
     uint count = asuint(Params.z);
-    if (index >= count) return;
+    float threshold = Params.y;
+    if (index >= count || (threshold == 0.0 && index >= asuint(Flags.w))) return;
     float4 a = Clusters[index * 5 + 0]; // centre, radius
     float4 b = Clusters[index * 5 + 1]; // parent centre, parent radius
     float4 c = Clusters[index * 5 + 2]; // error, parent error, triangles (bits), first index (bits)
     float4 d = Clusters[index * 5 + 3]; // tight sphere
     float4 e = Clusters[index * 5 + 4]; // cone axis, cutoff
-    float threshold = Params.y;
-    if (!(Projected(a.xyz, a.w, c.x) <= threshold)) return;
-    if (c.y < 3.0e38 && !(Projected(b.xyz, b.w, c.y) > threshold)) return;
+    if (threshold > 0.0) {
+        if (!(Projected(a.xyz, a.w, c.x) <= threshold)) return;
+        if (c.y < 3.0e38 && !(Projected(b.xyz, b.w, c.y) > threshold)) return;
+    }
     if (asuint(Flags.x) != 0u) {
         for (int p = 0; p < 6; ++p) {
             if (dot(Planes[p].xyz, d.xyz) + Planes[p].w < -d.w) return;
@@ -100,6 +102,7 @@ bool ClusterCullPass::Initialize(IDevice& device, const cook::ClusterHierarchy& 
     if (hierarchy.clusters.empty()) return fail("the hierarchy has no clusters");
     if (hierarchy.clusters.size() > 0x7FFFFFFFull / kClusterBytes) return fail("the hierarchy has too many clusters for one buffer");
     cluster_count_ = static_cast<u32>(hierarchy.clusters.size());
+    leaf_count_ = std::min(hierarchy.leaf_count, cluster_count_);
     capacity_ = capacity == 0 ? cluster_count_ : capacity;
     device_ = &device;
     try {
@@ -146,7 +149,7 @@ void ClusterCullPass::Release() {
     clusters_ = output_ = draws_ = constants_ = {};
     pipeline_ = {};
     device_ = nullptr;
-    cluster_count_ = capacity_ = 0;
+    cluster_count_ = leaf_count_ = capacity_ = 0;
     valid_ = false;
 }
 
@@ -170,6 +173,7 @@ bool ClusterCullPass::Record(ICommandList& cmd, const cook::ClusterView& view, f
     k.flags[0] = Bits(view.has_frustum ? 1u : 0u);
     k.flags[1] = Bits(view.cull_backfaces && ortho == 0.0f ? 1u : 0u);
     k.flags[2] = ortho > 0.0f ? 1.0f : 0.0f;
+    k.flags[3] = Bits(leaf_count_);
     for (u32 p = 0; p < 6; ++p) {
         k.planes[p][0] = view.frustum[p].normal.x;
         k.planes[p][1] = view.frustum[p].normal.y;
