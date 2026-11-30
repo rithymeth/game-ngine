@@ -106,6 +106,30 @@ AETHER_TEST(GltfGlb_LoadsFromMemory) {
     AETHER_CHECK(IsTheTriangle(scene));
 }
 
+AETHER_TEST(GltfGlb_BinaryAndOwnedBuffersRemainCorrectAfterInputDies) {
+    std::string json = TriangleJson();
+    const auto buffers = json.find(R"({"byteLength": 102})");
+    const auto normals = json.find(R"({"buffer": 0, "byteOffset": 36, "byteLength": 36})");
+    AETHER_CHECK(buffers != std::string::npos && normals != std::string::npos);
+    if (buffers == std::string::npos || normals == std::string::npos) return;
+    // Positions, UVs, indices use BIN; normals use an owned read-only
+    // data-URI buffer containing three (0, 0, 1) little-endian float triples.
+    json.replace(normals, sizeof(R"({"buffer": 0, "byteOffset": 36, "byteLength": 36})") - 1,
+                 R"({"buffer": 1, "byteOffset": 0, "byteLength": 36})");
+    json.replace(buffers, sizeof(R"({"byteLength": 102})") - 1,
+                 R"({"byteLength": 102}, {"byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/"})");
+    GltfScene scene;
+    {
+        std::vector<u8> bin = TriangleBin();
+        std::memset(bin.data() + 36, 0, 36); // different from the normals in buffer 1
+        const auto glb = MakeGlb(json, bin);
+        std::vector<u8> unaligned(glb.size() + 1);
+        std::memcpy(unaligned.data() + 1, glb.data(), glb.size());
+        AETHER_CHECK(LoadGltfFromMemory(std::span<const u8>(unaligned).subspan(1), scene));
+    }
+    AETHER_CHECK(IsTheTriangle(scene));
+}
+
 AETHER_TEST(GltfGlb_ReadGlbChunksSplitsJsonAndBin) {
     const std::vector<u8> glb = MakeGlb(TriangleJson(), TriangleBin());
     std::string json;
