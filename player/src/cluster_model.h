@@ -46,6 +46,7 @@ private:
     cook::ClusterHierarchy hierarchy_;
     gfx::rhi::BufferHandle index_buffer_;
     u64 full_triangles_ = 0;
+    std::shared_ptr<const ClusterCullPass::Resources> cull_resources_; // immutable per primitive
     std::vector<std::vector<std::unique_ptr<ClusterCullPass>>> passes_; // [slot][use]
 };
 
