@@ -2414,11 +2414,11 @@ struct SceneRenderer::Impl {
                                         {vertex.tangent[0], vertex.tangent[1], vertex.tangent[2], vertex.tangent[3]}});
                 }
                 Primitive draw;
-                draw.bind_pose_vertices = vertices;
-                draw.animated_vertices = vertices;
                 const bool has_skinning = primitive.joint_indices.size() == vertices.size() &&
                                           primitive.joint_weights.size() == vertices.size() && !vertices.empty();
                 if (has_skinning) {
+                    // Only skinning needs a retained CPU pose and writable deformation buffer.
+                    draw.animated_vertices = vertices;
                     const u32 frame_count = std::max(swap_chain.BufferCount(), 1u);
                     draw.frame_vertex_buffers.reserve(frame_count);
                     for (u32 frame = 0; frame < frame_count; ++frame) {
@@ -2443,6 +2443,7 @@ struct SceneRenderer::Impl {
                     AETHER_LOG_INFO("PlayerRenderer", "Skinned primitive: %zu vertices, per-frame vertex buffers %u..%u",
                                     vertices.size(), draw.frame_vertex_buffers.front().index,
                                     draw.frame_vertex_buffers.back().index);
+                    draw.bind_pose_vertices = std::move(vertices);
                 } else {
                     draw.vertices = device.CreateVertexBuffer(vertices.data(), vertices.size() * sizeof(SceneVertex));
                     draw.vertex_count = static_cast<u32>(vertices.size());
@@ -2558,7 +2559,7 @@ struct SceneRenderer::Impl {
                         AETHER_LOG_WARN("PlayerRenderer", "Virtual geometry: a primitive of %zu triangles is drawn whole: %s", primitive.indices.size() / 3, cluster_error.c_str());
                     }
                 }
-                destination_mesh.push_back(draw);
+                destination_mesh.push_back(std::move(draw));
             }
         }
         out.valid = true;
