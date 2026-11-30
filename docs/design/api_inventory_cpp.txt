@@ -1456,6 +1456,8 @@
   void Note(const std::string&path,FileChange::Kind kind,Clock::time_point now)
   void Refresh(const std::string&path)
   ~FileWatcher()
+[engine/include/aether/assets/glb_view.h] experimental
+  [[nodiscard]]bool ViewGlbChunks(std::span<const u8>bytes,std::string&json,std::span<const u8>&bin)
 [engine/include/aether/assets/gltf_loader.h] experimental
   type enum class GltfAnimationInterpolation
   type enum class GltfAnimationPath

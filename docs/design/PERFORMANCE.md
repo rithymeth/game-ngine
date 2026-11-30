@@ -1526,5 +1526,9 @@ byte-identical for ordinary and virtual-geometry rendering, and for two instance
 
 The synchronous in-memory glTF parser now reads the GLB BIN chunk directly from the input rather than making its own temporary copy.
 On the packaged 81,920-triangle sphere this removed a 12,779,520-byte allocation (12.2 MiB) while parsing. All four software Vulkan
-captures (ordinary, full-detail baked, coarse baked and coarse rebuilt) matched the previous build byte for byte. This does not remove
-the renderer's separate BIN copy used for embedded texture views. The parsed scene still owns its decoded geometry and animation data.
+captures (ordinary, full-detail baked, coarse baked and coarse rebuilt) matched the previous build byte for byte. The parsed scene still
+owns its decoded geometry and animation data.
+
+The renderer now borrows the same input bytes for embedded textures and discards alignment padding before decoding, removing its own
+separate 12,779,520-byte temporary copy on the same fixture. All four captures again matched byte for byte. A separate packaged normal-map
+test checks that the valid embedded image matches an external PNG and that an image view extending into alignment padding falls back.
