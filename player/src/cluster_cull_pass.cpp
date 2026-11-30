@@ -4,6 +4,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace aether::player {
 
@@ -92,22 +93,25 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
 
 } // namespace
 
-bool ClusterCullPass::Initialize(IDevice& device, const cook::ClusterHierarchy& hierarchy, u32 capacity, std::string* error) {
-    Release();
+ClusterCullPass::Resources::~Resources() {
+    if (pipeline.IsValid()) device.DestroyComputePipeline(pipeline);
+    if (clusters.IsValid()) device.DestroyBuffer(clusters);
+}
+
+std::shared_ptr<const ClusterCullPass::Resources> ClusterCullPass::CreateResources(IDevice& device, const cook::ClusterHierarchy& hierarchy,
+                                                                                std::string* error) {
     const auto fail = [&](const char* message) {
         if (error) *error = message;
-        Release();
-        return false;
+        return nullptr;
     };
     if (hierarchy.clusters.empty()) return fail("the hierarchy has no clusters");
     if (hierarchy.clusters.size() > 0x7FFFFFFFull / kClusterBytes) return fail("the hierarchy has too many clusters for one buffer");
-    cluster_count_ = static_cast<u32>(hierarchy.clusters.size());
-    leaf_count_ = std::min(hierarchy.leaf_count, cluster_count_);
-    capacity_ = capacity == 0 ? cluster_count_ : capacity;
-    device_ = &device;
     try {
-        std::vector<f32> table(static_cast<usize>(cluster_count_) * kClusterFloat4s * 4);
-        for (u32 i = 0; i < cluster_count_; ++i) {
+        auto resources = std::make_shared<Resources>(device);
+        resources->cluster_count = static_cast<u32>(hierarchy.clusters.size());
+        resources->leaf_count = std::min(hierarchy.leaf_count, resources->cluster_count);
+        std::vector<f32> table(static_cast<usize>(resources->cluster_count) * kClusterFloat4s * 4);
+        for (u32 i = 0; i < resources->cluster_count; ++i) {
             const cook::Cluster& c = hierarchy.clusters[i];
             f32* t = &table[static_cast<usize>(i) * kClusterFloat4s * 4];
             const f32 cluster[kClusterFloat4s * 4] = {
@@ -118,38 +122,59 @@ bool ClusterCullPass::Initialize(IDevice& device, const cook::ClusterHierarchy& 
                 c.bounds.cone_axis.x, c.bounds.cone_axis.y, c.bounds.cone_axis.z, c.bounds.cone_cutoff};
             std::memcpy(t, cluster, sizeof(cluster));
         }
-        clusters_ = device.CreateStorageBuffer(table.size() * sizeof(f32), 16, table.data());
-        const u64 output_bytes = (static_cast<u64>(kOutputHeaderWords) + capacity_) * sizeof(u32);
-        output_ = device.CreateStorageBuffer(output_bytes);
-        draws_ = device.CreateStorageBuffer(static_cast<u64>(capacity_) * 20);
-        constants_ = device.CreateConstantBuffer(sizeof(Constants));
+        resources->clusters = device.CreateStorageBuffer(table.size() * sizeof(f32), 16, table.data());
+        if (!resources->clusters.IsValid()) return fail("the device could not make the cluster table");
         ComputePipelineDesc desc;
         desc.hlsl_source = kShader;
         desc.storage_buffer_count = 3;
         desc.constant_buffer_count = 1;
-        pipeline_ = device.CreateComputePipeline(desc);
+        resources->pipeline = device.CreateComputePipeline(desc);
+        if (!resources->pipeline.IsValid()) return fail("the device could not make the cluster compute pipeline");
+        return resources;
     } catch (const std::exception& e) {
-        if (error) *error = e.what();
+        return fail(e.what());
+    }
+}
+
+bool ClusterCullPass::Initialize(IDevice& device, const cook::ClusterHierarchy& hierarchy, u32 capacity, std::string* error) {
+    Release();
+    auto resources = CreateResources(device, hierarchy, error);
+    return resources && Initialize(std::move(resources), capacity, error);
+}
+
+bool ClusterCullPass::Initialize(std::shared_ptr<const Resources> resources, u32 capacity, std::string* error) {
+    Release();
+    const auto fail = [&](const char* message) {
+        if (error) *error = message;
         Release();
         return false;
+    };
+    resources_ = std::move(resources);
+    capacity_ = capacity == 0 ? resources_->cluster_count : capacity;
+    IDevice& device = resources_->device;
+    try {
+        const u64 output_bytes = (static_cast<u64>(kOutputHeaderWords) + capacity_) * sizeof(u32);
+        output_ = device.CreateStorageBuffer(output_bytes);
+        draws_ = device.CreateStorageBuffer(static_cast<u64>(capacity_) * 20);
+        constants_ = device.CreateConstantBuffer(sizeof(Constants));
+    } catch (const std::exception& e) {
+        return fail(e.what());
     }
-    if (!clusters_.IsValid() || !output_.IsValid() || !draws_.IsValid() || !constants_.IsValid() || !pipeline_.IsValid()) return fail("the device could not make the pass's resources");
+    if (!output_.IsValid() || !draws_.IsValid() || !constants_.IsValid()) return fail("the device could not make the pass's writable buffers");
     valid_ = true;
     return true;
 }
 
 void ClusterCullPass::Release() {
-    if (device_) {
-        if (clusters_.IsValid()) device_->DestroyBuffer(clusters_);
-        if (output_.IsValid()) device_->DestroyBuffer(output_);
-        if (draws_.IsValid()) device_->DestroyBuffer(draws_);
-        if (constants_.IsValid()) device_->DestroyBuffer(constants_);
-        if (pipeline_.IsValid()) device_->DestroyComputePipeline(pipeline_);
+    if (resources_) {
+        IDevice& device = resources_->device;
+        if (output_.IsValid()) device.DestroyBuffer(output_);
+        if (draws_.IsValid()) device.DestroyBuffer(draws_);
+        if (constants_.IsValid()) device.DestroyBuffer(constants_);
     }
-    clusters_ = output_ = draws_ = constants_ = {};
-    pipeline_ = {};
-    device_ = nullptr;
-    cluster_count_ = leaf_count_ = capacity_ = 0;
+    output_ = draws_ = constants_ = {};
+    resources_.reset();
+    capacity_ = 0;
     valid_ = false;
 }
 
@@ -168,42 +193,42 @@ bool ClusterCullPass::Record(ICommandList& cmd, const cook::ClusterView& view, f
     k.camera[3] = pixels_per_unit;
     k.params[0] = std::max(view.near_distance, 1e-6f);
     k.params[1] = std::max(threshold_pixels, 0.0f);
-    k.params[2] = Bits(cluster_count_);
+    k.params[2] = Bits(resources_->cluster_count);
     k.params[3] = Bits(capacity_);
     k.flags[0] = Bits(view.has_frustum ? 1u : 0u);
     k.flags[1] = Bits(view.cull_backfaces && ortho == 0.0f ? 1u : 0u);
     k.flags[2] = ortho > 0.0f ? 1.0f : 0.0f;
-    k.flags[3] = Bits(leaf_count_);
+    k.flags[3] = Bits(resources_->leaf_count);
     for (u32 p = 0; p < 6; ++p) {
         k.planes[p][0] = view.frustum[p].normal.x;
         k.planes[p][1] = view.frustum[p].normal.y;
         k.planes[p][2] = view.frustum[p].normal.z;
         k.planes[p][3] = view.frustum[p].d;
     }
-    device_->UpdateConstantBuffer(constants_, &k, sizeof(k));
+    resources_->device.UpdateConstantBuffer(constants_, &k, sizeof(k));
     const std::vector<u32> zero(kOutputHeaderWords, 0u);
-    device_->UpdateStorageBuffer(output_, zero.data(), zero.size() * sizeof(u32));
-    cmd.BindComputePipeline(pipeline_);
-    cmd.BindComputeStorageBuffer(0, clusters_);
+    resources_->device.UpdateStorageBuffer(output_, zero.data(), zero.size() * sizeof(u32));
+    cmd.BindComputePipeline(resources_->pipeline);
+    cmd.BindComputeStorageBuffer(0, resources_->clusters);
     cmd.BindComputeStorageBuffer(1, output_);
     cmd.BindComputeStorageBuffer(2, draws_);
     cmd.BindComputeConstantBuffer(0, constants_);
-    cmd.Dispatch((cluster_count_ + kThreadGroup - 1) / kThreadGroup);
+    cmd.Dispatch((resources_->cluster_count + kThreadGroup - 1) / kThreadGroup);
     cmd.HostReadBarrier(output_);
     return true;
 }
 
 bool ClusterCullPass::Read(GpuClusterSelection& out) const {
     out = GpuClusterSelection();
-    if (!valid_ || !device_->SupportsStorageBufferRead()) return false;
+    if (!valid_ || !resources_->device.SupportsStorageBufferRead()) return false;
     u32 header[kOutputHeaderWords] = {};
-    if (!device_->ReadStorageBuffer(output_, header, sizeof(header))) return false;
+    if (!resources_->device.ReadStorageBuffer(output_, header, sizeof(header))) return false;
     out.needed = header[0];
     out.triangles = header[1];
     out.overflow = header[0] > capacity_;
     const u32 kept = std::min(header[0], capacity_);
     out.clusters.resize(kept);
-    if (kept > 0 && !device_->ReadStorageBuffer(output_, out.clusters.data(), static_cast<u64>(kept) * sizeof(u32), kOutputHeaderWords * sizeof(u32))) {
+    if (kept > 0 && !resources_->device.ReadStorageBuffer(output_, out.clusters.data(), static_cast<u64>(kept) * sizeof(u32), kOutputHeaderWords * sizeof(u32))) {
         out.clusters.clear();
         return false;
     }

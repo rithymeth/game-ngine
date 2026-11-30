@@ -187,7 +187,8 @@ velocity pass and ray-traced shadows keep drawing the whole mesh.
 A primitive is left to the plain draw when it is skinned, wind-swayed, water, not opaque, drawn with a material graph, on a device without indirect-count draws or
 storage-buffer reads, or when this draw's model matrix scales its axes unequally (more than 1% apart) or mirrors. The first two limits are because the cull needs one
 pixel-error number per draw and the cones one winding. A model drawn by several entities gets a cull for each (up to 8 a frame); a slot's passes are per frame in
-flight, so a cull never overwrites what an earlier frame's draw is still reading.
+flight, so a cull never overwrites what an earlier frame's draw is still reading. The table and compute pipeline are shared per primitive;
+each draw and frame slot keeps its own constants, selection and indirect arguments.
 
 ### Loading baked clusters
 

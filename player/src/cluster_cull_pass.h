@@ -4,6 +4,7 @@
 #include "aether/gfx/rhi/command_list.h"
 #include "aether/gfx/rhi/device.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,7 +23,7 @@ struct GpuClusterSelection {
 // the survivors are appended to a list with an atomic counter. The CPU selector is its reference: a test runs both and compares. Occlusion (Hi-Z) culling
 // and the indirect draw come later.
 //
-// The cluster table is uploaded once. Each cull writes its constants and zeroes its counters from the CPU (so the previous cull's submission must have
+// The cluster table and pipeline can be shared by every cull of one primitive. Each cull writes its constants and zeroes its counters from the CPU (so the previous cull's submission must have
 // finished), records a dispatch on a COMPUTE command list, and ends with a barrier that makes the list readable. Read() reads it back on the CPU, which
 // needs IDevice::SupportsStorageBufferRead (Vulkan); the indirect draw of stage 3 will read the list on the GPU instead.
 class ClusterCullPass {
@@ -39,7 +40,7 @@ public:
     bool Initialize(gfx::rhi::IDevice& device, const cook::ClusterHierarchy& hierarchy, u32 capacity = 0, std::string* error = nullptr);
     void Release();
     bool Valid() const { return valid_; }
-    u32 ClusterCount() const { return cluster_count_; }
+    u32 ClusterCount() const { return resources_ ? resources_->cluster_count : 0; }
     u32 Capacity() const { return capacity_; }
 
     // Writes the constants for `view` and `threshold_pixels`, zeroes the counters and records the dispatch and the host barrier on `compute_cmd`
@@ -57,11 +58,21 @@ public:
     bool Read(GpuClusterSelection& out) const;
 
 private:
-    gfx::rhi::IDevice* device_ = nullptr;
-    gfx::rhi::ComputePipelineHandle pipeline_;
-    gfx::rhi::BufferHandle clusters_, output_, draws_, constants_;
-    u32 cluster_count_ = 0;
-    u32 leaf_count_ = 0;
+    friend class ClusterModel;
+    struct Resources {
+        explicit Resources(gfx::rhi::IDevice& owner) : device(owner) {}
+        ~Resources();
+        gfx::rhi::IDevice& device;
+        gfx::rhi::ComputePipelineHandle pipeline;
+        gfx::rhi::BufferHandle clusters;
+        u32 cluster_count = 0;
+        u32 leaf_count = 0;
+    };
+    static std::shared_ptr<const Resources> CreateResources(gfx::rhi::IDevice& device, const cook::ClusterHierarchy& hierarchy, std::string* error);
+    bool Initialize(std::shared_ptr<const Resources> resources, u32 capacity, std::string* error);
+
+    std::shared_ptr<const Resources> resources_;
+    gfx::rhi::BufferHandle output_, draws_, constants_;
     u32 capacity_ = 0;
     bool valid_ = false;
 };

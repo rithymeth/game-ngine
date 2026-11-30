@@ -1,4 +1,5 @@
 #include "../player/src/cluster_cull_pass.h"
+#include "../player/src/cluster_model.h"
 #include "test_framework.h"
 
 #include "aether/gfx/rhi/command_list.h"
@@ -291,4 +292,74 @@ AETHER_TEST(ClusterCullGpu_ZeroErrorUsesOriginalLeavesNotZeroErrorParents) {
         const std::vector<u32> expected = {threshold == 0.0f ? 0u : 1u};
         CHECK(cpu.clusters == expected && gpu.clusters == expected && cpu.triangles == gpu.triangles);
     }
+}
+
+AETHER_TEST(ClusterCullGpu_InstancesAndFrameSlotsShareOnlyReadOnlyResources) {
+    auto device = MakeDevice();
+    if (!device) AETHER_SKIP("Vulkan storage-buffer readback is unavailable");
+
+    std::vector<Vec3> positions;
+    assets::GltfPrimitive mesh;
+    MakeSphere(40, positions, mesh.indices);
+    for (const Vec3& v : positions) mesh.vertices.push_back({{v.x, v.y, v.z}, {v.x, v.y, v.z}, {0, 0}, {1, 0, 0, 1}});
+
+    const auto before = device->GetResourceStats();
+    {
+        ClusterModel model;
+        const bool built = model.Build(*device, mesh);
+        CHECK(built);
+        if (!built) return;
+        const auto before_passes = device->GetResourceStats();
+        ClusterCullPass* passes[2][2]{};
+        for (u32 slot = 0; slot < 2; ++slot) {
+            for (u32 use = 0; use < 2; ++use) {
+                passes[slot][use] = model.Pass(*device, slot, use);
+                CHECK(passes[slot][use] != nullptr);
+                if (!passes[slot][use]) return;
+            }
+        }
+        const auto allocated = device->GetResourceStats();
+        const u32 buffers = allocated.live_buffers - before_passes.live_buffers;
+        const u32 pipelines = allocated.live_compute_pipelines - before_passes.live_compute_pipelines;
+        std::printf("    %zu clusters; four culls use %u buffers and %u compute pipelines\n", model.Hierarchy().clusters.size(), buffers, pipelines);
+        CHECK(buffers == 13u); // one table plus three writable buffers per cull
+        CHECK(pipelines == 1u);
+        const ClusterView views[] = {ViewAt(3), ViewAt(300)};
+        const f32 thresholds[] = {0, 2};
+        ClusterSelection expected[2];
+        for (u32 i = 0; i < 2; ++i) CHECK(SelectClusters(model.Hierarchy(), views[i], thresholds[i], expected[i]));
+        CHECK(expected[0].triangles == mesh.indices.size() / 3);
+        CHECK(expected[1].triangles > 0 && expected[1].triangles < expected[0].triangles);
+
+        // Record both uses before submitting, then swap views when the slot
+        // cycles back. An aliased constant, count, or output buffer breaks this.
+        auto cmd = device->CreateComputeCommandList();
+        CHECK(cmd != nullptr);
+        if (!cmd) return;
+        for (u32 frame = 0; frame < 4; ++frame) {
+            const u32 slot = frame % 2;
+            const u32 flip = (frame / 2) ^ slot;
+            cmd->Reset();
+            for (u32 use = 0; use < 2; ++use) {
+                CHECK(model.Pass(*device, slot, use) == passes[slot][use]);
+                CHECK(passes[slot][use]->Record(*cmd, views[use ^ flip], thresholds[use ^ flip]));
+            }
+            cmd->Close();
+            device->WaitForComputeFence(device->SubmitCompute(*cmd));
+            for (u32 checked_frame = frame == 0 ? 0 : frame - 1; checked_frame <= frame; ++checked_frame) {
+                const u32 checked_slot = checked_frame % 2;
+                for (u32 use = 0; use < 2; ++use) {
+                    GpuClusterSelection result;
+                    CHECK(passes[checked_slot][use]->Read(result));
+                    const auto& want = expected[use ^ (checked_frame / 2) ^ checked_slot];
+                    std::sort(result.clusters.begin(), result.clusters.end());
+                    CHECK(!result.overflow && result.triangles == want.triangles && result.clusters == want.clusters);
+                }
+            }
+        }
+        CHECK(device->GetResourceStats().live_buffers == allocated.live_buffers);
+        CHECK(device->GetResourceStats().live_compute_pipelines == allocated.live_compute_pipelines);
+    }
+    CHECK(device->GetResourceStats().live_buffers == before.live_buffers);
+    CHECK(device->GetResourceStats().live_compute_pipelines == before.live_compute_pipelines);
 }

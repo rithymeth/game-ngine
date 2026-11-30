@@ -33,6 +33,10 @@ bool ClusterModel::UseBaked(IDevice& device, cook::CookedMeshPrimitive& baked, c
 }
 
 bool ClusterModel::Upload(IDevice& device, cook::ClusterHierarchy&& hierarchy, u64 full_triangles, std::string* error) {
+    if (index_buffer_.IsValid()) {
+        if (error) *error = "the cluster model already holds a primitive";
+        return false;
+    }
     if (hierarchy.clusters.empty() || hierarchy.indices.empty()) {
         if (error) *error = "the mesh has no clusters";
         return false;
@@ -49,14 +53,17 @@ bool ClusterModel::Upload(IDevice& device, cook::ClusterHierarchy&& hierarchy, u
 }
 
 ClusterCullPass* ClusterModel::Pass(IDevice& device, u32 slot, u32 use) {
-    if (use >= kMaxUsesPerFrame || slot > 16) return nullptr;
+    if (device_ != &device || use >= kMaxUsesPerFrame || slot > 16) return nullptr;
     if (passes_.size() <= slot) passes_.resize(slot + 1);
     auto& pool = passes_[slot];
     while (pool.size() <= use) pool.push_back(nullptr);
     if (!pool[use]) {
         auto pass = std::make_unique<ClusterCullPass>();
-        std::string error;
-        if (!pass->Initialize(device, hierarchy_, 0, &error)) return nullptr;
+        if (!cull_resources_) {
+            cull_resources_ = ClusterCullPass::CreateResources(device, hierarchy_, nullptr);
+            if (!cull_resources_) return nullptr;
+        }
+        if (!pass->Initialize(cull_resources_, 0, nullptr)) return nullptr;
         pool[use] = std::move(pass);
     }
     return pool[use].get();

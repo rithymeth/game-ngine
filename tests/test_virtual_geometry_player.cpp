@@ -51,7 +51,7 @@ void SetEnvironmentVariableForTest(const char* name, const char* value) {
 // by the sun and the sky.
 fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale = {1.0f, 1.0f, 1.0f}, f32 z = 0.0f, f32 fov_degrees = 50.0f,
                          f32 ortho_height = 0.0f, f32 camera_z = 9.0f,
-                         const assets::MeshPrimitiveData* indexed_mesh = nullptr, bool bake_clusters = false, bool normal_map = false) {
+                         const assets::MeshPrimitiveData* indexed_mesh = nullptr, bool bake_clusters = false, bool normal_map = false, bool two_instances = false) {
     fs::create_directories(root / "Content/models");
     fs::create_directories(root / "Content/Scenes");
     const fs::path games = fs::path(AETHER_REPO_ASSETS_DIR).parent_path() / "games/AETHER-01";
@@ -83,14 +83,18 @@ fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale 
     }
     const std::vector<u8> glb = EncodeGlb(mesh);
     std::ofstream(root / "Content/models/ball.glb", std::ios::binary).write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
-    const reflect::Json entities = {
+    reflect::Json entities = {
         SceneEntity({{"Transform", TransformJson({0.0f, 0.0f, camera_z})},
                      {"Camera", {{"$v", 1}, {"projection", ortho_height > 0.0f ? "Orthographic" : "Perspective"}, {"fov_degrees", fov_degrees}, {"near_plane", 0.1f}, {"far_plane", 100.0f}, {"ortho_height", ortho_height}, {"priority", 0}}}}),
         SceneEntity({{"Transform", TransformJson({0, 0, 0}, {-0.26f, 0.9f, 0.1f, 0.34f})},
                      {"DirectionalLight", {{"$v", 1}, {"color", {1.0f, 0.95f, 0.88f}}, {"intensity", 3.0f}, {"cast_shadows", false}}}}),
         SceneEntity({{"Transform", TransformJson({0, 0, 0})},
                      {"SkyLight", {{"$v", 1}, {"color", {1.0f, 1.0f, 1.0f}}, {"intensity", 1.0f}, {"environment", ""}, {"environment_rotation_degrees", 0.0f}}}}),
-        SceneEntity({{"Transform", TransformJson({0, 0, z}, {0, 0, 0, 1}, scale)}, {"ModelRenderer", {{"$v", 1}, {"model", ""}, {"asset_path", "models/ball.glb"}}}})};
+        SceneEntity({{"Transform", TransformJson({two_instances ? -2.0f : 0.0f, 0, z}, {0, 0, 0, 1}, scale)}, {"ModelRenderer", {{"$v", 1}, {"model", ""}, {"asset_path", "models/ball.glb"}}}})};
+    if (two_instances) {
+        entities.push_back(SceneEntity({{"Transform", TransformJson({2, 0, z - 4}, {0, 0, 0, 1}, {0.65f, 0.65f, 0.65f})},
+                                        {"ModelRenderer", {{"$v", 1}, {"model", ""}, {"asset_path", "models/ball.glb"}}}}));
+    }
     const reflect::Json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", entities}};
     std::ofstream(root / "Content/Scenes/Main.ascene") << scene.dump(2);
     cook::CookOptions options;
@@ -516,4 +520,33 @@ AETHER_TEST(VirtualGeometryPlayer_FullDetailPreservesNormalMappedCornerShading) 
     AETHER_CHECK(Compare(direct.pixels, rebuilt.pixels).differing == 0);
     AETHER_CHECK(older.stats.baked_primitives == 0 && older.stats.draws == 1);
     AETHER_CHECK(Compare(direct.pixels, older.pixels).differing == 0);
+}
+
+AETHER_TEST(VirtualGeometryPlayer_TwoInstancesKeepTheirOwnDrawsWithSharedCulling) {
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
+    SetEnvironmentVariableForTest("AETHER_RENDER_TAA", "0");
+    const fs::path root = fs::temp_directory_path() / "aether_vg_instances" / assets::ToString(assets::NewAssetGuid());
+    const auto pak = CookSphereScene(root, {1, 1, 1}, 0, 50, 0, 9, nullptr, true, false, true);
+    if (pak.empty()) return;
+
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
+    const Frame direct = Render(root, pak, kW, kH);
+    AETHER_CHECK(!direct.pixels.empty());
+    if (direct.pixels.empty()) return;
+    if (!direct.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
+
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "1");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "0");
+    const Frame exact = Render(root, pak, kW, kH);
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "1");
+    const Frame coarse = Render(root, pak, kW, kH);
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
+    SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "");
+
+    AETHER_CHECK(exact.stats.primitives == 1 && exact.stats.baked_primitives == 1 && exact.stats.draws == 2);
+    AETHER_CHECK(exact.stats.frames == 5 && exact.stats.triangles_full == 2 * kSphereTriangles);
+    AETHER_CHECK(Compare(direct.pixels, exact.pixels).differing == 0);
+    AETHER_CHECK(coarse.stats.draws == 2 && coarse.stats.triangles_full == 2 * kSphereTriangles);
+    AETHER_CHECK(coarse.stats.triangles_drawn > 0 && coarse.stats.triangles_drawn < exact.stats.triangles_drawn / 2);
+    AETHER_CHECK(Compare(direct.pixels, coarse.pixels).mean < 0.5);
 }
