@@ -194,8 +194,9 @@ flight, so a cull never overwrites what an earlier frame's draw is still reading
 With both `--clusters` at cook time and virtual geometry enabled in the player, the renderer can upload a compatible multilevel hierarchy directly.
 It identifies the cooked mesh by its manifest sub-asset key and the original source primitive index. It checks the full-detail index stream and each vertex's
 position, normal, UV and tangent against the model it is actually drawing before using the cooked indices.
-Unbaked, unreadable, mismatched or single-level hierarchies still use the existing runtime builder. This also preserves the welded fallback for
-split-vertex sources when their raw bake did not simplify. No source glTF files are stripped and the default remains off.
+Unbaked, unreadable, mismatched or single-level hierarchies still use the runtime builder, including older split-vertex bakes that did not simplify.
+New cluster cooks share the player's weld and use a separate cache revision from those older bakes, without invalidating ordinary (non-cluster) cooks.
+No source glTF files are stripped and the default remains off.
 
 ### Orthographic cameras
 
@@ -207,7 +208,7 @@ The perspective-only normal-cone test is skipped; frustum culling and the main d
 
 glTF models are very often stored with a vertex for every corner of every triangle (the test sphere has 245,760 vertices for 40,962 positions). The hierarchy builder
 finds neighbours by shared vertex numbers, so such a mesh is a pile of unconnected triangles to it: nothing merges, there is one level, and building it took 19 s for
-82,000 triangles. The renderer therefore welds vertices that have the same position, normal and UV before building (the 82k sphere then builds in 1.2 s into 15
+82,000 triangles. The cooker and renderer therefore weld vertices that have the same position, normal and UV before building (the 82k sphere then builds in 1.2 s into 15
 levels), builds on the welded vertices **alone**, and maps the hierarchy's indices back into the draw's own vertex numbering. Two details cost time to find:
 
 - Leaving the unused duplicates in the position array makes meshoptimizer treat them as seam partners and lock the mesh: the simplifier then removes nothing.

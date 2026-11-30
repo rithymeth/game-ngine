@@ -588,7 +588,9 @@ std::string MeshCookSettingsKey(const MeshCookSettings& s) {
     // cooks use a separate key containing every hierarchy parameter.
     if (s.build_clusters) {
         const auto& c = s.clusters;
-        key["clusters"] = {{"max_vertices", c.meshlets.max_vertices},
+        // Revision 2 welds before clustering, so old raw bakes must not hit.
+        key["clusters"] = {{"algorithm", 2},
+                           {"max_vertices", c.meshlets.max_vertices},
                            {"max_triangles", c.meshlets.max_triangles},
                            {"cone_weight", c.meshlets.cone_weight},
                            {"group_size", c.group_size},

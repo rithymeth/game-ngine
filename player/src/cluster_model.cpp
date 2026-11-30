@@ -14,17 +14,10 @@ ClusterModel::~ClusterModel() {
     if (device_ != nullptr && index_buffer_.IsValid()) device_->DestroyBuffer(index_buffer_);
 }
 
-bool ClusterModel::Build(IDevice& device, std::span<const Vec3> positions, std::span<const u32> indices, std::span<const u32> vertex_ids, std::string* error) {
+bool ClusterModel::Build(IDevice& device, const assets::GltfPrimitive& primitive, std::string* error) {
     cook::ClusterHierarchy hierarchy;
-    if (!cook::BuildClusterHierarchy(positions, indices, {}, hierarchy, error)) return false;
-    if (!vertex_ids.empty()) {
-        if (vertex_ids.size() != positions.size()) {
-            if (error) *error = "vertex_ids must have one entry for each position";
-            return false;
-        }
-        for (u32& index : hierarchy.indices) index = vertex_ids[index];
-    }
-    return Upload(device, std::move(hierarchy), indices.size() / 3, error);
+    if (!cook::BuildWeldedClusterHierarchy(primitive, {}, hierarchy, error)) return false;
+    return Upload(device, std::move(hierarchy), primitive.indices.size() / 3, error);
 }
 
 bool ClusterModel::UseBaked(IDevice& device, cook::CookedMeshPrimitive& baked, const assets::GltfPrimitive& source) {
