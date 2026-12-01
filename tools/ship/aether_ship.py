@@ -1269,6 +1269,26 @@ def switch(install: str, new_root: str) -> None:
     _move(staging, install)
 
 
+def remove_replaced_directories(staging: str, files: list, removed: set) -> None:
+    """Prune only empty old package directories below paths becoming files."""
+    replacements = {f["path"] for f in files}
+    obsolete = set()
+    for rel in removed:
+        parents = []
+        parent = rel.rpartition("/")[0]
+        while parent:
+            parents.append(parent)
+            if parent in replacements:
+                obsolete.update(parents)
+            parent = parent.rpartition("/")[0]
+    for rel in sorted(obsolete, reverse=True):  # descendants sort after their parents
+        directory = os.path.join(staging, *rel.split("/"))
+        try:
+            os.rmdir(directory)
+        except OSError as e:
+            raise ShipError(f"cannot replace directory {rel}: {e.strerror}; the installed files were kept") from e
+
+
 def cmd_apply(a) -> None:
     install = os.path.abspath(a.install).rstrip(os.sep)
     recover(install)
@@ -1291,13 +1311,20 @@ def cmd_apply(a) -> None:
         # Stage a full copy (user files included), apply, verify the result against the target manifest.
         shutil.copytree(install, staging, symlinks=True)
         try:
+            owned = {f["path"] for f in current["files"]}
+            removed_owned = set()
             for rel in patch["removed"]:
                 p = os.path.join(staging, *rel.split("/"))
                 if os.path.isfile(p):
                     os.remove(p)
+                    if rel in owned:
+                        removed_owned.add(rel)
+            remove_replaced_directories(staging, patch["files"], removed_owned)
             for f in patch["files"]:
                 dst = os.path.join(staging, *f["path"].split("/"))
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
+                if os.path.isdir(dst) and not os.path.islink(dst):
+                    raise ShipError(f"cannot replace directory {f['path']}: it is not owned by the package")
                 if os.path.lexists(dst):
                     os.remove(dst)
                 shutil.copyfile(os.path.join(tmp, "files", *f["path"].split("/")), dst)
