@@ -126,8 +126,19 @@ two timings: frame 225, which passes only on the baseline, and frame 226,
 which passes on both packages but loses the one-frame-earlier baseline
 timing. In both cases the report must identify the loss, tie it to different
 cooked archives, and reproduce it by replaying the exported route directly
-on both players. This option does not change the default smoke or turn on
-a workflow.
+on both players.
+
+Headless desktop builds on non-Windows hosts with tests, Python and
+scripting enabled also run the native timing check as part of the
+`packaged_project_headless_platformer_2d` CTest:
+
+~~~sh
+ctest --test-dir build -R '^packaged_project_headless_platformer_2d$' --output-on-failure
+~~~
+
+This verifies cooked Shipping packages and replay in real players, not
+graphical rendering. It does not enable any CI workflow; the installed
+distribution command above is still opt-in.
 
 ## Evidence and next gate
 
