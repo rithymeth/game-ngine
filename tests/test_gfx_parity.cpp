@@ -113,7 +113,7 @@ AETHER_TEST(Parity_AvailableBackendsMatchTheReferenceAndEachOther) {
         AETHER_CHECK(report.Ok(tolerance));
         if (report.RenderedCount() > 0) ++rendered_scenes;
     }
-    if (rendered_scenes == 0) std::printf("    (no RHI backend here: install a driver, or Mesa's lavapipe, to compare backends)\n");
+    if (rendered_scenes == 0) AETHER_SKIP("no usable D3D12 or Vulkan backend rendered a scene");
 }
 
 // Phase 38 step 8: the shader cache. The compiler is injected, so this needs no DXC -- the fake

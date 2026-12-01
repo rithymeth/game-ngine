@@ -200,8 +200,10 @@ For the Shipping HUD atlas-growth, hit-bounds, font-fallback, and live
 localized-art checks, a build without Vulkan or D3D12 now reports `[SKIP]`,
 not `[PASS]`. To require that every case selected by a focused
 `AETHER_TEST_FILTER` runs, also set `AETHER_TEST_REQUIRE_RUN=1`. A filter
-that matches no cases fails regardless of this setting. Strict mode checks
-explicit skips; it does not make a software adapter count as a physical GPU.
+that matches no cases fails regardless of this setting. The GPU parity and
+render-texture readback cases also skip when no usable backend is available.
+Strict mode checks explicit skips; it does not make a software adapter count
+as a physical GPU.
 
 Before the interactive check, open the built editor on a disposable
 `.aproject` and capture a bounded screenshot:
