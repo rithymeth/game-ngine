@@ -1969,6 +1969,8 @@ void Game::UpdateProofMenu() {
     menu_previous_ = input_state_;
     const i32 previous_menu = proof_menu_;
     const std::vector<RebindableInput> bindings = RebindableInputs();
+    const i32 binding_count = static_cast<i32>(bindings.size());
+    const i32 controls_back_row = binding_count + 1;
     if (proof_key_capture_active_) {
         if (pressed(Key::Escape) || pressed(Key::GamepadB) || pressed(Key::GamepadStart)) {
             proof_key_capture_.Cancel();
@@ -2022,10 +2024,8 @@ void Game::UpdateProofMenu() {
             proof_settings_status_ = settings_->Save().ok ? 1 : -1;
         }
     } else if (proof_menu_ == 3) {
-        const i32 binding_count = static_cast<i32>(bindings.size());
         const i32 reset_all_row = binding_count;
-        const i32 back_row = binding_count + 1;
-        const i32 row_count = binding_count + 2;
+        const i32 row_count = controls_back_row + 1;
         if (row_count > 0) proof_menu_row_ = (proof_menu_row_ + (down ? 1 : up ? row_count - 1 : 0)) % row_count;
         if (pressed(Key::Delete) && proof_menu_row_ < binding_count) {
             const RebindableInput& binding = bindings[static_cast<usize>(proof_menu_row_)];
@@ -2056,7 +2056,7 @@ void Game::UpdateProofMenu() {
                 } else {
                     proof_settings_status_ = 0;
                 }
-            } else if (proof_menu_row_ == back_row) {
+            } else if (proof_menu_row_ == controls_back_row) {
                 proof_menu_ = 1;
                 proof_menu_row_ = 0;
                 proof_settings_status_ = 0;
@@ -2086,7 +2086,9 @@ void Game::UpdateProofMenu() {
     auto* attributes = world_->GetComponent<gas::AttributeSet>(players.front());
     if (!attributes) return;
     attributes->Define("MenuState", 0, 0, 3);
-    attributes->Define("MenuRow", 0, 0, 5);
+    // The renderer reads this clamped attribute to scroll and highlight Controls.
+    // Publish the same row range the input path uses, including Reset and Back.
+    attributes->Define("MenuRow", 0, 0, proof_menu_ == 3 ? static_cast<f32>(controls_back_row) : 5.0f);
     attributes->Define("SettingsStatus", 0, -2, 3);
     attributes->SetBase("MenuState", static_cast<f32>(proof_menu_));
     attributes->SetBase("MenuRow", static_cast<f32>(proof_menu_row_));
