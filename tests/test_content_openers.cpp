@@ -36,6 +36,7 @@
 #include "sprite2d/tilemap_document.h"
 #include "sprite2d/tilemap_panel.h"
 #include "sprite2d/sprite_atlas_panel.h"
+#include "ui/code_document.h"
 #include "ui/extensions.h"
 #include "workspace/editor_workspace.h"
 #include "world/scene_panel.h"
@@ -216,6 +217,36 @@ AETHER_TEST(Openers_EveryOpenableKindLoadsItsFileAndShowsItsTool) {
         CHECK(ShowingTool(ws, c.tool));
         CHECK(!PostedNoEditor(ws)); // a refusal is what would be posted
     }
+    std::error_code ec;
+    stdfs::remove_all(project, ec);
+}
+
+// The Luau tool starts on an untitled sample. Editing that sample must not block opening a real script: the sample
+// has no file, so it is not on the quit list and cannot be saved. A script opened from a file still refuses to be
+// replaced while it is dirty.
+AETHER_TEST(Openers_DirtySampleScriptDoesNotBlockOpeningAFile) {
+    ProjectPaths paths;
+    const stdfs::path project = FreshProject("script_replace", paths);
+    Write(paths.content / "Scripts/Door.luau", "print(\"door\")\n");
+    Write(paths.content / "Scripts/Other.luau", "print(\"other\")\n");
+    EditorWorkspace ws(paths.file);
+
+    ws.Script().Type("-- edited sample\n");
+    CHECK(ws.Script().Dirty());
+    std::string error;
+    CHECK(ws.OpenAsset("Scripts/Door.luau", &error));
+    CHECK(error.empty());
+    CHECK(ws.Script().Text().find("door") != std::string::npos);
+    CHECK(!ws.Script().Dirty());
+
+    ws.Script().Type("-- keep this\n");
+    CHECK(ws.Script().Dirty());
+    error.clear();
+    CHECK(!ws.OpenAsset("Scripts/Other.luau", &error));
+    CHECK(error.find("unsaved") != std::string::npos);
+    CHECK(ws.Script().Text().find("door") != std::string::npos);
+    CHECK(ws.Script().Text().find("other") == std::string::npos);
+
     std::error_code ec;
     stdfs::remove_all(project, ec);
 }

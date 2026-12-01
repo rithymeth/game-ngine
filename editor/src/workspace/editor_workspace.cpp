@@ -1467,7 +1467,9 @@ struct EditorWorkspace::Impl {
             return fail(scene_panel->Status().empty() ? "The scene could not be opened." : scene_panel->Status());
         }
         if (ext == ".luau") {
-            if (script_doc != nullptr && script_doc->Dirty())
+            // The sample has no file, so it is not on the quit list and cannot be saved. Only a script that was
+            // opened from a file is kept until that file is saved, the same rule as a practice tilemap.
+            if (script_doc != nullptr && script_doc->Dirty() && !script_file.empty())
                 return fail("The script has unsaved changes; save it before opening " + relative + ".");
             std::string text;
             if (!fs::ReadFileText(file.string(), text)) return fail("Couldn't read " + relative + ".");
@@ -1782,6 +1784,8 @@ void EditorWorkspace::DrawTool(usize tool) {
 ScenePanel& EditorWorkspace::Scene() { return *impl_->scene_panel; }
 BuildPackageWindow* EditorWorkspace::PackageWindow() { return impl_->build_window.get(); }
 TilemapEditDocument& EditorWorkspace::Tilemap() { return *impl_->tilemap_doc; }
+
+CodeDocument& EditorWorkspace::Script() { return *impl_->script_doc; }
 SceneViewPanel& EditorWorkspace::SceneView() { return impl_->scene_view; }
 
 EditorDocument& EditorWorkspace::ActiveDocument() { return *impl_->document_tabs.Active(); }
