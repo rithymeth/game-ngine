@@ -89,6 +89,7 @@ class PhysicsScene;
 
 namespace aether::audio {
 class AudioSystem;
+class AudioBackend;
 }
 
 namespace aether::anim {
@@ -421,6 +422,8 @@ public:
     // before a scene starts.
     vfx::ParticleWorld* Particles();
     bool StartAudioOutput(std::string* error = nullptr);
+    // Use a host-provided output backend instead of discovering a system device.
+    bool StartAudioOutputWithBackend(std::unique_ptr<audio::AudioBackend> backend, std::string* error = nullptr);
 
 private:
     const PrefabData* FindPrefab(const assets::AssetGuid& guid);
