@@ -23,6 +23,7 @@
 #include "../player/src/package_textures.h"
 #include "../player/src/normal_transform.h"
 #include "../player/src/render_pose.h"
+#include "../player/src/subtitle_hud.h"
 #include "aether/cook/texture_cook.h"
 #include "aether/scene/script_component.h"
 #include "aether/sequencer/sequence.h"
@@ -3088,4 +3089,44 @@ AETHER_TEST(Player_SceneTransitionKeepsHostAudioOutput) {
     lifecycle.InjectResume();
     CHECK(game.AudioSystem()->GetMixer().Threaded());
     CHECK(sink->Pump(4800));
+}
+
+AETHER_TEST(PlayerSubtitleHud_KeepsWrappedDialogueInsideShortViewport) {
+    aether::ui::BuiltinFont font;
+    aether::ui::DrawList list;
+    constexpr std::string_view line = "This installation was sacrificed to preserve the life of everyone on the planet.";
+    aether::player::DrawSubtitle(list, font, line, "AETHER", 320.0f, 180.0f);
+    bool speaker_visible = false;
+    size_t body_glyphs = 0;
+    float first_body_y = 180.0f, last_body_y = 0.0f;
+    for (const auto& quad : list.quads) {
+        AETHER_CHECK(quad.rect.x >= 0.0f && quad.rect.Right() <= 320.0f);
+        AETHER_CHECK(quad.rect.y >= 0.0f && quad.rect.Bottom() <= 180.0f);
+        speaker_visible |= quad.color.b > quad.color.r;
+        if (quad.color.r == 1.0f) {
+            ++body_glyphs;
+            first_body_y = std::min(first_body_y, quad.rect.y);
+            last_body_y = std::max(last_body_y, quad.rect.y);
+        }
+    }
+    AETHER_CHECK(speaker_visible);
+    AETHER_CHECK(body_glyphs == static_cast<size_t>(std::count_if(line.begin(), line.end(), [](char ch) { return ch != ' '; })));
+    AETHER_CHECK(last_body_y - first_body_y > font.LineHeight(17.0f));
+}
+
+AETHER_TEST(PlayerSubtitleHud_EmptyAndStandardDesktop) {
+    aether::ui::BuiltinFont font;
+    aether::ui::DrawList list;
+    aether::player::DrawSubtitle(list, font, "", "AETHER", 960.0f, 540.0f);
+    AETHER_CHECK(list.quads.empty());
+    aether::player::DrawSubtitle(list, font, "Dialogue without a speaker.", "", 960.0f, 540.0f);
+    AETHER_CHECK(list.quads.size() > 1);
+    const auto& panel = list.quads.front().rect;
+    AETHER_CHECK(panel.x == 120.0f && panel.w == 720.0f && panel.h == 54.0f);
+    AETHER_CHECK(panel.y == 540.0f * 0.88f);
+    for (size_t i = 1; i < list.quads.size(); ++i) {
+        const auto& quad = list.quads[i];
+        AETHER_CHECK(quad.color.r == 1.0f);
+        AETHER_CHECK(quad.rect.y >= panel.y && quad.rect.Bottom() <= panel.Bottom());
+    }
 }
