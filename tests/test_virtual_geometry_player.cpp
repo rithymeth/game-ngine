@@ -136,6 +136,7 @@ fs::path CookSphereScene(const fs::path& root, std::initializer_list<f32> scale 
 struct Frame {
     std::vector<u8> pixels;
     player::SceneRenderer::VirtualGeometryStats stats;
+    bool device_ready = false;
     bool supported = false; // the device could draw through clusters
     double first_draw_ms = 0.0; // CPU recording, including first-use model loading
 };
@@ -149,6 +150,7 @@ Frame Render(const fs::path& root, const fs::path& pak_file, u32 width, u32 heig
     } catch (const std::exception&) {
     }
     if (!device) return frame;
+    frame.device_ready = true;
     frame.supported = device->SupportsIndirectDraw() && device->SupportsIndirectCount() && device->SupportsStorageBufferRead();
     player::GamePackage package;
     std::string error;
@@ -211,7 +213,7 @@ constexpr u64 kSphereTriangles = 81920;
 } // namespace
 
 AETHER_TEST(VirtualGeometryPlayer_OffByDefaultAndTheDrawIsTheMeshAtZeroPixels) {
-    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) return;
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
     SetEnvironmentVariableForTest("AETHER_RENDER_TAA", "0"); // no sub-pixel jitter between frames: what differs is the clusters
     const fs::path root = fs::temp_directory_path() / "aether_vg_scene" / assets::ToString(assets::NewAssetGuid());
     const fs::path pak = CookSphereScene(root);
@@ -219,6 +221,7 @@ AETHER_TEST(VirtualGeometryPlayer_OffByDefaultAndTheDrawIsTheMeshAtZeroPixels) {
 
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     const Frame plain = Render(root, pak, kW, kH);
+    if (!plain.device_ready) AETHER_SKIP("could not create a Vulkan device");
     if (plain.pixels.empty()) return;
     AETHER_CHECK(!plain.stats.enabled && plain.stats.primitives == 0 && plain.stats.draws == 0);
 
@@ -227,7 +230,8 @@ AETHER_TEST(VirtualGeometryPlayer_OffByDefaultAndTheDrawIsTheMeshAtZeroPixels) {
     const Frame exact = Render(root, pak, kW, kH);
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "");
-    if (!exact.supported) return; // this device cannot draw through clusters: the plain draw is what it did
+    if (!exact.device_ready) AETHER_SKIP("could not create a Vulkan device");
+    if (!exact.supported) AETHER_SKIP("Vulkan device lacks cluster draw prerequisites");
     AETHER_CHECK(exact.stats.enabled && exact.stats.primitives == 1 && exact.stats.draws == 1);
     // Every triangle the camera can see is drawn once (the back half is culled by the cull on the GPU, the rest is the mesh): the picture is the plain one.
     AETHER_CHECK(exact.stats.triangles_full == kSphereTriangles && exact.stats.triangles_drawn > 0 && exact.stats.triangles_drawn <= kSphereTriangles);
@@ -236,20 +240,22 @@ AETHER_TEST(VirtualGeometryPlayer_OffByDefaultAndTheDrawIsTheMeshAtZeroPixels) {
 }
 
 AETHER_TEST(VirtualGeometryPlayer_OnePixelDrawsFarFewerTrianglesAndTheSamePicture) {
-    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) return;
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
     SetEnvironmentVariableForTest("AETHER_RENDER_TAA", "0");
     const fs::path root = fs::temp_directory_path() / "aether_vg_scene" / assets::ToString(assets::NewAssetGuid());
     const fs::path pak = CookSphereScene(root);
     if (pak.empty()) return;
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     const Frame plain = Render(root, pak, kW, kH);
+    if (!plain.device_ready) AETHER_SKIP("could not create a Vulkan device");
     if (plain.pixels.empty()) return;
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "1");
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "1");
     const Frame cut = Render(root, pak, kW, kH);
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "");
-    if (!cut.supported) return;
+    if (!cut.device_ready) AETHER_SKIP("could not create a Vulkan device");
+    if (!cut.supported) AETHER_SKIP("Vulkan device lacks cluster draw prerequisites");
     AETHER_CHECK(cut.stats.draws == 1 && cut.stats.triangles_full == kSphereTriangles);
     // The sphere is about 190 pixels across: at a pixel of error most of its 82,000 triangles are smaller than the picture can tell apart.
     AETHER_CHECK(cut.stats.triangles_drawn > 0 && cut.stats.triangles_drawn < kSphereTriangles / 4);
@@ -258,7 +264,7 @@ AETHER_TEST(VirtualGeometryPlayer_OnePixelDrawsFarFewerTrianglesAndTheSamePictur
 }
 
 AETHER_TEST(VirtualGeometryPlayer_ASmallerModelIsCutHarderBecauseItCoversFewerPixels) {
-    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) return;
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
     SetEnvironmentVariableForTest("AETHER_RENDER_TAA", "0");
     const fs::path root = fs::temp_directory_path() / "aether_vg_scene" / assets::ToString(assets::NewAssetGuid());
     const fs::path big_pak = CookSphereScene(root / "big", {2.0f, 2.0f, 2.0f});
@@ -270,14 +276,16 @@ AETHER_TEST(VirtualGeometryPlayer_ASmallerModelIsCutHarderBecauseItCoversFewerPi
     const Frame small = Render(root / "small", small_pak, kW, kH);
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "");
-    if (!big.supported || big.pixels.empty()) return;
+    if (!big.device_ready || !small.device_ready) AETHER_SKIP("could not create a Vulkan device");
+    if (!big.supported || !small.supported) AETHER_SKIP("Vulkan device lacks cluster draw prerequisites");
+    if (big.pixels.empty() || small.pixels.empty()) return;
     AETHER_CHECK(big.stats.draws == 1 && small.stats.draws == 1);
     // Four times the size is sixteen times the pixels: the one is cut where the other is not, whatever the scale did to the mesh's own sizes.
     AETHER_CHECK(small.stats.triangles_drawn > 0 && small.stats.triangles_drawn < big.stats.triangles_drawn);
 }
 
 AETHER_TEST(VirtualGeometryPlayer_WhatItCannotCutRightIsDrawnWhole) {
-    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) return;
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
     SetEnvironmentVariableForTest("AETHER_RENDER_TAA", "0");
     const fs::path root = fs::temp_directory_path() / "aether_vg_scene" / assets::ToString(assets::NewAssetGuid());
     const fs::path stretched_pak = CookSphereScene(root / "stretched", {1.0f, 2.0f, 1.0f}); // an unequal scale: its pixel error is not one number
@@ -291,14 +299,16 @@ AETHER_TEST(VirtualGeometryPlayer_WhatItCannotCutRightIsDrawnWhole) {
     const Frame behind = Render(root / "behind", behind_pak, kW, kH);
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "");
-    if (!stretched.supported || plain.pixels.empty()) return;
+    if (!plain.device_ready || !stretched.device_ready || !behind.device_ready) AETHER_SKIP("could not create a Vulkan device");
+    if (!stretched.supported || !behind.supported) AETHER_SKIP("Vulkan device lacks cluster draw prerequisites");
+    if (plain.pixels.empty() || stretched.pixels.empty() || behind.pixels.empty()) return;
     AETHER_CHECK(stretched.stats.primitives == 1 && stretched.stats.draws == 0); // it has clusters, and this draw does not use them
     AETHER_CHECK(Compare(plain.pixels, stretched.pixels).differing == 0);        // so it is drawn as before
     AETHER_CHECK(behind.stats.draws == 0 && behind.stats.frames == 0);           // nothing the camera sees: no cull is made at all
 }
 
 AETHER_TEST(VirtualGeometryPlayer_ClustersOutsideTheViewAreLeftOut) {
-    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) return;
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) AETHER_SKIP("Vulkan is not built");
     SetEnvironmentVariableForTest("AETHER_RENDER_TAA", "0");
     const fs::path root = fs::temp_directory_path() / "aether_vg_scene" / assets::ToString(assets::NewAssetGuid());
     // The same sphere (4 m in radius, 7 m from the lens) seen through a lens that crops it top and bottom, and through one wide enough to hold all of it. The back-facing
@@ -312,7 +322,9 @@ AETHER_TEST(VirtualGeometryPlayer_ClustersOutsideTheViewAreLeftOut) {
     const Frame whole = Render(root / "whole", whole_pak, kW, kH);
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY_PIXELS", "");
-    if (!whole.supported || whole.pixels.empty()) return;
+    if (!whole.device_ready || !cropped.device_ready) AETHER_SKIP("could not create a Vulkan device");
+    if (!whole.supported || !cropped.supported) AETHER_SKIP("Vulkan device lacks cluster draw prerequisites");
+    if (whole.pixels.empty() || cropped.pixels.empty()) return;
     AETHER_CHECK(whole.stats.draws == 1 && cropped.stats.draws == 1);
     AETHER_CHECK(cropped.stats.triangles_drawn > 0 && cropped.stats.triangles_drawn < whole.stats.triangles_drawn * 9 / 10);
 }
@@ -326,6 +338,7 @@ AETHER_TEST(VirtualGeometryPlayer_OrthographicCutIsStableWhenTheCameraDollies) {
     if (near_pak.empty() || far_pak.empty()) return;
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     const Frame plain = Render(root / "near", near_pak, kW, kH);
+    if (!plain.device_ready) AETHER_SKIP("could not create a Vulkan device");
     AETHER_CHECK(!plain.pixels.empty());
     if (plain.pixels.empty()) return;
     if (!plain.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
@@ -405,6 +418,7 @@ AETHER_TEST(VirtualGeometryPlayer_UsesMatchingBakedClustersAndFallsBack) {
     constexpr u32 w = 320, h = 180;
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     const Frame direct = Render(root, baked_pak, w, h);
+    if (!direct.device_ready) AETHER_SKIP("could not create a Vulkan device");
     AETHER_CHECK(!direct.pixels.empty() && direct.stats.primitives == 0);
     if (direct.pixels.empty()) return;
     if (!direct.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
@@ -443,6 +457,7 @@ AETHER_TEST(VirtualGeometryPlayer_UsesBakedClustersOnDenseSplitVertexMesh) {
     if (baked_pak.empty() || plain_pak.empty()) return;
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     const Frame direct = Render(root, plain_pak, kW, kH);
+    if (!direct.device_ready) AETHER_SKIP("could not create a Vulkan device");
     AETHER_CHECK(!direct.pixels.empty());
     if (direct.pixels.empty()) return;
     if (!direct.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
@@ -529,11 +544,13 @@ AETHER_TEST(VirtualGeometryPlayer_FullDetailPreservesNormalMappedCornerShading) 
     constexpr u32 w = 320, h = 180;
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     const Frame direct = Render(root, baked_pak, w, h);
+    if (!direct.device_ready) AETHER_SKIP("could not create a Vulkan device");
     const Frame flat = Render(root, flat_pak, w, h);
     const Frame padded = Render(root, padded_pak, w, h);
+    const bool read_pixels = !direct.pixels.empty() && !flat.pixels.empty() && !padded.pixels.empty();
+    AETHER_CHECK(read_pixels);
+    if (!read_pixels) return;
     AETHER_CHECK(Compare(flat.pixels, padded.pixels).differing == 0);
-    AETHER_CHECK(!direct.pixels.empty() && !flat.pixels.empty());
-    if (direct.pixels.empty() || flat.pixels.empty()) return;
     if (!direct.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
     AETHER_CHECK(Compare(direct.pixels, flat.pixels).differing > 100); // confirm the normal map actually affects the render
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "1");
@@ -563,6 +580,7 @@ AETHER_TEST(VirtualGeometryPlayer_TwoInstancesKeepTheirOwnDrawsWithSharedCulling
 
     SetEnvironmentVariableForTest("AETHER_VIRTUAL_GEOMETRY", "");
     const Frame direct = Render(root, pak, kW, kH);
+    if (!direct.device_ready) AETHER_SKIP("could not create a Vulkan device");
     AETHER_CHECK(!direct.pixels.empty());
     if (direct.pixels.empty()) return;
     if (!direct.supported) AETHER_SKIP("Vulkan device lacks indirect-count draws or storage buffer readback");
