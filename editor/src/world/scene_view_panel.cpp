@@ -379,6 +379,7 @@ void SceneViewPanel::DrawLookToolbar() {
                              : ortho                                      ? "Orthographic"
                                                                           : "Perspective";
     if (drop("##look_projection", projection, look_.projection_min, look_.projection_max)) ImGui::OpenPopup("##look_projection_menu");
+    ImGui::SetItemTooltip("Perspective is a normal camera. Orthographic, Top, Front and Side are flat views.");
     if (ImGui::BeginPopup("##look_projection_menu")) {
         struct Choice {
             const char* label;
@@ -405,6 +406,7 @@ void SceneViewPanel::DrawLookToolbar() {
     ImGui::SameLine();
     // Wireframe is the boxes above the grid; Lit, Unlit and Normals are the shell's renderer.
     if (drop("##look_mode", kViewModes[static_cast<int>(mode)].name, look_.mode_min, look_.mode_max)) ImGui::OpenPopup("##look_mode_menu");
+    ImGui::SetItemTooltip("Wireframe draws the edges. Lit, Unlit and Normals are shaded pictures.");
     if (ImGui::BeginPopup("##look_mode_menu")) {
         for (const ViewModeEntry& entry : kViewModes) {
             if (item(entry.name, mode == entry.mode)) mode = entry.mode;
@@ -414,6 +416,7 @@ void SceneViewPanel::DrawLookToolbar() {
     ImGui::SameLine();
     // Show: the overlays, as checkboxes because several can be on at once.
     if (drop("##look_show", "Show", look_.show_min, look_.show_max)) ImGui::OpenPopup("##look_show_menu");
+    ImGui::SetItemTooltip("Extra drawings on the picture: the grid, icons, boxes, guides and collision.");
     if (ImGui::BeginPopup("##look_show_menu")) {
         struct Flag {
             const char* label;
@@ -421,10 +424,10 @@ void SceneViewPanel::DrawLookToolbar() {
             const char* tip;
         };
         const Flag flags[] = {{"Grid", &show.grid, "The ground grid"},
-                              {"Gizmos", &show.gizmos, "Cursors, cameras and lights"},
-                              {"Bounds", &show.bounds, "Each entity's box"},
-                              {"Helpers", &show.helpers, "Axes and other helpers"},
-                              {"Collision", &show.collision, "Collider wireframes"}};
+                              {"Gizmos", &show.gizmos, "Icons for cameras, lights and other helpers"},
+                              {"Bounds", &show.bounds, "A box around each object"},
+                              {"Helpers", &show.helpers, "Guide lines, including how to move the camera"},
+                              {"Collision", &show.collision, "Collision shapes"}};
         for (const Flag& flag : flags) {
             look_.items.emplace_back(flag.label);
             ImGui::Checkbox(flag.label, flag.value);
@@ -856,18 +859,30 @@ void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bound
         ImGui::Checkbox("Collision", &show.collision);
         ImGui::EndPopup();
     }
-    // One short line, and only while the pointer is in the view. The long form used to run across the grid and
-    // get cut off at the panel edge.
-    if (show.helpers && !pie && hovered) {
-        const char* hint = "Right-drag look  ·  WASD fly  ·  Wheel zoom  ·  Click select";
+    // With nothing selected, the picture says how to begin. Once something is selected the selection chip takes over.
+    if (show.helpers && !pie && document.Selection().empty()) {
+        const char* lines[] = {"Click an object to select it, or click its name on the left.",
+                               "Right-drag to look. WASD flies. The wheel zooms."};
         const float max_width = std::max(40.0f, end.x - origin.x - 20.0f);
-        std::string shown(hint);
-        if (ImGui::CalcTextSize(hint).x > max_width) {
-            while (shown.size() > 1 && ImGui::CalcTextSize((shown + "...").c_str()).x > max_width) shown.pop_back();
-            shown += "...";
+        const float line_h = ImGui::GetTextLineHeight();
+        float y = bottom_y - 8.0f - line_h * 2.0f;
+        for (const char* line : lines) {
+            std::string shown(line);
+            if (ImGui::CalcTextSize(line).x > max_width) {
+                while (shown.size() > 1 && ImGui::CalcTextSize((shown + "...").c_str()).x > max_width) shown.pop_back();
+                shown += "...";
+            }
+            draw->AddText(ImVec2(origin.x + 10.0f, y), Color(186, 194, 206), shown.c_str());
+            y += line_h + 2.0f;
         }
-        draw->AddText(ImVec2(origin.x + 10.0f, bottom_y - ImGui::GetTextLineHeight() - 4.0f), Color(168, 176, 190), shown.c_str());
     }
+    if (projection_chip.hovered) ImGui::SetTooltip("Click to switch between a normal camera and a flat view.");
+    else if (view_mode_chip.hovered) ImGui::SetTooltip("Click to change how the scene is drawn: edges, lit, unlit or normals.");
+    else if (gizmo_chip.hovered) ImGui::SetTooltip("Click to switch Move, Rotate and Scale. W, E and R do the same.");
+    else if (show_chip.hovered) ImGui::SetTooltip("Click to choose extra drawings: grid, icons, boxes, guides and collision.");
+    else if (space_chip.hovered) ImGui::SetTooltip("Click to drag along the world's axes, or along the object's own axes.");
+    else if (snap_chip.hovered) ImGui::SetTooltip("Click to snap a drag to a fixed step.");
+    else if (grid_chip.hovered) ImGui::SetTooltip("Click to show or hide the ground grid.");
     draw->PopClipRect();
 }
 
