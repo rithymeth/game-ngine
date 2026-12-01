@@ -11,8 +11,8 @@
 #
 # Asserts: archive SHA-256 vs SHA256SUMS.txt; every installed file vs GAME_MANIFEST.json; the
 # stripped player's build-id matches the symbols archive; v1 launches headless outside any checkout
-# and reports Health 3; the patch moves it to v2 (Health 5) with v1 kept as backup; a save in the
-# user dir and a user file inside the install survive patch and rollback; rollback restores v1
+# for exactly 30 frames and reports Health 3; the patch moves it to v2 (Health 5) with v1 kept as
+# backup; files in the user dir and inside the install survive patch and rollback; rollback restores v1
 # (Health 3); a patch with a tampered payload or a damaged archive is refused and v1 stays intact.
 set -euo pipefail
 dist="$(cd "$1" && pwd)" work="$2" platform="${3:-linux-x64}"
@@ -32,8 +32,19 @@ rm -rf "$work" && mkdir -p "$work" && work="$(cd "$work" && pwd)"
 game="$work/opt/AETHER-01" user="$work/user"
 step() { echo; echo "== $*"; }
 health() {  # launches the installed game headless from an unrelated folder; prints Health
-    (cd / && "$game/$launcher" --headless --frames 30 --report --user-dir "$user") > "$work/run.log" 2>&1 \
-        || { cat "$work/run.log"; echo "ship_smoke: launch failed" >&2; exit 1; }
+    local frames=30
+    (cd / && "$game/$launcher" --headless --frames "$frames" --report --user-dir "$user") > "$work/run.log" 2>&1 \
+        || { cat "$work/run.log" >&2; echo "ship_smoke: launch failed" >&2; exit 1; }
+    # Count all result lines, including malformed or conflicting reports. Accept CRLF from Windows.
+    if ! awk -v expected="Simulation frames: $frames" '
+        { sub(/\r$/, "") }
+        /^Simulation frames:/ { ++reports; if ($0 == expected) ++matches }
+        END { exit !(reports == 1 && matches == 1) }
+    ' "$work/run.log"; then
+        cat "$work/run.log" >&2
+        echo "ship_smoke: expected exactly one Simulation frames: $frames report" >&2
+        exit 1
+    fi
     sed -n 's/.*"Health":\([0-9.]*\).*/\1/p' "$work/run.log"
 }
 expect_health() { h="$(health)"; echo "Health $h"; [ "$h" = "$1" ] || { cat "$work/run.log"; echo "ship_smoke: expected Health $1, got '$h'" >&2; exit 1; }; }
