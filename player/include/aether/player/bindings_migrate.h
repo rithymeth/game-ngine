@@ -17,8 +17,8 @@ namespace aether::player {
 // - the settings already have rebinds: they win and the old file is only
 //   set aside;
 // - otherwise the rebinds are copied into the store (Set, so observers hear
-//   it; the caller saves) and the old file is renamed `Input.json.migrated`,
-//   not deleted.
+//   it) and saved before the old file is renamed `Input.json.migrated`;
+// - if saving fails, the old file stays so the next launch can retry.
 //
 // Returns warnings, one line each.
 std::vector<std::string> MigrateLegacyBindings(const std::filesystem::path& saved_dir, save::SettingsStore<save::GameSettings>& store);

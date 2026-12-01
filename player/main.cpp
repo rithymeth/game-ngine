@@ -446,13 +446,9 @@ int main(int argc, char** argv) {
     // High) must not override the project's own.
     std::error_code settings_ec;
     const bool have_settings = stdfs::exists(game.Settings().Path(), settings_ec);
-    std::string saved_json = reflect::ToJson(game.Settings().Get()).dump();
     for (const std::string& w : MigrateLegacyBindings(user_paths.root, game.Settings())) AETHER_LOG_WARN("Player", "%s", w.c_str());
-    const auto settings_changed = [&] { return reflect::ToJson(game.Settings().Get()).dump() != saved_json; };
-    if (settings_changed()) { // the old rebinds were moved in and their file renamed: keep them
-        for (const std::string& w : game.Settings().Save().warnings) AETHER_LOG_WARN("Player", "%s", w.c_str());
-        saved_json = reflect::ToJson(game.Settings().Get()).dump();
-    }
+    const std::string initial_settings_json = reflect::ToJson(game.Settings().Get()).dump();
+    const auto settings_changed = [&] { return reflect::ToJson(game.Settings().Get()).dump() != initial_settings_json; };
 
     const std::string wanted_quality = !options.quality.empty() ? options.quality : (have_settings ? game.Settings().Get().quality : std::string());
     const QualityPreset* quality = ChooseQuality(manifest, wanted_quality);

@@ -22,7 +22,16 @@ std::vector<std::string> MigrateLegacyBindings(const stdfs::path& saved_dir, sav
     if (store.Get().bindings.overrides.empty()) {
         save::GameSettings next = store.Get();
         next.bindings = std::move(legacy);
-        store.Set(next);
+        if (store.Set(next)) {
+            // Leave the old file available for the next launch if the write fails.
+            // The in-memory settings still let this session use the bindings.
+            const save::SaveResult result = store.Save();
+            warnings = result.warnings;
+            if (!result.ok) {
+                warnings.push_back("Couldn't save migrated key bindings (" + result.message + "); " + file.string() + " was left in place");
+                return warnings;
+            }
+        }
     } else {
         warnings.push_back("The settings already have key bindings, so the old ones in " + file.string() + " were set aside");
     }
