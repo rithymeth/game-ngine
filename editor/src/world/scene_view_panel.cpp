@@ -211,8 +211,8 @@ PictureChip PlaceChipRight(f32& right, f32 y, const char* text, const ImVec2& mo
 
 void DrawChip(ImDrawList* draw, const PictureChip& chip, const char* text, bool interactive, bool caret = false) {
     const bool lit = interactive && chip.hovered;
-    draw->AddRectFilled(chip.min, chip.max, lit ? Color(31, 35, 44, 235) : Color(15, 17, 22, 215), 4.0f);
-    draw->AddRect(chip.min, chip.max, lit ? Color(115, 125, 145, 235) : Color(58, 64, 76, 220), 4.0f);
+    draw->AddRectFilled(chip.min, chip.max, lit ? Color(40, 52, 74, 235) : Color(16, 18, 24, 210), 6.0f);
+    draw->AddRect(chip.min, chip.max, lit ? Color(120, 164, 224, 230) : Color(58, 66, 80, 200), 6.0f);
     const ImVec2 text_size = ImGui::CalcTextSize(text);
     const f32 text_x = chip.min.x + kChipPadding;
     draw->AddText(ImVec2(text_x, chip.min.y + (kChipHeight - text_size.y) * 0.5f), lit ? Color(242, 245, 250) : Color(204, 210, 220), text);
