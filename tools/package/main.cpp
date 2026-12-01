@@ -18,6 +18,8 @@
 //   <dir>/*.dll                   the player's DLLs (Windows)
 //   <dir>/Paks/<pak>.apak         the cooked content, with CookManifest.json
 //   <dir>/PackageManifest.json    sizes and CRC-32s, verified after staging
+#include "../pak_compression_cli.h"
+
 #include "aether/cook/package.h"
 #include "aether/platform/process.h"
 
@@ -181,11 +183,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--pak-name" && has_value) {
             options.cook.pak_name = argv[++i];
         } else if (arg == "--compression" && has_value) {
-            const std::string c = argv[++i];
-            options.cook.compression = c == "lz4"    ? pak::CompressionPolicy::LZ4
-                                       : c == "zstd" ? pak::CompressionPolicy::Zstd
-                                       : c == "none" ? pak::CompressionPolicy::None
-                                                     : pak::CompressionPolicy::Auto;
+            if (!tools::ParsePakCompression("aether_package", argv[++i], options.cook.compression)) return 2;
         } else if (arg == "--clusters") {
             options.cook.cook_clusters = true;
         } else if (arg == "--strict") {
