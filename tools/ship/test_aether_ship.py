@@ -227,6 +227,39 @@ class PatchTests(unittest.TestCase):
         self.assertFalse(os.path.exists(game + ".previous"))
         self.assertFalse(os.path.exists(game + ".staging"))
 
+    def test_apply_refuses_to_overwrite_a_user_file_until_it_is_moved(self):
+        target = make_package(self.tmp, "1.3.0", dict(V1, **{
+            "README.md": b"new release readme", "Saved/Profile.txt": b"new shipped defaults",
+        }))
+        patch = os.path.join(self.tmp, "claimed-path", "patch.tar.gz")
+        self.assertEqual(run("make-patch", "--from", self.v1, "--to", target, "--out", patch), 0)
+        profile = os.path.join(self.game, "Saved", "Profile.txt")
+        os.makedirs(os.path.dirname(profile))
+        with open(profile, "wb") as f:
+            f.write(b"player progress")
+        stderr = io.StringIO()
+        with unittest.mock.patch("sys.stderr", stderr):
+            self.assertEqual(run("apply", "--install", self.game, "--patch", patch), 1)
+        self.assertIn("cannot overwrite user file Saved/Profile.txt", stderr.getvalue())
+        self.assertEqual(self.version(), "1.0.0")
+        with open(profile, "rb") as f:
+            self.assertEqual(f.read(), b"player progress")
+        self.assertFalse(os.path.exists(self.game + ".staging"))
+        self.assertFalse(os.path.exists(self.game + ".previous"))
+        preserved = os.path.join(self.game, "Saved", "My Profile.txt")
+        os.rename(profile, preserved)
+        self.assertEqual(run("apply", "--install", self.game, "--patch", patch), 0)
+        self.assertEqual(self.version(), "1.3.0")
+        with open(profile, "rb") as f:
+            self.assertEqual(f.read(), b"new shipped defaults")
+        with open(preserved, "rb") as f:
+            self.assertEqual(f.read(), b"player progress")
+        self.assertEqual(run("rollback", "--install", self.game), 0)
+        self.assertEqual(self.version(), "1.0.0")
+        self.assertFalse(os.path.exists(profile))
+        with open(preserved, "rb") as f:
+            self.assertEqual(f.read(), b"player progress")
+
     def assert_refused_and_v1_intact(self, patch, *extra):
         before = ship.sha256_file(os.path.join(self.game, ship.MANIFEST))
         self.assertNotEqual(run("apply", "--install", self.game, "--patch", patch, *extra), 0)
