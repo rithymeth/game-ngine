@@ -29,13 +29,14 @@ float4 PSMain(float4 position : SV_Position) : SV_Target {
 } // namespace
 
 static void Readback_ARenderTextureComesBackRowByRow(rhi::Backend backend) {
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("requested graphics backend is not built");
     std::unique_ptr<rhi::IDevice> device;
     try {
         device = rhi::CreateDevice(backend, false);
-    } catch (const std::exception&) {
+    } catch (const std::exception& error) {
+        AETHER_SKIP(error.what());
     }
-    if (!device) return;
+    if (!device) AETHER_SKIP("could not create the requested graphics device");
     AETHER_CHECK(device->SupportsReadback());
     std::unique_ptr<rhi::ISwapChain> swap = device->CreateSwapChain(nullptr, 16, 16, 2);
     constexpr u32 kWidth = 37, kHeight = 5; // a width whose rows need padding
@@ -142,13 +143,14 @@ struct DepthConstants { f32 color[4]; f32 params[4]; };
 } // namespace
 
 static void Readback_ARenderTextureWithDepthTestsAndClearsIt(rhi::Backend backend) {
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("requested graphics backend is not built");
     std::unique_ptr<rhi::IDevice> device;
     try {
         device = rhi::CreateDevice(backend, false);
-    } catch (const std::exception&) {
+    } catch (const std::exception& error) {
+        AETHER_SKIP(error.what());
     }
-    if (!device) return;
+    if (!device) AETHER_SKIP("could not create the requested graphics device");
     std::unique_ptr<rhi::ISwapChain> swap = device->CreateSwapChain(nullptr, 16, 16, 2);
     constexpr u32 kSize = 8;
     const rhi::SampledTextureHandle texture = device->CreateRenderTextureWithDepth(kSize, kSize);

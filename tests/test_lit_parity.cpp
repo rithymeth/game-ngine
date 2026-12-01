@@ -110,5 +110,5 @@ AETHER_TEST(LitParity_AvailableBackendsMatchTheCppPort) {
         AETHER_CHECK(result.Ok(tolerance));
         if (result.RenderedCount() > 0) ++rendered_scenes;
     }
-    if (rendered_scenes == 0) std::printf("    (no RHI backend here: install a driver, or Mesa's lavapipe, to compare backends)\n");
+    if (rendered_scenes == 0) AETHER_SKIP("no usable D3D12 or Vulkan backend rendered a scene");
 }
