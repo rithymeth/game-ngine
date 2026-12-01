@@ -82,6 +82,7 @@ struct Options {
     std::string scene;
     i64 frames = -1;
     bool headless = false;
+    bool offscreen = false; // bounded screenshot proof with no native window
     std::string backend;
     u32 width = 0, height = 0; // 0: the project's
     std::string quality;
@@ -151,6 +152,7 @@ void Usage() {
                  "                     [--backend d3d12|vulkan] [--size <w>x<h>] [--quality <preset>]\n"
                  "                     [--key <64 hex digits>] [--press <Key>]... [--screenshot <file.bmp>]\n"
                  "                     [--camera-path <file.json>] [--record-dir <dir> [--record-fps <n>]]\n"
+                 "                     [--offscreen --frames <n> --screenshot <file.bmp>] (Vulkan)\n"
                  "                     [--report] [--user-dir <dir>] [--log-file <file>] [--replay-input <file.json>]\n"
                  "                     [--jump-proof <route.json> --user-dir <test folder> [--jump-trace]]\n"
                  "                     [--record-jump-route <new.json> --headless --user-dir <test folder>]\n"
@@ -176,6 +178,8 @@ bool ParseArgs(int argc, char** argv, Options& o, const char*& argument_error) {
             argument_error = "Invalid launch arguments";
         } else if (a == "--headless") {
             o.headless = true;
+        } else if (a == "--offscreen") {
+            o.offscreen = true;
         } else if (a == "--press" && has_value) {
             o.pressed.push_back(argv[++i]);
         } else if (a == "--screenshot" && has_value) {
@@ -357,9 +361,21 @@ int main(int argc, char** argv) {
         }
     }
     if (std::getenv("AETHER_PLAYER_HEADLESS")) options.headless = true;
+    if (options.offscreen) {
+        if (options.headless || options.frames <= 0 || options.screenshot.empty() ||
+            !options.camera_path.empty() || !options.record_dir.empty() || !options.server.empty() ||
+            (!options.backend.empty() && options.backend != "vulkan")) {
+            AETHER_LOG_ERROR("Player", "--offscreen requires --frames and --screenshot, uses Vulkan, and cannot be combined with headless, recording, camera paths, or networking");
+            return 2;
+        }
+        if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) {
+            AETHER_LOG_ERROR("Player", "--offscreen requires a build with Vulkan");
+            return 2;
+        }
+    }
 
 #if !defined(AETHER_HAS_WINDOW) || (!defined(_WIN32) && !defined(AETHER_HAS_VULKAN))
-    if (!options.headless || !options.screenshot.empty() || !options.record_dir.empty()) {
+    if (!options.offscreen && (!options.headless || !options.screenshot.empty() || !options.record_dir.empty())) {
         AETHER_LOG_ERROR("Player", "this build only supports --headless runs without screenshots or recording");
         return 2;
     }
@@ -625,7 +641,9 @@ int main(int argc, char** argv) {
         std::unique_ptr<SceneRenderer> scene_renderer;
         bool resized = false;
         bool can_stretch = false; // whether the swap chain may be smaller than the window (D3D12)
-        if (!options.headless) {
+        const u32 requested_width = options.width ? options.width : (have_settings ? chosen.width : manifest.window_width);
+        const u32 requested_height = options.height ? options.height : (have_settings ? chosen.height : manifest.window_height);
+        if (!options.headless && !options.offscreen) {
             WindowDesc desc;
             desc.title = !manifest.window_title.empty() ? manifest.window_title
                          : manifest.project.empty()    ? "Aether"
@@ -633,21 +651,21 @@ int main(int argc, char** argv) {
             if (config != cook::BuildConfiguration::Shipping) {
                 desc.title += std::string(" (") + cook::ConfigurationName(config) + ")";
             }
-            desc.width = options.width ? options.width : (have_settings ? chosen.width : manifest.window_width);
-            desc.height = options.height ? options.height : (have_settings ? chosen.height : manifest.window_height);
+            desc.width = requested_width;
+            desc.height = requested_height;
             window = std::make_unique<Window>(desc);
             if (!window->IsValid()) {
                 AETHER_LOG_WARN("Player", "No window could be opened; running headless");
                 window.reset();
             }
         }
-        if (window) {
+        if (window || options.offscreen) {
 #if defined(_WIN32)
-            rhi::Backend backend = options.backend == "vulkan" ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
-            void* native = window->NativeHandle();
+            rhi::Backend backend = options.offscreen || options.backend == "vulkan" ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
+            void* native = window ? window->NativeHandle() : nullptr;
 #else
             rhi::Backend backend = rhi::Backend::Vulkan;
-            void* native = window->PlatformWindow();
+            void* native = window ? window->PlatformWindow() : nullptr;
 #endif
             // Ray-traced sun shadows need the Vulkan ray tracing extensions, which are off unless asked for as the device is made.
             if (const char* rt_shadows = std::getenv("AETHER_RENDER_RT_SHADOWS"); rt_shadows != nullptr && std::string(rt_shadows) == "1") {
@@ -665,7 +683,8 @@ int main(int argc, char** argv) {
                     render_scale = 1.0f;
                 }
                 can_stretch = backend == rhi::Backend::D3D12;
-                const RenderSize first = ScaledRenderSize(window->Width(), window->Height(), render_scale);
+                const RenderSize first = ScaledRenderSize(window ? window->Width() : requested_width,
+                                                          window ? window->Height() : requested_height, render_scale);
                 swap_chain = device->CreateSwapChain(native, first.width, first.height, 2);
                 const u32 frame_count = std::max(swap_chain->BufferCount(), 1u);
                 command_lists.reserve(frame_count);
@@ -688,7 +707,11 @@ int main(int argc, char** argv) {
                     scene_renderer->SetBloom(quality->bloom);
                     scene_renderer->SetShadows(quality->shadow_resolution, quality->shadow_cascades);
                 }
-                window->on_resize = [&](u32, u32) { resized = true; };
+                if (window) window->on_resize = [&](u32, u32) { resized = true; };
+                if (options.offscreen) AETHER_LOG_INFO("Player", "Rendering offscreen with Vulkan");
+            } else if (options.offscreen) {
+                AETHER_LOG_ERROR("Player", "Could not create a Vulkan device for --offscreen");
+                return 4;
             } else {
                 AETHER_LOG_WARN("Player", "No graphics device; running without drawing");
             }
@@ -782,7 +805,7 @@ int main(int argc, char** argv) {
                         scene_renderer->SetBloom(next->bloom);
                         scene_renderer->SetShadows(next->shadow_resolution, next->shadow_cascades);
                     }
-                    resized = true; // the swap chain is rebuilt at the new size
+                    resized = window != nullptr; // only a native window has a new size
                 } else {
                     AETHER_LOG_WARN("Player", "No quality preset '%s'", live_quality.c_str());
                 }
@@ -905,7 +928,7 @@ int main(int argc, char** argv) {
                         screenshot_failed = true;
                     }
                 }
-                swap_chain->Present(vsync);
+                swap_chain->Present(window && vsync);
                 frame_slot = (frame_slot + 1) % static_cast<u32>(frame_fences.size());
             }
             if (options.report) frame_report.AddFrame(std::chrono::duration<f32, std::milli>(std::chrono::steady_clock::now() - now).count());

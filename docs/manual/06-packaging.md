@@ -83,6 +83,24 @@ project moved aside. It covers all six starters when their required modules
 are enabled. It checks movement from input for every starter except Blank, and
 checks that the 3D packages include the models their scenes use. These checks
 do not verify rendered output.
+
+A Vulkan-enabled player can verify pixels without a window, even if built with
+`AETHER_BUILD_WINDOWING=OFF`. Run the package executable, not the editor:
+
+~~~sh
+./MyGame --offscreen --frames 12 --size 320x180 --screenshot frame.bmp --user-dir ./CaptureData
+~~~
+
+`--offscreen` advances a bounded simulation, renders with Vulkan and writes the
+last frame. It needs both `--frames` and `--screenshot`. It is separate from the
+simulation-only `--headless` mode. A missing Vulkan backend, unusable device or
+failed readback is an error, not a headless success. To check the relocated
+Shipping 2D starter end to end, run `tools/ci/test_packaged_project.py` with
+`--template platformer_2d --offscreen-pixels` and the six Vulkan-enabled,
+windowless build tools supplied through `--headless-build-tools`. The check
+requires tile, hero and background pixels in the captured image. A software
+Vulkan device is valid for pixel evidence, but does not prove physical GPU
+behavior or native window presentation.
 If the editor command layer is enabled, also build `aether_package_runner_smoke`.
 The Blank check then exercises the editor's Build and Package and Launch
 commands with a relative output path; no editor window is needed. In the
