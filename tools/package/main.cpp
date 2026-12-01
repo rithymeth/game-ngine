@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -130,7 +131,9 @@ int RunSmokeTest(const std::filesystem::path& game, int frames, int timeout_seco
     }
     platform::ChildProcess process;
     std::string error;
-    const std::vector<std::string> args = {"--headless", "--frames", std::to_string(frames),
+    const fs::path log_path = scratch.path / "player.log";
+    const std::vector<std::string> args = {"--headless", "--frames", std::to_string(frames), "--report",
+                                          "--log-file", log_path.string(),
                                           "--user-dir", (scratch.path / "user").string()};
     {
         SmokeKeyEnvironment child_key;
@@ -153,7 +156,26 @@ int RunSmokeTest(const std::filesystem::path& game, int frames, int timeout_seco
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    return process.ExitCode();
+    if (const int code = process.ExitCode(); code != 0) return code;
+
+    // A clean exit by itself does not mean the game completed the smoke run.
+    // Read the Shipping-safe player result from this run's own scratch log.
+    const std::string expected = "[RESULT] Simulation frames: " + std::to_string(frames);
+    std::ifstream log(log_path);
+    bool matched = false;
+    for (std::string line; std::getline(log, line);) {
+        if (!line.starts_with("[RESULT] Simulation frames: ")) continue;
+        if (matched || line != expected) {
+            matched = false;
+            break;
+        }
+        matched = true;
+    }
+    if (!matched || !log.eof() || log.bad()) {
+        std::fprintf(stderr, "aether_package: expected exactly %d simulation frames in the smoke report\n", frames);
+        return -1;
+    }
+    return 0;
 }
 
 } // namespace

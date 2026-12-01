@@ -59,7 +59,10 @@ verify this visual change.
 The smoke run starts the game from its own empty scratch folder outside the
 package, then removes only that folder. Relative output paths work, and
 parallel builds do not share smoke state. What `verify-package` checked is
-still what is there. `--smoke-frames <n>` runs longer than the default three.
+still what is there. Smoke passes only if the player exits successfully and
+reports the requested number of simulation frames. A custom `--player` used
+with smoke must support the current player's `--report --log-file` result.
+`--smoke-frames <n>` changes the default of three.
 If the packaged player does not exit within 60 seconds, the smoke check stops
 it and fails the command without deleting the package. Use
 `--smoke-timeout <seconds>` to change that limit. Both options require

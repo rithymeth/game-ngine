@@ -119,12 +119,12 @@ public:
         return true;
     }
 
-    void WriteJumpResult(const std::string& json) {
+    void WriteResult(const std::string& result) {
         if (!output_) return;
         std::lock_guard<std::mutex> lock(output_->mutex);
         // This is a completed test result, not a diagnostic. Keep it available
         // in Shipping without changing the logger's severity threshold.
-        output_->file << "[RESULT] Jump Proof: " << json << '\n';
+        output_->file << "[RESULT] " << result << '\n';
         output_->file.flush();
     }
 
@@ -928,7 +928,9 @@ int main(int argc, char** argv) {
         if (options.report) {
             // Shipping suppresses the info log and frame timings omit warm-up samples.
             // Report the completed simulation count independently of both.
-            std::printf("Simulation frames: %llu\n", static_cast<unsigned long long>(game.Stats().frames));
+            const std::string frames = "Simulation frames: " + std::to_string(game.Stats().frames);
+            log.WriteResult(frames);
+            std::printf("%s\n", frames.c_str());
             std::fputs(frame_report.Text().c_str(), stdout);
             for (const Entity e : FindEntitiesWithTag(game.GetWorld(), "Player")) {
                 if (const Transform* t = game.GetWorld().GetComponent<Transform>(e)) {
@@ -1001,7 +1003,7 @@ int main(int argc, char** argv) {
         if (!options.jump_proof.empty()) {
             if (jump_result.is_null()) return 1;
             const auto json = jump_result.dump();
-            log.WriteJumpResult(json);
+            log.WriteResult("Jump Proof: " + json);
             std::printf("Jump Proof: %s\n", json.c_str());
             if (jump_result.at("status") == "missed") return 5;
         }

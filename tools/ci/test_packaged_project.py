@@ -229,6 +229,36 @@ def main():
                 if f"Content/Models/{model}.gltf" not in listing:
                     raise RuntimeError(f"the packaged 3D starter is missing {model}.gltf")
         if args.headless_build_tools and args.template == "blank":
+            # A process can exit cleanly without ever running the simulation.
+            noop = root / "No Simulation Player"
+            noop.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            noop.chmod(0o755)
+            unchecked = root / "Unchecked Distribution"
+            incomplete = subprocess.run(
+                [tools["aether_package"], str(project), "--out", str(unchecked), "--player", str(noop),
+                 "--config", "shipping", "--strict", "--smoke"],
+                cwd=root, env=package_env, capture_output=True, text=True, timeout=12)
+            if (incomplete.returncode != 1 or "expected exactly 3 simulation frames" not in incomplete.stderr
+                    or "smoke test: the packaged game ran" in incomplete.stdout):
+                raise RuntimeError("smoke accepted exit zero without simulation evidence:\n"
+                                   + incomplete.stdout + incomplete.stderr)
+            run(tools["aether_pak"], "verify-package", unchecked, cwd=root)
+            short_player = root / "Short Simulation Player"
+            short_package = root / "Short Distribution"
+            short_player.write_text(
+                f'#!/bin/sh\nexec {shlex.quote(str(tools["aether_player"]))} "$@" '
+                f'--pak {shlex.quote(str(short_package / "Paks"))} --frames 1\n', encoding="utf-8")
+            short_player.chmod(0o755)
+            incomplete = subprocess.run(
+                [tools["aether_package"], str(project), "--out", str(short_package), "--player", str(short_player),
+                 "--config", "shipping", "--strict", "--smoke"],
+                cwd=root, env=package_env, capture_output=True, text=True, timeout=12)
+            if (incomplete.returncode != 1 or "Simulation frames: 1" not in incomplete.stdout
+                    or "expected exactly 3 simulation frames" not in incomplete.stderr
+                    or "smoke test: the packaged game ran" in incomplete.stdout):
+                raise RuntimeError("smoke accepted a short simulation:\n" + incomplete.stdout + incomplete.stderr)
+            if set(package_temp.iterdir()) != {existing_scratch, occupied_slot}:
+                raise RuntimeError("a failed smoke left temporary files behind")
             original_package = {p: p.read_bytes() for p in
                                 (packaged / "PackageManifest.json", packaged / executable, packaged / "Paks" / "Game.apak")}
             other = "Other Town"
