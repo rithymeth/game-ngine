@@ -419,7 +419,9 @@ two renames, the next `apply` or `rollback` finishes the switch.
 The player writes saves and settings to the user folder (`--user-dir`, or the
 OS's folder), outside the install. Files inside the install that the manifest
 doesn't list (a `Saved/` folder, for example) are copied over on both apply and
-rollback.
+rollback. If a patch would overwrite a file that the installed release
+doesn't own, the updater names the conflicting file and leaves the install
+unchanged. Move that file aside before retrying.
 
 Install the system Vulkan loader (`libvulkan1` on Ubuntu) to run the player,
 including `--headless`. The manifest's `runtime_dependencies` lists the

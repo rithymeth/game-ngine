@@ -1321,14 +1321,17 @@ def cmd_apply(a) -> None:
                         removed_owned.add(rel)
             remove_replaced_directories(staging, patch["files"], removed_owned)
             for f in patch["files"]:
-                dst = os.path.join(staging, *f["path"].split("/"))
+                rel = f["path"]
+                dst = os.path.join(staging, *rel.split("/"))
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 if os.path.isdir(dst) and not os.path.islink(dst):
-                    raise ShipError(f"cannot replace directory {f['path']}: it is not owned by the package")
+                    raise ShipError(f"cannot replace directory {rel}: it is not owned by the package")
                 if os.path.lexists(dst):
+                    if rel not in owned:
+                        raise ShipError(f"cannot overwrite user file {rel}; move it aside and retry the update")
                     os.remove(dst)
-                shutil.copyfile(os.path.join(tmp, "files", *f["path"].split("/")), dst)
-                if f["path"] in (player_path(new), new["launcher"]):
+                shutil.copyfile(os.path.join(tmp, "files", *rel.split("/")), dst)
+                if rel in (player_path(new), new["launcher"]):
                     os.chmod(dst, 0o755)
             shutil.copyfile(os.path.join(tmp, MANIFEST), os.path.join(staging, MANIFEST))
             problems = verify_tree(staging, new)
