@@ -31,6 +31,7 @@ public:
     const seq::LevelSequence& Sequence() const { return sequence_; }
     u64 Revision() const { return revision_; }
     bool dirty() const { return dirty_; }
+    bool Dirty() const { return dirty_; }
     // ValidateSequence on the current state.
     std::vector<std::string> Problems() const { return seq::ValidateSequence(sequence_); }
 
@@ -74,9 +75,13 @@ public:
     bool SetName(const std::string& name);
 
     // Replaces the document with the file's (not undoable; clears the history);
-    // on failure the document is unchanged and `error` says why.
+    // on failure the document is unchanged and `error` says why. A load that
+    // works remembers `file`, which is what Save() writes back.
     bool Load(const std::filesystem::path& file, std::string* error = nullptr);
-    // Writes the file and clears the dirty flag.
+    const std::filesystem::path& Path() const { return path_; }
+    // Writes Path() and clears the dirty flag. False, with the reason, when it has no file yet.
+    bool Save(std::string* error = nullptr);
+    // Writes the file and clears the dirty flag. Remembers `file` as Path().
     bool Save(const std::filesystem::path& file, std::string* error = nullptr);
 
 private:
@@ -87,6 +92,7 @@ private:
     void Commit(usize track);
 
     seq::LevelSequence sequence_;
+    std::filesystem::path path_;
     std::vector<seq::LevelSequence> undo_, redo_;
     bool in_edit_ = false;
     bool edit_recorded_ = false;

@@ -317,10 +317,20 @@ public:
 
     // Quitting. File > Quit and the title-bar X go through RequestQuit(); with unsaved changes it shows the prompt
     // DrawWindows draws, and on_quit_confirmed runs once the user has saved (or chosen to quit anyway). With nothing
-    // unsaved it runs at once, before RequestQuit returns. The prompt's answers are public so a headless host can
-    // make them too; SaveAndQuit is false (and the prompt stays) when the save itself fails.
+    // unsaved it runs at once, before RequestQuit returns. The prompt lists every unsaved document that has a file
+    // (and the scene, which can still be untitled) with a checkbox; SaveAndQuit writes the checked ones and leaves
+    // the rest. The prompt's answers are public so a headless host can make them too; SaveAndQuit is false (and the
+    // prompt stays) when a checked save fails.
     void RequestQuit();
     bool QuitPromptOpen() const;
+    struct QuitUnsavedItem {
+        std::string kind;
+        std::string label;
+        bool save = true;
+    };
+    std::size_t QuitUnsavedCount() const;
+    QuitUnsavedItem QuitUnsavedAt(std::size_t index) const;
+    void SetQuitUnsaved(std::size_t index, bool save);
     bool SaveAndQuit();
     void QuitWithoutSaving();
     void CancelQuit();

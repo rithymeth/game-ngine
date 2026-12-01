@@ -118,6 +118,35 @@ AETHER_TEST(EditorWorkspace_QuitAsksOnlyWhenThereIsSomethingToLose) {
     CHECK(!ws.QuitPromptOpen());
 }
 
+// The quit prompt lists each unsaved document, and Save and quit writes only the ones left checked.
+AETHER_TEST(EditorWorkspace_QuitListsUnsavedDocumentsAndSavesOnlyTheCheckedOnes) {
+    const ScopedAutosaveFolder folder(std::filesystem::temp_directory_path() / "aether_workspace_quit_list");
+    EditorWorkspace ws;
+    int confirmed = 0;
+    ws.on_quit_confirmed = [&] { ++confirmed; };
+    ws.Scene().Document().CreateEntity("unsaved");
+    ws.RequestQuit();
+    CHECK(ws.QuitUnsavedCount() == 1);
+    CHECK(ws.QuitUnsavedAt(0).kind == "scene");
+    CHECK(ws.QuitUnsavedAt(0).label == "Untitled");
+    CHECK(ws.QuitUnsavedAt(0).save);
+    bool popup = false;
+    {
+        HeadlessImGui imgui;
+        imgui.Frame([&] {
+            ws.DrawWindows();
+            popup = ImGui::IsPopupOpen("Quit Aether Editor?");
+        });
+    }
+    CHECK(popup);
+    ws.SetQuitUnsaved(0, false);
+    CHECK(!ws.QuitUnsavedAt(0).save);
+    CHECK(ws.SaveAndQuit());
+    CHECK(confirmed == 1);
+    CHECK(!ws.QuitPromptOpen());
+    CHECK(ws.Scene().Document().IsDirty()); // unchecked, so the scene file was not written
+}
+
 // The autosave timer writes while the scene has unsaved changes, and the recovery copy goes away with them.
 AETHER_TEST(EditorWorkspace_AutosaveFollowsTheUnsavedChanges) {
     const std::filesystem::path base = std::filesystem::temp_directory_path() / "aether_workspace_autosave";

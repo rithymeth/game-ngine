@@ -274,10 +274,14 @@ void DrawEditor(EditorWorkspace& workspace, LayoutState& layouts, const char* ba
         workspace.DrawWorkspaceStrip(backend_label);
     }
     ImGui::End();
+    // A shorter frame keeps Save, the gizmo and the view controls on one line instead of wrapping into the tab strip.
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 3.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 2.0f));
     if (ImGui::BeginViewportSideBar("##toolbar", viewport, ImGuiDir_Up, ImGui::GetFrameHeight(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
         workspace.DrawMainToolbar();
     }
     ImGui::End();
+    ImGui::PopStyleVar(2);
     // The open documents, as tabs, on their own strip under the toolbar.
     if (ImGui::BeginViewportSideBar("##document_tabs", viewport, ImGuiDir_Up, ImGui::GetFrameHeight(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
         workspace.DrawDocumentTabs();

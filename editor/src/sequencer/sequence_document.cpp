@@ -353,12 +353,22 @@ bool SequenceDocument::Load(const std::filesystem::path& file, std::string* erro
     redo_.clear();
     in_edit_ = edit_recorded_ = false;
     dirty_ = false;
+    path_ = file;
     ++revision_;
     return true;
 }
 
+bool SequenceDocument::Save(std::string* error) {
+    if (path_.empty()) {
+        if (error != nullptr) *error = "the sequence has no file yet";
+        return false;
+    }
+    return Save(path_, error);
+}
+
 bool SequenceDocument::Save(const std::filesystem::path& file, std::string* error) {
     if (!SaveSequence(file.string(), sequence_, error)) return false;
+    path_ = file;
     dirty_ = false;
     return true;
 }

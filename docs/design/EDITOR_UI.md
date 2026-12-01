@@ -980,8 +980,10 @@ will happen) before release. Invalid targets show a "no" cursor.
 - If the editor ends without a normal quit (a crash, a kill), the next launch on the same project
   offers to recover the autosave: *Recover the autosave* (the scene comes back dirty, under its own
   name, and the file on disk is untouched until it is saved), *Discard it*, or *Not now*.
-- Target, not yet built: one dialog listing every unsaved asset with checkboxes. Today the prompt
-  covers the scene document; the other asset editors keep their own documents and do not ask.
+- Closing lists every unsaved document that already has a file (the scene is listed even when it is
+  still untitled) with a checkbox, checked by default. *Save and quit* writes the checked ones and
+  leaves the others on disk as they are. A document that has never been saved to a file, other than
+  the scene, is not in the list: there is nowhere to write it until Save As.
 - The quit prompt asks the active document through the `EditorDocument` contract (kind, name,
   `IsDirty()`), not the Scene panel directly. A panel may front `Save()` with its own naming
   defaults and overwrite check -- the Scene toolbar does -- but the document is what changes.
