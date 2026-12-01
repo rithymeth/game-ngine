@@ -889,24 +889,22 @@ AETHER_TEST(Templates_ThePlayerDrawsThePlatformer2D) {
     namespace rhi = aether::gfx::rhi;
     const char* setting = std::getenv("AETHER_REQUIRE_PLATFORMER_PIXELS");
     const bool require_pixels = setting && std::string_view(setting) == "1";
-    const auto unavailable = [&](const char* reason) {
-        std::fprintf(stderr, "    2D platformer pixels %s: %s\n",
-                     require_pixels ? "required but not captured" : "not run", reason);
-        CHECK(!require_pixels);
-    };
-    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) {
-        unavailable("this build has no Vulkan backend");
-        return;
-    }
     std::unique_ptr<rhi::IDevice> device;
-    try {
-        device = rhi::CreateDevice(rhi::Backend::Vulkan, false);
-    } catch (const std::exception& error) {
-        unavailable(error.what());
-        return;
+    std::string reason;
+    if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) {
+        reason = "this build has no Vulkan backend";
+    } else {
+        try {
+            device = rhi::CreateDevice(rhi::Backend::Vulkan, false);
+            if (!device) reason = "could not create a Vulkan device";
+        } catch (const std::exception& error) {
+            reason = error.what();
+        }
     }
     if (!device) {
-        unavailable("could not create a Vulkan device");
+        if (!require_pixels) AETHER_SKIP(reason);
+        std::fprintf(stderr, "    2D platformer pixels required but not captured: %s\n", reason.c_str());
+        CHECK(device != nullptr);
         return;
     }
     PlatformerRun run;
