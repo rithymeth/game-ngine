@@ -1,5 +1,6 @@
 #include "aether/player/scene_renderer.h"
 #include "subtitle_hud.h"
+#include "pause_menu_layout.h"
 
 #include "aether/player/graph_material.h"
 #include "aether/renderer/material_codegen.h"
@@ -1965,27 +1966,33 @@ struct SceneRenderer::Impl {
         }
 
         if (menu_state != 0) {
-            const f32 mx = std::max(24.0f, width * 0.5f - 240.0f);
-            const f32 my = std::max(24.0f, height * 0.5f - 190.0f);
-            solid(mx, my, 480, 380, {0.015f, 0.035f, 0.055f, 0.97f});
-            solid(mx, my, 3, 380, cyan);
-            text(menu_state == 2 ? "AUDIO SETTINGS" : menu_state == 3 ? "CONTROLS" : campaign_act > 0 ? "PAUSED / AETHER-01" : "PAUSED / FIRST CONTACT",
-                 mx + 24, my + 20, 23, pale, 430);
+            const PauseMenuLayout menu(width, height);
+            const auto menu_solid = [&](f32 x, f32 y, f32 w, f32 h, ui::Color color) {
+                list.AddQuad(menu.Place(x, y, w, h), color);
+            };
+            const auto menu_text = [&](std::string_view value, f32 x, f32 y, f32 size, ui::Color color, f32 text_width) {
+                menu.Text(list, *hud_font, value, x, y, size, color, text_width);
+            };
+            if (menu.Compact()) list.PushClip(menu.panel);
+            menu_solid(0, 0, PauseMenuLayout::kWidth, PauseMenuLayout::kHeight, {0.015f, 0.035f, 0.055f, 0.97f});
+            menu_solid(0, 0, 3, PauseMenuLayout::kHeight, cyan);
+            menu_text(menu_state == 2 ? "AUDIO SETTINGS" : menu_state == 3 ? "CONTROLS" : campaign_act > 0 ? "PAUSED / AETHER-01" : "PAUSED / FIRST CONTACT",
+                 24, 20, 23, pale, 430);
             if (menu_state == 1) {
                 const char* rows[] = {"RESUME", "AUDIO SETTINGS", "CONTROLS", "LOAD CHECKPOINT", "NEW GAME", "QUIT"};
                 for (i32 i = 0; i < 6; ++i) {
-                    if (i == menu_row) solid(mx + 20, my + 66 + i * 37.0f, 440, 33, dim);
-                    text(rows[i], mx + 34, my + 70 + i * 37.0f, 17, i == menu_row ? cyan : pale, 410);
+                    if (i == menu_row) menu_solid(20, 66 + i * 37.0f, 440, 33, dim);
+                    menu_text(rows[i], 34, 70 + i * 37.0f, 17, i == menu_row ? cyan : pale, 410);
                 }
             } else if (menu_state == 2) {
                 const auto& settings = game.Settings().Get();
                 const f32 volumes[] = {settings.master, settings.music, settings.sfx, settings.voice};
                 const char* rows[] = {"MASTER", "MUSIC", "SFX", "VOICE", "BACK"};
                 for (i32 i = 0; i < 5; ++i) {
-                    if (i == menu_row) solid(mx + 20, my + 66 + i * 42.0f, 440, 36, dim);
-                    text(rows[i], mx + 34, my + 72 + i * 42.0f, 17, i == menu_row ? cyan : pale, 290);
-                    if (i < 4) text(std::to_string(static_cast<i32>(std::round(volumes[i] * 100))) + "%",
-                                    mx + 366, my + 72 + i * 42.0f, 17, cyan, 70);
+                    if (i == menu_row) menu_solid(20, 66 + i * 42.0f, 440, 36, dim);
+                    menu_text(rows[i], 34, 72 + i * 42.0f, 17, i == menu_row ? cyan : pale, 290);
+                    if (i < 4) menu_text(std::to_string(static_cast<i32>(std::round(volumes[i] * 100))) + "%",
+                                    366, 72 + i * 42.0f, 17, cyan, 70);
                 }
             } else if (menu_state == 3) {
                 const std::vector<Game::RebindableInput> bindings = game.RebindableInputs();
@@ -1994,34 +2001,35 @@ struct SceneRenderer::Impl {
                 const i32 first = std::min(std::max(0, menu_row - 5), std::max(0, item_count - 6));
                 for (i32 visible = 0; visible < 6 && first + visible < item_count; ++visible) {
                     const i32 index = first + visible;
-                    const f32 y = my + 66 + visible * 36.0f;
-                    if (index == menu_row) solid(mx + 20, y, 440, 32, dim);
+                    const f32 y = 66 + visible * 36.0f;
+                    if (index == menu_row) menu_solid(20, y, 440, 32, dim);
                     if (index < binding_count) {
                         const Game::RebindableInput& binding = bindings[static_cast<usize>(index)];
                         std::string label = binding.context + " / " + binding.action;
                         if (binding.slot > 0) label += " [" + std::to_string(binding.slot + 1) + "]";
-                        text(label, mx + 30, y + 7, 14, index == menu_row ? cyan : pale, 285);
+                        menu_text(label, 30, y + 7, 14, index == menu_row ? cyan : pale, 285);
                         std::string key = input::KeyName(binding.current_key);
                         if (binding.current_key != binding.default_key) key += " *";
-                        text(key, mx + 330, y + 7, 14, cyan, 112);
+                        menu_text(key, 330, y + 7, 14, cyan, 112);
                     } else {
                         const char* label = index == binding_count ? "RESET ALL TO DEFAULTS" : "BACK";
-                        text(label, mx + 30, y + 7, 14, index == menu_row ? cyan : pale, 400);
+                        menu_text(label, 30, y + 7, 14, index == menu_row ? cyan : pale, 400);
                     }
                 }
             } else {
                 const char* rows[] = {"WASD / LEFT STICK: MOVE", "MOUSE / RIGHT STICK: LOOK", "LEFT CLICK / RT: FIRE",
                     campaign_act > 0 ? "1-5 WEAPONS / SHIFT DASH / Q PULSE" : "1 2 3 / D-PAD: WEAPONS", "R / X: RELOAD    SPACE / A: JUMP", "E / B: INTERACT    F5: CHECKPOINT"};
-                for (i32 i = 0; i < 6; ++i) text(rows[i], mx + 24, my + 73 + i * 35.0f, 15, pale, 432);
+                for (i32 i = 0; i < 6; ++i) menu_text(rows[i], 24, 73 + i * 35.0f, 15, pale, 432);
             }
-            text(settings_status == 3 ? "PRESS A KEY OR PAD BUTTON  ·  ESC CANCEL" :
+            menu_text(settings_status == 3 ? "PRESS A KEY OR PAD BUTTON  ·  ESC CANCEL" :
                  settings_status == 2 ? "SHARED BINDING SAVED" :
                  settings_status == -1 ? "SETTINGS SAVE FAILED" : settings_status == -2 ? "NO CHECKPOINT YET" :
                  settings_status == 1 ? "SETTINGS SAVED" : "SIMULATION PAUSED",
-                 mx + 24, my + 310, 13, settings_status < 0 ? red : muted, 430);
-            text(menu_state == 2 ? "LEFT/RIGHT ADJUST   ESC BACK" : menu_state == 3 ?
+                 24, 310, 13, settings_status < 0 ? red : muted, 430);
+            menu_text(menu_state == 2 ? "LEFT/RIGHT ADJUST   ESC BACK" : menu_state == 3 ?
                  "UP/DOWN SELECT  ENTER REBIND  DEL RESET  ESC BACK" : "ARROWS SELECT   ENTER CONFIRM   ESC BACK",
-                 mx + 24, my + 344, 12, muted, 435);
+                 24, 344, 12, muted, 435);
+            if (menu.Compact()) list.PopClip();
         }
         AddSubtitle(game, list, width, height);
         return list;

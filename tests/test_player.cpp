@@ -24,6 +24,7 @@
 #include "../player/src/normal_transform.h"
 #include "../player/src/render_pose.h"
 #include "../player/src/subtitle_hud.h"
+#include "../player/src/pause_menu_layout.h"
 #include "aether/cook/texture_cook.h"
 #include "aether/scene/script_component.h"
 #include "aether/sequencer/sequence.h"
@@ -3128,5 +3129,46 @@ AETHER_TEST(PlayerSubtitleHud_EmptyAndStandardDesktop) {
         const auto& quad = list.quads[i];
         AETHER_CHECK(quad.color.r == 1.0f);
         AETHER_CHECK(quad.rect.y >= panel.y && quad.rect.Bottom() <= panel.Bottom());
+    }
+}
+
+AETHER_TEST(PlayerPauseMenuLayout_ShowsSixRowsAndFooterAt320By180) {
+    using namespace aether;
+    const player::PauseMenuLayout menu(320.0f, 180.0f);
+    AETHER_CHECK(menu.Compact());
+    AETHER_CHECK(menu.panel.x > 0.0f && menu.panel.Right() < 320.0f);
+    AETHER_CHECK(menu.panel.y > 0.0f && menu.panel.Bottom() < 180.0f);
+
+    const ui::BuiltinFont font;
+    const ui::Color pale{1, 1, 1, 1};
+    constexpr std::string_view rows[] = {"RESUME", "AUDIO SETTINGS", "CONTROLS", "LOAD CHECKPOINT", "NEW GAME", "QUIT"};
+    f32 previous_bottom = 0.0f;
+    for (int i = 0; i < 7; ++i) {
+        ui::DrawList list;
+        const std::string_view value = i < 6 ? rows[i] : "ARROWS SELECT   ENTER CONFIRM   ESC BACK";
+        menu.Text(list, font, value, i < 6 ? 34.0f : 24.0f, i < 6 ? 70.0f + i * 37.0f : 344.0f,
+                  i < 6 ? 17.0f : 12.0f, pale, i < 6 ? 410.0f : 435.0f);
+        AETHER_CHECK(list.quads.size() == static_cast<size_t>(std::count_if(value.begin(), value.end(), [](char ch) { return ch != ' '; })));
+        f32 bottom = previous_bottom;
+        for (const auto& quad : list.quads) {
+            AETHER_CHECK(quad.rect.x >= menu.panel.x && quad.rect.Right() <= menu.panel.Right());
+            AETHER_CHECK(quad.rect.y >= previous_bottom && quad.rect.Bottom() <= menu.panel.Bottom());
+            bottom = std::max(bottom, quad.rect.Bottom());
+        }
+        previous_bottom = bottom;
+    }
+}
+
+AETHER_TEST(PlayerPauseMenuLayout_PreservesDesktopGeometryAndFitsNarrowAndShortViews) {
+    using namespace aether;
+    const player::PauseMenuLayout standard(960.0f, 540.0f);
+    AETHER_CHECK(!standard.Compact());
+    const auto row = standard.Place(20, 66, 440, 33);
+    AETHER_CHECK(row.x == 260.0f && row.y == 146.0f && row.w == 440.0f && row.h == 33.0f);
+    for (const auto size : {ui::Vec2{64, 64}, ui::Vec2{240, 540}, ui::Vec2{960, 240}}) {
+        const player::PauseMenuLayout menu(size.x, size.y);
+        AETHER_CHECK(menu.Compact());
+        AETHER_CHECK(menu.panel.x >= 0 && menu.panel.Right() <= size.x);
+        AETHER_CHECK(menu.panel.y >= 0 && menu.panel.Bottom() <= size.y);
     }
 }
