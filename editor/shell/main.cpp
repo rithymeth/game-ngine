@@ -267,30 +267,37 @@ void DrawEditor(EditorWorkspace& workspace, LayoutState& layouts, const char* ba
     }
     DrawSaveLayoutPopup(layouts);
 
-    // The workspaces run across the top as the concept draws them, the toolbar claims the strip below, and the status
-    // bar the one along the bottom, so the dockspace fills what is left.
+    // Each strip is exactly one control tall. The thickness includes the bar's own padding, or the buttons draw
+    // through into the strip above and below.
+    const auto bar = [](float padding_y) {
+        return ImGui::GetFrameHeight() + padding_y * 2.0f;
+    };
     ImGuiViewport* viewport = ImGui::GetMainViewport();
-    if (ImGui::BeginViewportSideBar("##workspaces", viewport, ImGuiDir_Up, ImGui::GetFrameHeight(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 4.0f));
+    if (ImGui::BeginViewportSideBar("##workspaces", viewport, ImGuiDir_Up, bar(4.0f), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
         workspace.DrawWorkspaceStrip(backend_label);
     }
     ImGui::End();
-    // A shorter frame keeps Save, the gizmo and the view controls on one line instead of wrapping into the tab strip.
+    ImGui::PopStyleVar();
+    // A shorter frame keeps Save, the gizmo and the view controls on one line.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 3.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 3.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 2.0f));
-    if (ImGui::BeginViewportSideBar("##toolbar", viewport, ImGuiDir_Up, ImGui::GetFrameHeight(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
+    if (ImGui::BeginViewportSideBar("##toolbar", viewport, ImGuiDir_Up, bar(3.0f), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
         workspace.DrawMainToolbar();
     }
     ImGui::End();
-    ImGui::PopStyleVar(2);
-    // The open documents, as tabs, on their own strip under the toolbar.
-    if (ImGui::BeginViewportSideBar("##document_tabs", viewport, ImGuiDir_Up, ImGui::GetFrameHeight(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
+    ImGui::PopStyleVar(3);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 4.0f));
+    if (ImGui::BeginViewportSideBar("##document_tabs", viewport, ImGuiDir_Up, bar(4.0f), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
         workspace.DrawDocumentTabs();
     }
     ImGui::End();
-    if (ImGui::BeginViewportSideBar("##status", viewport, ImGuiDir_Down, ImGui::GetFrameHeight(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
+    if (ImGui::BeginViewportSideBar("##status", viewport, ImGuiDir_Down, bar(4.0f), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
         workspace.DrawStatusBar();
     }
     ImGui::End();
+    ImGui::PopStyleVar();
 
     const ImGuiID dockspace = ImGui::DockSpaceOverViewport(0, viewport);
     if (viewport->WorkSize.x > 1.0f && viewport->WorkSize.y > 1.0f) {

@@ -2342,11 +2342,11 @@ void EditorWorkspace::DrawToolList(f32 width) {
                 category = t.category.c_str();
                 ImGui::SeparatorText(category);
             }
-            // A row is two lines: the badge and name, then the description in the muted colour, so a tool says what
-            // it is for without being opened. The whole row is one item; the full description is also its tooltip.
+            // One line: the badge and the name. The description is the tooltip, so a narrow column does not cut a
+            // second line off mid-sentence.
             ImGui::PushID(static_cast<int>(i));
             const ImVec2 row_min = ImGui::GetCursorScreenPos();
-            const f32 row_h = ImGui::GetTextLineHeight() * 2.0f + 6.0f;
+            const f32 row_h = ImGui::GetFrameHeight();
             if (ImGui::Selectable("##row", impl_->selected == i, ImGuiSelectableFlags_None, ImVec2(0.0f, row_h))) impl_->selected = i;
             const ImVec2 row_max = ImGui::GetItemRectMax();
             if (ImGui::IsItemHovered() && !t.description.empty()) ImGui::SetTooltip("%s", t.description.c_str());
@@ -2356,7 +2356,7 @@ void EditorWorkspace::DrawToolList(f32 width) {
             }
             ImDrawList* draw = ImGui::GetWindowDrawList();
             const f32 badge = ImGui::GetFontSize();
-            const ImVec2 badge_at(row_min.x + 2.0f, row_min.y + 2.0f);
+            const ImVec2 badge_at(row_min.x + 4.0f, row_min.y + (row_h - badge) * 0.5f);
             draw->AddRectFilled(badge_at, ImVec2(badge_at.x + badge, badge_at.y + badge), CategoryColor(t.category), badge * 0.25f);
             const char glyph[2] = {t.category.empty() ? '?' : t.category[0], '\0'};
             const ImVec2 glyph_size = ImGui::CalcTextSize(glyph);
@@ -2365,10 +2365,7 @@ void EditorWorkspace::DrawToolList(f32 width) {
             const f32 text_x = badge_at.x + badge + 6.0f;
             const float text_width = std::max(row_max.x - text_x - 8.0f, 24.0f);
             const std::string name = Ellipsize(t.name.c_str(), text_width);
-            const std::string about = Ellipsize(t.description.c_str(), text_width);
-            draw->AddText(ImVec2(text_x, row_min.y + 2.0f), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
-            draw->AddText(ImVec2(text_x, row_min.y + 2.0f + ImGui::GetTextLineHeight()), ImGui::GetColorU32(ImGuiCol_TextDisabled),
-                          about.c_str());
+            draw->AddText(ImVec2(text_x, row_min.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
             ImGui::PopID();
         }
         if (visible_tools == 0) ImGui::TextDisabled("No tools match this search.");
