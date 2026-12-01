@@ -410,8 +410,10 @@ their manifest, that the patch was built from the installed `build_id`, every
 patch file against the new manifest, and the minimum engine version when the
 patch keeps the installed player. It then patches a copy (`<dir>.staging`),
 checks the copy against the new manifest, and switches it in with two
-renames, keeping the old version as `<dir>.previous`. A refused patch leaves
-the install unchanged. `rollback` swaps `<dir>` and `<dir>.previous`, so you
+renames, keeping the old version as `<dir>.previous`. A patch can replace an
+old package directory with a file only if removing its old package files
+leaves no user files or folders in the way. A refused patch leaves the
+install unchanged. `rollback` swaps `<dir>` and `<dir>.previous`, so you
 can run it again to return to the update. If the machine stops between the
 two renames, the next `apply` or `rollback` finishes the switch.
 The player writes saves and settings to the user folder (`--user-dir`, or the

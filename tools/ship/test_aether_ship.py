@@ -187,6 +187,46 @@ class PatchTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.game, "README.md")))
         self.assertEqual(self.version(), "1.0.2")
 
+    def make_directory_replacement(self):
+        source = make_package(self.tmp, "1.2.0", dict(V1, **{
+            "Guides/Help/Topics/intro.txt": b"intro", "Guides/Help/controls.txt": b"controls",
+            "Guides/credits.txt": b"credits",
+        }))
+        target = make_package(self.tmp, "1.2.1", dict(V1, **{
+            "Guides/Help": b"combined guide", "Guides/credits.txt": b"credits",
+        }))
+        path = os.path.join(self.tmp, "replacement", "patch.tar.gz")
+        self.assertEqual(run("make-patch", "--from", source, "--to", target, "--out", path), 0)
+        game = os.path.join(self.tmp, "replacement", "Installed Game")
+        self.assertEqual(run("install", "--archive", source, "--dest", game), 0)
+        return game, path
+
+    def test_apply_replaces_an_obsolete_package_directory_with_a_file(self):
+        game, patch = self.make_directory_replacement()
+        self.assertEqual(run("apply", "--install", game, "--patch", patch), 0)
+        self.assertEqual(self.version(game), "1.2.1")
+        with open(os.path.join(game, "Guides", "Help"), "rb") as f:
+            self.assertEqual(f.read(), b"combined guide")
+        self.assertEqual(run("rollback", "--install", game), 0)
+        self.assertEqual(self.version(game), "1.2.0")
+        self.assertTrue(os.path.isfile(os.path.join(game, "Guides", "Help", "Topics", "intro.txt")))
+
+    def test_apply_preserves_user_files_in_a_directory_blocking_replacement(self):
+        game, patch = self.make_directory_replacement()
+        user_file = os.path.join(game, "Guides", "Help", "Topics", "notes.txt")
+        with open(user_file, "wb") as f:
+            f.write(b"personal notes")
+        stderr = io.StringIO()
+        with unittest.mock.patch("sys.stderr", stderr):
+            self.assertEqual(run("apply", "--install", game, "--patch", patch), 1)
+        self.assertIn("cannot replace directory", stderr.getvalue())
+        self.assertIn("Guides/Help", stderr.getvalue())
+        with open(user_file, "rb") as f:
+            self.assertEqual(f.read(), b"personal notes")
+        self.assertEqual(self.version(game), "1.2.0")
+        self.assertFalse(os.path.exists(game + ".previous"))
+        self.assertFalse(os.path.exists(game + ".staging"))
+
     def assert_refused_and_v1_intact(self, patch, *extra):
         before = ship.sha256_file(os.path.join(self.game, ship.MANIFEST))
         self.assertNotEqual(run("apply", "--install", self.game, "--patch", patch, *extra), 0)
