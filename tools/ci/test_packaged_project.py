@@ -73,6 +73,49 @@ def verify_jump_envelope(baseline, changed, route, press_frame, root, cwd, *, lo
     print(f"Jump Envelope: verified and reproduced the A/B loss at offset {lost_offset}", flush=True)
 
 
+def verify_compression_options(tools, project, root):
+    raw_dir = root / "Archive Input"
+    raw_dir.mkdir()
+    (raw_dir / "Payload.txt").write_bytes(b"Aether compression smoke\n" * 2048)
+    pack = root / "Compression Package"
+    cook = root / "Compression Cook"
+    archive = root / "Compression.apak"
+    commands = (
+        (tools["aether_package"], (project, "--out", pack), pack),
+        (tools["aether_cook"], (project, "--out", cook), cook),
+        (tools["aether_pak"], ("create", archive, raw_dir), archive),
+    )
+    errors = []
+    for tool, args, output in commands:
+        for value in (["lz44"], []):
+            # Use a different fresh output path on each attempt.
+            target = output.with_name(("Bad value " if value else "Missing value ") + output.name)
+            invocation = [target if x == output else x for x in args]
+            result = subprocess.run([tool, *invocation, "--compression", *value], cwd=root,
+                                    capture_output=True, text=True, timeout=30)
+            if (result.returncode != 2 or target.exists()
+                    or (value and "expected auto, lz4, zstd, or none" not in result.stderr)):
+                errors.append((tool.name, value, result.returncode, target.exists()))
+    if errors:
+        raise RuntimeError(f"invalid compression options reached the output stage: {errors}")
+
+    run(tools["aether_package"], project, "--out", pack, "--config", "shipping", "--strict",
+        "--compression", "none", "--smoke", cwd=root)
+    run(tools["aether_cook"], project, "--out", cook, "--config", "shipping", "--strict",
+        "--compression", "none", cwd=root)
+    for pak in (pack / "Paks" / "Game.apak", cook / "Game.apak"):
+        listing = run(tools["aether_pak"], "list", pak, cwd=root, capture=True)
+        if not re.search(r"^\s*\d+ +\d+ +none +[0-9a-f]+ +Content/Scenes/Main.ascene$", listing, re.MULTILINE):
+            raise RuntimeError("explicit 'none' compressed the starter's startup scene")
+    for mode in ("auto", "lz4", "zstd", "none"):
+        run(tools["aether_pak"], "create", archive, raw_dir, "--compression", mode, cwd=root)
+        listing = run(tools["aether_pak"], "list", archive, cwd=root, capture=True)
+        actual = r"(?:lz4|zstd)" if mode == "auto" else mode
+        if not re.search(rf"^\s*\d+ +\d+ +{actual} +[0-9a-f]+ +Payload.txt$", listing, re.MULTILINE):
+            raise RuntimeError(f"archive did not honor explicit {mode} compression")
+        run(tools["aether_pak"], "verify", archive, cwd=root)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools_dir", nargs="?", type=Path, help="Directory containing the distributed tools and player")
@@ -136,6 +179,7 @@ def main():
             raise RuntimeError("aether_new did not print shell-ready commands for the packaged player:\n"
                                f"{package_line}\n{launch_line}")
         if args.template == "blank":
+            verify_compression_options(tools, project, root)
             for option, value in (("--smoke-frames", "5"), ("--smoke-timeout", "20")):
                 rejected = subprocess.run(
                     [tools["aether_package"], str(project), "--out", str(packaged), option, value],

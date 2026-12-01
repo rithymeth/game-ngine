@@ -11,6 +11,8 @@
 // only what changed since an earlier archive (name the patch so it sorts
 // after the base, e.g. --pak-name Game_p1); --dlc cooks the --always roots
 // as a DLC, leaving out what --dlc-base already has.
+#include "../pak_compression_cli.h"
+
 #include "aether/cook/cooker.h"
 
 #include <cstdio>
@@ -48,11 +50,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--always" && has_value) {
             options.always_cook.push_back(argv[++i]);
         } else if (arg == "--compression" && has_value) {
-            const std::string c = argv[++i];
-            options.compression = c == "lz4"    ? pak::CompressionPolicy::LZ4
-                                  : c == "zstd" ? pak::CompressionPolicy::Zstd
-                                  : c == "none" ? pak::CompressionPolicy::None
-                                                : pak::CompressionPolicy::Auto;
+            if (!tools::ParsePakCompression("aether_cook", argv[++i], options.compression)) return 2;
         } else if (arg == "--no-imported") {
             options.include_imported = false;
         } else if (arg == "--clusters") {
