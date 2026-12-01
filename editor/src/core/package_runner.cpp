@@ -18,6 +18,8 @@ namespace stdfs = std::filesystem;
 
 namespace {
 
+constexpr int kSmokeFrames = 3;
+
 // The field is an argument list, not a shell. Double quotes group text;
 // backslashes remain literal so Windows paths need no extra escaping.
 bool SplitArgs(const std::string& text, std::vector<std::string>& args) {
@@ -69,6 +71,21 @@ std::deque<std::string> SmokeFailureLog(const stdfs::path& path) {
         diagnostics.push_back(std::move(line));
     }
     return diagnostics;
+}
+
+// Match the command-line packager: a clean exit is not a simulation result.
+bool HasSmokeFrameResult(const stdfs::path& path, int frames) {
+    constexpr std::string_view prefix = "[RESULT] Simulation frames: ";
+    const std::string expected = std::string(prefix) + std::to_string(frames);
+    std::ifstream log(path, std::ios::binary);
+    bool matched = false;
+    for (std::string line; std::getline(log, line);) {
+        if (!line.starts_with(prefix)) continue;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (matched || line != expected) return false;
+        matched = true;
+    }
+    return matched && log.eof() && !log.bad();
 }
 
 // Keep the actual landing in the copyable build log. Old staged players
@@ -150,7 +167,7 @@ bool PackageRunner::StartStagedTest(stdfs::path route) {
         staged = staged_;
         if (route.empty()) {
             stage_ = "Running headless smoke test";
-            log_.push_back({false, stage_ + " (3 frames)"});
+            log_.push_back({false, stage_ + " (" + std::to_string(kSmokeFrames) + " frames)"});
         } else {
             stage_ = "Running Jump Proof";
             log_.push_back({false, stage_ + ": " + route.filename().string()});
@@ -193,7 +210,8 @@ bool PackageRunner::StartStagedTest(stdfs::path route) {
                     args.push_back(route.string());
                 } else {
                     args.push_back("--frames");
-                    args.push_back("3");
+                    args.push_back(std::to_string(kSmokeFrames));
+                    args.push_back("--report");
                 }
                 // Match normal editor Launch: use the key from the staged
                 // package, never the UI's possibly edited field or the log.
@@ -211,7 +229,8 @@ bool PackageRunner::StartStagedTest(stdfs::path route) {
                         if (cancel_.load()) result = Result::Cancelled;
                         else detail = "timed out after 60 seconds";
                     } else if (player.ExitCode() == 0) {
-                        result = Result::Succeeded;
+                        if (proof || HasSmokeFrameResult(child_log, kSmokeFrames)) result = Result::Succeeded;
+                        else detail = "expected exactly " + std::to_string(kSmokeFrames) + " simulation frames in the smoke report";
                     } else {
                         missed = proof && player.ExitCode() == 5;
                         detail = "player exited with code " + std::to_string(player.ExitCode());
@@ -231,7 +250,7 @@ bool PackageRunner::StartStagedTest(stdfs::path route) {
                          missed ? "Jump Proof: target missed" : "Jump Proof could not run: " + detail;
                 stage_ += landing;
             } else {
-                stage_ = result == Result::Succeeded ? "Headless smoke test passed (3 frames)" :
+                stage_ = result == Result::Succeeded ? "Headless smoke test passed (" + std::to_string(kSmokeFrames) + " frames)" :
                          result == Result::Cancelled ? "Headless smoke test cancelled" : "Headless smoke test failed: " + detail;
             }
             log_.push_back({result == Result::Failed, stage_});

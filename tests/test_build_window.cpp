@@ -169,6 +169,42 @@ AETHER_TEST(BuildWindow_SmokeTestsTheStagedPlayerWithoutChangingLaunchArguments)
         CHECK(!entry.path().filename().string().starts_with("aether-editor-smoke-"));
 }
 
+#if !defined(_WIN32)
+AETHER_TEST(BuildWindow_SmokeRejectsAnExitZeroWithoutExactFrameEvidence) {
+    BuildPackageWindow window(FreshProject("EditorSmokeFrameEvidence"));
+    window.player_path = AETHER_TEST_PLAYER_PATH;
+    window.configuration = cook::BuildConfiguration::Shipping;
+    window.strict_validation = true;
+    if (!window.StartPackage()) { CHECK(false); return; }
+    window.WaitForBuild();
+    const auto game = window.StagedGame();
+    if (game.empty()) { CHECK(false); return; }
+
+    for (const char* output : {"", "[RESULT] Simulation frames: 1",
+                               "[RESULT] Simulation frames: 3\n[RESULT] Simulation frames: 3"}) {
+        // A stand-in at the staged executable path exits cleanly regardless
+        // of what it reported. The real packaged player is covered above.
+        std::ofstream stub(game, std::ios::binary | std::ios::trunc);
+        stub << "#!/bin/sh\n"
+                "while [ \"$#\" -gt 0 ]; do\n"
+                "    if [ \"$1\" = --log-file ]; then\n"
+                "        printf '%s\\n' '" << output << "' > \"$2\"\n"
+                "        break\n"
+                "    fi\n"
+                "    shift\n"
+                "done\n"
+                "exit 0\n";
+        stub.close();
+        CHECK(stub.good());
+        if (!window.StartSmoke()) { CHECK(false); return; }
+        window.WaitForBuild();
+        CHECK(window.LastResult() == BuildPackageWindow::Result::Failed);
+        CHECK(window.Stage().find("expected exactly 3 simulation frames") != std::string::npos);
+        CHECK(window.StagedGame() == game);
+    }
+}
+#endif
+
 AETHER_TEST(BuildWindow_RunsJumpProofAgainstTheStagedPlatformer) {
     NewProjectPanel starter;
     starter.template_id = "platformer_2d";
