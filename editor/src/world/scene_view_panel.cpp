@@ -489,14 +489,39 @@ void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bound
         return std::string(text);
     };
     const std::string snap_before = snap_label();
+    const char* gizmo_text = tools_.Mode() == GizmoMode::Move ? "Move" : (tools_.Mode() == GizmoMode::Rotate ? "Rotate" : "Scale");
+    const auto chip_width = [](const char* text, bool caret) {
+        return ImGui::CalcTextSize(text).x + kChipPadding * 2.0f + (caret ? kChipCaret : 0.0f);
+    };
+    // The centre column is narrower than a full viewport. Drop the name, then Show, before the left chips run into
+    // the ones on the right. A wide view still draws every chip.
+    const char* mode_name = kViewModes[static_cast<int>(mode)].name;
+    const char* space_text = tools_.Space() == GizmoSpace::Local ? "Local" : "World";
+    const char* grid_text = show.grid ? "Grid on" : "Grid off";
+    float left_width = chip_width("Viewport 1", false) + kChipGap + chip_width(projection_text, true) + kChipGap +
+                       chip_width(mode_name, true) + kChipGap + chip_width(gizmo_text, true) + kChipGap + chip_width("Show", true);
+    const float right_width = chip_width(grid_text, false) + kChipGap + chip_width(snap_before.c_str(), false) + kChipGap + chip_width(space_text, false);
+    const float room = (end.x - 10.0f) - (origin.x + 10.0f);
+    bool draw_label = true;
+    bool draw_show = true;
+    if (left_width + kChipGap + right_width > room) {
+        left_width -= chip_width("Viewport 1", false) + kChipGap;
+        draw_label = false;
+    }
+    if (left_width + kChipGap + right_width > room) {
+        draw_show = false;
+    }
     f32 chip_x = origin.x + 10.0f;
     const f32 chip_y = origin.y + 10.0f;
-    const PictureChip viewport_label = PlaceChip(chip_x, chip_y, "Viewport 1", io.MousePos, false);
+    PictureChip viewport_label;
+    if (draw_label) viewport_label = PlaceChip(chip_x, chip_y, "Viewport 1", io.MousePos, false);
+    else viewport_label.min = viewport_label.max = ImVec2(origin.x + 10.0f, chip_y);
     const PictureChip projection_chip = PlaceChip(chip_x, chip_y, projection_text, io.MousePos, hovered, true);
-    const PictureChip view_mode_chip = PlaceChip(chip_x, chip_y, kViewModes[static_cast<int>(mode)].name, io.MousePos, hovered, true);
-    const char* gizmo_text = tools_.Mode() == GizmoMode::Move ? "Move" : (tools_.Mode() == GizmoMode::Rotate ? "Rotate" : "Scale");
+    const PictureChip view_mode_chip = PlaceChip(chip_x, chip_y, mode_name, io.MousePos, hovered, true);
     const PictureChip gizmo_chip = PlaceChip(chip_x, chip_y, gizmo_text, io.MousePos, hovered, true);
-    const PictureChip show_chip = PlaceChip(chip_x, chip_y, "Show", io.MousePos, hovered, true);
+    PictureChip show_chip;
+    if (draw_show) show_chip = PlaceChip(chip_x, chip_y, "Show", io.MousePos, hovered, true);
+    else show_chip.min = show_chip.max = ImVec2(chip_x, chip_y);
     f32 chip_right = end.x - 10.0f;
     const PictureChip grid_chip = PlaceChipRight(chip_right, chip_y, show.grid ? "Grid on" : "Grid off", io.MousePos, hovered);
     const PictureChip snap_chip = PlaceChipRight(chip_right, chip_y, snap_before.c_str(), io.MousePos, hovered);
@@ -526,11 +551,17 @@ void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bound
     }
     append(" · %d FPS", static_cast<int>(std::lround(io.Framerate)));
     stats_text_ = stats_text;
-    f32 bottom_left = origin.x + 10.0f;
     const f32 bottom_y = end.y - kChipHeight - 10.0f;
-    const PictureChip selection_chip = PlaceChip(bottom_left, bottom_y, selection_text.c_str(), io.MousePos, false);
     f32 bottom_right = end.x - 10.0f;
     const PictureChip stats_chip = PlaceChipRight(bottom_right, bottom_y, stats_text, io.MousePos, false);
+    f32 bottom_left = origin.x + 10.0f;
+    std::string selection_shown = selection_text;
+    const float selection_room = stats_chip.min.x - kChipGap - bottom_left - kChipPadding * 2.0f;
+    if (selection_room > 24.0f && ImGui::CalcTextSize(selection_shown.c_str()).x > selection_room) {
+        while (selection_shown.size() > 1 && ImGui::CalcTextSize((selection_shown + "...").c_str()).x > selection_room) selection_shown.pop_back();
+        selection_shown += "...";
+    }
+    const PictureChip selection_chip = PlaceChip(bottom_left, bottom_y, selection_shown.c_str(), io.MousePos, false);
 
     if (hovered && !pie && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         if (projection_chip.hovered) camera_.projection = ortho_now ? SceneViewProjection::Perspective : SceneViewProjection::Orthographic;
@@ -747,16 +778,16 @@ void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bound
     }
     // The chips last, above everything the picture holds: the viewport's name and look, the gizmo's space, snapping and
     // the grid, the selection and the counts.
-    DrawChip(draw, viewport_label, "Viewport 1", false);
+    if (viewport_label.max.x > viewport_label.min.x) DrawChip(draw, viewport_label, "Viewport 1", false);
     DrawChip(draw, projection_chip, drawn_projection, true, true);
     DrawChip(draw, view_mode_chip, drawn_mode, true, true);
     if (!pie) { // the look controls and the scene's summary are the editor's, not the game's
         DrawChip(draw, gizmo_chip, gizmo_text, true, true);
-        DrawChip(draw, show_chip, "Show", true, true);
+        if (show_chip.max.x > show_chip.min.x) DrawChip(draw, show_chip, "Show", true, true);
         DrawChip(draw, space_chip, tools_.Space() == GizmoSpace::Local ? "Local" : "World", true);
         DrawChip(draw, snap_chip, snap_label().c_str(), true);
         DrawChip(draw, grid_chip, show.grid ? "Grid on" : "Grid off", true);
-        DrawChip(draw, selection_chip, selection_text.c_str(), false);
+        DrawChip(draw, selection_chip, selection_shown.c_str(), false);
     }
     DrawChip(draw, stats_chip, stats_text, false);
     // The PIE banner, centered along the top: what the viewport is showing, and that Stop will discard the play session's edits.

@@ -209,7 +209,7 @@ shows:
 | Window | Contents |
 |---|---|
 | Workspaces (a strip above the toolbar, not a dock) | World, Script, Blueprint, Animation, AI, Audio, UI, Material, Sequence, Network and Profiler, each an icon and its name, the tool's category color on the icon; the active one is a lit pill with an accent underline. A click opens that workspace's tool in Editor. |
-| Tools | The search box and every tool by category, each row with a category-colored badge, its name and one line saying what it is for (the full sentence is also the hover tooltip). |
+| Tools | The search box and every tool by category, each row one line: a category-colored badge and the name. The sentence saying what it is for is the hover tooltip, so a narrow column does not cut it off. |
 | Editor | The selected tool's name, category and description, a **Pop out** button, and the tool itself. |
 | Debug | Console and Profiler as tabs. |
 

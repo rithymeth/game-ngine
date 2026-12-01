@@ -703,7 +703,9 @@ void ScenePanel::DrawToolbar() {
     ImGui::SameLine();
     char buffer[256];
     std::snprintf(buffer, sizeof(buffer), "%s", path_.c_str());
-    ImGui::SetNextItemWidth(200.0f);
+    // Leave room for the buttons on this same line. A fixed 200 px box pushed them onto a second row.
+    const float path_width = std::clamp(ImGui::GetContentRegionAvail().x - 620.0f, 72.0f, 220.0f);
+    ImGui::SetNextItemWidth(path_width);
     if (ImGui::InputText("##scene_path", buffer, sizeof(buffer))) path_ = buffer;
     ImGui::SetItemTooltip("Scene file, relative to the content folder");
     ImGui::SameLine();
@@ -801,9 +803,10 @@ void ScenePanel::DrawToolbar() {
         if (ImGui::Button("Stop")) document_.Stop();
         ImGui::SetItemTooltip("Stop and discard the edits made while playing");
     }
-    const std::string title = document_.FilePath().empty() ? std::string("(unsaved scene)") : document_.FilePath().filename().string();
-    ImGui::TextDisabled("%s%s%s", title.c_str(), document_.IsDirty() ? " *" : "", state == PlaySession::State::Editing ? "" : "   [playing: edits are discarded on Stop]");
-    if (document_.IsDirty()) ImGui::SetItemTooltip("Unsaved changes");
+    if (state != PlaySession::State::Editing) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("edits are discarded on Stop");
+    }
     if (!status_.empty()) ImGui::TextWrapped("%s", status_.c_str());
     // Undo, redo and save from the keyboard, when no text box has it. The chords come from the command table, so
     // the menu, the palette and this check cannot drift apart.
