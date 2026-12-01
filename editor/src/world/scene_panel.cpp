@@ -701,6 +701,10 @@ void ScenePanel::DrawToolbar() {
     }
     ImGui::SetItemTooltip("Start an empty scene");
     ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Scene");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The scene file, relative to the content folder.");
+    ImGui::SameLine();
     char buffer[256];
     std::snprintf(buffer, sizeof(buffer), "%s", path_.c_str());
     // Leave room for the buttons on this same line. A fixed 200 px box pushed them onto a second row.
@@ -793,7 +797,7 @@ void ScenePanel::DrawToolbar() {
     const PlaySession::State state = document_.PlayState();
     if (state == PlaySession::State::Editing) {
         if (ImGui::Button("Play")) document_.Play();
-        ImGui::SetItemTooltip("Play in the editor; edits made while playing are discarded on Stop");
+        ImGui::SetItemTooltip("Start the game in this view. The camera becomes the game's camera. Stop throws away edits made while playing.");
     } else {
         if (ImGui::Button(state == PlaySession::State::Playing ? "Pause" : "Resume")) {
             if (state == PlaySession::State::Playing) document_.Pause();
@@ -865,12 +869,15 @@ void ScenePanel::DrawCreateItems(Entity parent) {
 void ScenePanel::DrawHierarchyHeader() {
     ImDrawList* draw = ImGui::GetWindowDrawList();
     hierarchy_header_ = HierarchyHeader{};
-    const auto tab = [&](const char* label, HierarchyTab page, ImVec2& min, ImVec2& max) {
+    const auto tab = [&](const char* label, HierarchyTab page, ImVec2& min, ImVec2& max, const char* tip) {
         const ImVec2 text = ImGui::CalcTextSize(label);
         ImGui::InvisibleButton(label, ImVec2(text.x + 16.0f, ImGui::GetFrameHeight()));
         min = ImGui::GetItemRectMin();
         max = ImGui::GetItemRectMax();
-        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("%s", tip);
+        }
         const bool active = hierarchy_tab_ == page;
         if (ImGui::IsItemClicked()) hierarchy_tab_ = page;
         draw->AddText(ImVec2(std::floor((min.x + max.x - text.x) * 0.5f), std::floor((min.y + max.y - text.y) * 0.5f)),
@@ -880,9 +887,9 @@ void ScenePanel::DrawHierarchyHeader() {
                                 ImGui::GetColorU32(ImGuiCol_HeaderActive), 1.0f);
         }
     };
-    tab("Hierarchy", HierarchyTab::Hierarchy, hierarchy_header_.hierarchy_min, hierarchy_header_.hierarchy_max);
+    tab("Hierarchy", HierarchyTab::Hierarchy, hierarchy_header_.hierarchy_min, hierarchy_header_.hierarchy_max, "The objects in this scene.");
     ImGui::SameLine();
-    tab("Place", HierarchyTab::Place, hierarchy_header_.place_min, hierarchy_header_.place_max);
+    tab("Place", HierarchyTab::Place, hierarchy_header_.place_min, hierarchy_header_.place_max, "Add a camera or an empty object.");
 
     // The + and ... glyphs are drawn (the + as two lines, the ... as three dots) so they need no glyph the default font
     // may lack, and they sit at the header's right end as the concept draws them.
@@ -1128,7 +1135,8 @@ void ScenePanel::DrawHierarchy() {
             DrawPlacePanel();
         } else {
             ImGui::SetNextItemWidth(-1.0f);
-            ImGui::InputTextWithHint("##scene_filter", "Filter: name, name:term, type:Transform", &filter_);
+            ImGui::InputTextWithHint("##scene_filter", "Search names", &filter_);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Type a name. name:Door matches a name. type:Transform matches a component.");
             const std::string filter = filter_;
             const HierarchyQuery query = ParseHierarchyQuery(filter);
             if (query.Empty()) {
@@ -1354,7 +1362,9 @@ void ScenePanel::DrawInspector() {
     ImGui::InputTextWithHint("##property_search", "Search properties", &property_search_);
     if (!property_search_.empty()) ImGui::SetItemTooltip("Only properties whose name or component matches are shown");
     if (shown.empty()) {
-        ImGui::TextDisabled("Select an entity in the hierarchy to edit it.");
+        ImGui::Dummy(ImVec2(0.0f, 6.0f));
+        ImGui::TextUnformatted("Nothing selected");
+        ImGui::TextWrapped("Click a name in the list on the left, or click an object in the view. Position, components and other settings show up here.");
         return;
     }
     if (multi_renaming_ && shown.size() < 2) { // the name box went away mid-rename
@@ -1395,12 +1405,15 @@ void ScenePanel::DrawInspector() {
 void ScenePanel::DrawInspectorTabs() {
     ImDrawList* draw = ImGui::GetWindowDrawList();
     inspector_tabs_ = InspectorTabs{};
-    const auto tab = [&](const char* label, InspectorTab page, ImVec2& min, ImVec2& max) {
+    const auto tab = [&](const char* label, InspectorTab page, ImVec2& min, ImVec2& max, const char* tip) {
         const ImVec2 text = ImGui::CalcTextSize(label);
         ImGui::InvisibleButton(label, ImVec2(text.x + 16.0f, ImGui::GetFrameHeight()));
         min = ImGui::GetItemRectMin();
         max = ImGui::GetItemRectMax();
-        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("%s", tip);
+        }
         const bool active = inspector_tab_ == page;
         if (ImGui::IsItemClicked()) inspector_tab_ = page;
         draw->AddText(ImVec2(std::floor((min.x + max.x - text.x) * 0.5f), std::floor((min.y + max.y - text.y) * 0.5f)),
@@ -1410,9 +1423,9 @@ void ScenePanel::DrawInspectorTabs() {
                                 ImGui::GetColorU32(ImGuiCol_HeaderActive), 1.0f);
         }
     };
-    tab("Inspector", InspectorTab::Inspector, inspector_tabs_.inspector_min, inspector_tabs_.inspector_max);
+    tab("Inspector", InspectorTab::Inspector, inspector_tabs_.inspector_min, inspector_tabs_.inspector_max, "Settings for the selected object.");
     ImGui::SameLine();
-    tab("World", InspectorTab::World, inspector_tabs_.world_min, inspector_tabs_.world_max);
+    tab("World", InspectorTab::World, inspector_tabs_.world_min, inspector_tabs_.world_max, "The scene itself: sun, sky and wind.");
     ImGui::SameLine(std::max(ImGui::GetWindowContentRegionMax().x - 18.0f, ImGui::GetCursorPosX() + 8.0f));
     if (DrawMoreGlyph("##inspector_more", inspector_tabs_.more_min, inspector_tabs_.more_max, "Clear the selection, or the property search"))
         ImGui::OpenPopup("##inspector_more_menu");

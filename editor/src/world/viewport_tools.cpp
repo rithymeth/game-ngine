@@ -50,7 +50,7 @@ void ViewportTools::DrawModeIcons() {
         ImGui::SetItemTooltip("%s (%c)", tip, shortcut);
         if (ImGui::IsItemClicked()) mode_ = mode;
     };
-    icon("##gizmo_move", GizmoMode::Move, 'W', "Move", mode_icons_.move_min, mode_icons_.move_max, [&](ImU32 color) {
+    icon("##gizmo_move", GizmoMode::Move, 'W', "Move the selection", mode_icons_.move_min, mode_icons_.move_max, [&](ImU32 color) {
         const ImVec2 c((mode_icons_.move_min.x + mode_icons_.move_max.x) * 0.5f, (mode_icons_.move_min.y + mode_icons_.move_max.y) * 0.5f);
         const f32 arm = size * 0.24f;
         draw->AddLine(ImVec2(c.x - arm, c.y), ImVec2(c.x + arm, c.y), color, 1.5f);
@@ -62,7 +62,7 @@ void ViewportTools::DrawModeIcons() {
         draw->AddTriangleFilled(ImVec2(c.x, c.y + arm + 3.0f), ImVec2(c.x - head, c.y + arm - head), ImVec2(c.x + head, c.y + arm - head), color);
     });
     ImGui::SameLine(0.0f, 2.0f);
-    icon("##gizmo_rotate", GizmoMode::Rotate, 'E', "Rotate", mode_icons_.rotate_min, mode_icons_.rotate_max, [&](ImU32 color) {
+    icon("##gizmo_rotate", GizmoMode::Rotate, 'E', "Rotate the selection", mode_icons_.rotate_min, mode_icons_.rotate_max, [&](ImU32 color) {
         const ImVec2 c((mode_icons_.rotate_min.x + mode_icons_.rotate_max.x) * 0.5f, (mode_icons_.rotate_min.y + mode_icons_.rotate_max.y) * 0.5f);
         const f32 radius = size * 0.26f;
         ImVec2 points[14];
@@ -75,7 +75,7 @@ void ViewportTools::DrawModeIcons() {
         draw->AddTriangleFilled(tip, ImVec2(points[13].x - 1.0f, points[13].y - 4.0f), ImVec2(points[13].x - 1.0f, points[13].y + 2.0f), color);
     });
     ImGui::SameLine(0.0f, 2.0f);
-    icon("##gizmo_scale", GizmoMode::Scale, 'R', "Scale", mode_icons_.scale_min, mode_icons_.scale_max, [&](ImU32 color) {
+    icon("##gizmo_scale", GizmoMode::Scale, 'R', "Scale the selection", mode_icons_.scale_min, mode_icons_.scale_max, [&](ImU32 color) {
         const ImVec2 low(mode_icons_.scale_min.x + 6.0f, mode_icons_.scale_max.y - 6.0f);
         const ImVec2 high(mode_icons_.scale_max.x - 6.0f, mode_icons_.scale_min.y + 6.0f);
         draw->AddLine(low, high, color, 1.5f);
@@ -87,14 +87,16 @@ void ViewportTools::DrawModeIcons() {
 void ViewportTools::DrawSpaceAndSnap() {
     const bool local = space_ == GizmoSpace::Local;
     if (ImGui::Button(local ? "Local" : "World")) space_ = local ? GizmoSpace::World : GizmoSpace::Local;
-    ImGui::SetItemTooltip("Move and Rotate handles follow the %s axes (Q)", local ? "object's own" : "world's");
+    ImGui::SetItemTooltip(local ? "Drag handles follow the object's own axes. Click to use the world's axes (Q)."
+                                : "Drag handles follow the world's axes. Click to use the object's own axes (Q).");
     ImGui::SameLine();
     const bool centre = pivot_ == GizmoPivot::Centre;
     if (ImGui::Button(centre ? "Centre" : "Pivot")) pivot_ = centre ? GizmoPivot::Origin : GizmoPivot::Centre;
-    ImGui::SetItemTooltip("Handles sit at the %s (P)", centre ? "middle of the selection" : "first selected entity's origin");
+    ImGui::SetItemTooltip(centre ? "Handles sit at the middle of the selection. Click to use the first object's origin (P)."
+                                 : "Handles sit on the first selected object's origin. Click to use the middle of the selection (P).");
     ImGui::SameLine();
     ImGui::Checkbox("Snap", &snap_);
-    ImGui::SetItemTooltip("Round a gizmo drag to the step");
+    ImGui::SetItemTooltip("Snap a drag to the step shown beside this box.");
     ImGui::SameLine();
     ImGui::BeginDisabled(!snap_);
     ImGui::SetNextItemWidth(90.0f);

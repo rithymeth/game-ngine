@@ -2264,7 +2264,7 @@ void EditorWorkspace::DrawWorkspaceStrip(const char* backend) {
             else document.Play();
         }
         if (ImGui::IsItemHovered()) {
-            if (editing) ImGui::SetTooltip("Play in the editor; edits made while playing are discarded on Stop");
+            if (editing) ImGui::SetTooltip("Start the game. The camera becomes the game's camera. Stop throws away edits made while playing.");
             else if (state == PlaySession::State::Playing) ImGui::SetTooltip("Pause the game");
             else ImGui::SetTooltip("Resume the game");
         }
@@ -2273,7 +2273,7 @@ void EditorWorkspace::DrawWorkspaceStrip(const char* backend) {
             if (chip("Simulate", IM_COL32(41, 47, 60, 255), IM_COL32(52, 58, 72, 255), IM_COL32(212, 217, 226, 255), true,
                      laid.simulate_min_x, laid.simulate_min_y, laid.simulate_max_x, laid.simulate_max_y))
                 document.Simulate();
-            ImGui::SetItemTooltip("Simulate: run the game while the viewport camera stays yours; edits are discarded on Stop");
+            ImGui::SetItemTooltip("Start the game and leave this camera where you put it. Stop throws away edits made while playing.");
         } else {
             ImGui::SameLine(0.0f, gap);
             const bool can_step = state == PlaySession::State::Paused;
@@ -2380,8 +2380,8 @@ void EditorWorkspace::DrawSelectedTool() {
     }
     const usize sel = impl_->selected;
     if (ImGui::BeginChild("##tool", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
-        if (ImGui::SmallButton("Pop out")) impl_->tools[sel].window_open = true;
-        ImGui::SetItemTooltip("Open the tool in its own window");
+        if (ImGui::SmallButton("Own window")) impl_->tools[sel].window_open = true;
+        ImGui::SetItemTooltip("Move this tool into a window you can place where you want.");
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(impl_->tools[sel].name.c_str());

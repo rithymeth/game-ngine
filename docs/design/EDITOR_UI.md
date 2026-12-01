@@ -458,7 +458,9 @@ asset editor is focused once those documents adopt the contract in Stage 6.
   Along the top right: the gizmo's space (Local/World), the snap step for
   the current tool ("Snap 1 m", "Snap 15 deg", "Snap 0.1", "Snap off") and
   the grid ("Grid on"/"Grid off"). Along the bottom left, the selection
-  ("BP_Player · Selected", or "Nothing selected"); along the bottom right,
+  ("BP_Player · Selected", or "Nothing selected"). With nothing selected the
+  picture also says how to start: click an object or its name, right-drag to
+  look, WASD to fly. Along the bottom right,
   the scene's counts ("24 entities · 88 draw calls · 123456 triangles ·
   GPU 2.4 ms · 120 FPS"),
   where the draw count, the triangle count and the GPU time appear only
