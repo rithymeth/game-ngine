@@ -1,4 +1,5 @@
 #include "aether/player/scene_renderer.h"
+#include "subtitle_hud.h"
 
 #include "aether/player/graph_material.h"
 #include "aether/renderer/material_codegen.h"
@@ -2030,13 +2031,7 @@ struct SceneRenderer::Impl {
     // translated and empty when the setting hides subtitles), low and centred.
     void AddSubtitle(const Game& game, ui::DrawList& list, f32 width, f32 height) {
         const std::string& line = game.Subtitle();
-        if (line.empty()) return;
-        const f32 box = std::min(720.0f, width - 48.0f);
-        const f32 x = (width - box) * 0.5f, y = height * 0.88f;
-        list.AddQuad({x, y, box, 54}, {0.0f, 0.0f, 0.0f, 0.72f});
-        const std::string& speaker = game.SubtitleSpeaker();
-        if (!speaker.empty()) list.AddText(*hud_font, speaker, 12, {x + 16, y + 6, box - 32, 18}, {0.18f, 0.82f, 0.95f, 1.0f});
-        list.AddText(*hud_font, line, 17, {x + 16, y + (speaker.empty() ? 16.0f : 24.0f), box - 32, 23}, {1.0f, 1.0f, 1.0f, 1.0f});
+        DrawSubtitle(list, *hud_font, line, game.SubtitleSpeaker(), width, height);
     }
 
     // Draws a UI draw list (quads in pixels, each clipped) with the HUD pipeline.
