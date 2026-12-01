@@ -49,6 +49,7 @@ class EditorDocument;
 class NotificationService;
 class FileDialog;
 class SceneViewPanel;
+class CodeDocument;
 class TilemapEditDocument;
 struct EditorSettings;
 
@@ -139,6 +140,8 @@ public:
     BuildPackageWindow* PackageWindow();
     // The Tilemap tool's document, for a host's file actions and for tests.
     TilemapEditDocument& Tilemap();
+    // The Luau editor's text. A sample until a script is opened, so it has no file to save.
+    CodeDocument& Script();
     // The Scene View's camera, tools and view mode, for a host that gives it a rendered picture (the shell's Vulkan shading).
     SceneViewPanel& SceneView();
     // The document the shell's quit prompt asks about (Stage 0 of docs/design/EDITOR_PARITY_AUDIT.md): name, dirty
