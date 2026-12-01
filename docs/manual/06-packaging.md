@@ -62,7 +62,8 @@ parallel builds do not share smoke state. What `verify-package` checked is
 still what is there. `--smoke-frames <n>` runs longer than the default three.
 If the packaged player does not exit within 60 seconds, the smoke check stops
 it and fails the command without deleting the package. Use
-`--smoke-timeout <seconds>` to change that limit.
+`--smoke-timeout <seconds>` to change that limit. Both options require
+`--smoke`; without it the command fails before writing a package.
 With `--key`, the smoke player receives the same key for that launch. You do
 not need to set `AETHER_PAK_KEY` yourself for the smoke test.
 

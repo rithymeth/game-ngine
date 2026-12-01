@@ -163,6 +163,7 @@ int main(int argc, char** argv) {
     options.cook.project_file = argv[1];
     bool verbose = false;
     bool smoke = false;
+    std::string_view smoke_option;
     int smoke_frames = 3;
     int smoke_timeout = 60;
 
@@ -202,11 +203,18 @@ int main(int argc, char** argv) {
             smoke = true;
         } else if (arg == "--smoke-frames" && has_value) {
             if (!ParsePositiveInt(argv[++i], smoke_frames)) return Usage();
+            smoke_option = "--smoke-frames";
         } else if (arg == "--smoke-timeout" && has_value) {
             if (!ParsePositiveInt(argv[++i], smoke_timeout)) return Usage();
+            smoke_option = "--smoke-timeout";
         } else {
             return Usage();
         }
+    }
+    if (!smoke && !smoke_option.empty()) {
+        std::fprintf(stderr, "aether_package: %.*s requires --smoke\n",
+                     static_cast<int>(smoke_option.size()), smoke_option.data());
+        return 2;
     }
     if (options.output_dir.empty()) return Usage();
 

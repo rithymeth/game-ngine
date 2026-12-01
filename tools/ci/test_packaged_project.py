@@ -135,6 +135,16 @@ def main():
         if not matching:
             raise RuntimeError("aether_new did not print shell-ready commands for the packaged player:\n"
                                f"{package_line}\n{launch_line}")
+        if args.template == "blank":
+            for option, value in (("--smoke-frames", "5"), ("--smoke-timeout", "20")):
+                rejected = subprocess.run(
+                    [tools["aether_package"], str(project), "--out", str(packaged), option, value],
+                    cwd=root, capture_output=True, text=True, timeout=30)
+                if rejected.returncode != 2 or f"{option} requires --smoke" not in rejected.stderr:
+                    raise RuntimeError(f"{option} did not reject an unchecked package:\n"
+                                       f"{rejected.stdout}{rejected.stderr}")
+                if packaged.exists():
+                    raise RuntimeError("invalid smoke arguments created a package")
         run(tools["aether_loc"], project, "--check", cwd=root)
         if args.editor_runner:
             editor_env = dict(os.environ, AETHER_USER_DIR=str(root / "Editor Player Data"))
@@ -152,8 +162,11 @@ def main():
         (occupied_slot / "untouched").write_text("another smoke run", encoding="utf-8")
         package_env = dict(os.environ, TEMP=str(package_temp), TMP=str(package_temp), TMPDIR=str(package_temp))
         release_config = ["--config", "shipping", "--strict"] if args.headless_build_tools else ["--config", "development"]
+        smoke_options = ["--smoke-frames", "5", "--smoke-timeout", "20"] if args.template == "blank" else []
         package_output = run(tools["aether_package"], project.relative_to(root), "--out", packaged.relative_to(root),
-                             *release_config, "--smoke", cwd=root, env=package_env, capture=True)
+                             *release_config, *smoke_options, "--smoke", cwd=root, env=package_env, capture=True)
+        if args.template == "blank" and "smoke test: the packaged game ran 5 frame(s)" not in package_output:
+            raise RuntimeError("the packager did not run the requested five smoke frames")
         if args.template in MODELS and "Skipping unknown" in package_output:
             raise RuntimeError("the valid 3D template generated misleading preflight component warnings")
         if (not sentinel.is_file() or not (occupied_slot / "untouched").is_file()
