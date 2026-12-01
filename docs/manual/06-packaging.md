@@ -192,8 +192,9 @@ try {
 ```
 
 This offscreen Vulkan test reads a cooked frame and checks for tile, hero, and
-background pixels. It fails when Vulkan is unavailable in required mode;
-a headless skip is not graphical evidence. It does not replace the window check.
+background pixels. With no usable Vulkan device, it reports a skip unless
+pixels are required. `AETHER_TEST_REQUIRE_RUN=1` also rejects a skipped test.
+A headless skip is not graphical evidence and does not replace the window check.
 
 For the Shipping HUD atlas-growth, hit-bounds, font-fallback, and live
 localized-art checks, a build without Vulkan or D3D12 now reports `[SKIP]`,
