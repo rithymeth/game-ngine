@@ -825,9 +825,17 @@ void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bound
         ImGui::Checkbox("Collision", &show.collision);
         ImGui::EndPopup();
     }
-    if (show.helpers && !pie) {
-        draw->AddText(ImVec2(origin.x + 10.0f, bottom_y - ImGui::GetTextLineHeight() - 4.0f), Color(128, 135, 148),
-                      "right-drag: look + WASD/QE: fly   middle-drag / shift+drag: pan   wheel: zoom (speed flying)   click: select   F: focus   1-9 / Ctrl+1-9: bookmarks");
+    // One short line, and only while the pointer is in the view. The long form used to run across the grid and
+    // get cut off at the panel edge.
+    if (show.helpers && !pie && hovered) {
+        const char* hint = "Right-drag look  ·  WASD fly  ·  Wheel zoom  ·  Click select";
+        const float max_width = std::max(40.0f, end.x - origin.x - 20.0f);
+        std::string shown(hint);
+        if (ImGui::CalcTextSize(hint).x > max_width) {
+            while (shown.size() > 1 && ImGui::CalcTextSize((shown + "...").c_str()).x > max_width) shown.pop_back();
+            shown += "...";
+        }
+        draw->AddText(ImVec2(origin.x + 10.0f, bottom_y - ImGui::GetTextLineHeight() - 4.0f), Color(168, 176, 190), shown.c_str());
     }
     draw->PopClipRect();
 }

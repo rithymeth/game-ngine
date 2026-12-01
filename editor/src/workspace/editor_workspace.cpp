@@ -39,6 +39,7 @@
 #include "sprite2d/tilemap_panel.h"
 #include "sprite2d/sprite_atlas_panel.h"
 #include "ui/code_editor.h"
+#include "ui/staged_asset_write.h"
 #include "uidesign/ui_designer.h"
 #include "vfx/vfx_editor.h"
 #include "world/procedural_panel.h"
@@ -477,6 +478,16 @@ struct EditorWorkspace::Impl {
     bool HasUnsavedTilemap() const {
         return tilemap_doc && !tilemap_doc->TilemapFile().empty() && tilemap_doc->dirty();
     }
+    // One row of the quit prompt. `commit` writes that document; false leaves it dirty and fills `error`.
+    struct QuitChoice {
+        std::string kind;
+        std::string label;
+        bool save = true;
+        std::function<bool(std::string*)> commit;
+    };
+    std::vector<QuitChoice> FindUnsaved() const;
+    std::vector<QuitChoice> quit_choices;
+    std::filesystem::path script_file; // the .luau open in the script editor; empty for the sample
     std::string quit_error;
     bool quit_prompt = false;
     bool quit_prompt_opened = false; // OpenPopup once, not every frame while the modal is up
@@ -1456,9 +1467,12 @@ struct EditorWorkspace::Impl {
             return fail(scene_panel->Status().empty() ? "The scene could not be opened." : scene_panel->Status());
         }
         if (ext == ".luau") {
+            if (script_doc != nullptr && script_doc->Dirty())
+                return fail("The script has unsaved changes; save it before opening " + relative + ".");
             std::string text;
             if (!fs::ReadFileText(file.string(), text)) return fail("Couldn't read " + relative + ".");
             script_doc->SetText(text);
+            script_file = file;
             ShowTool("Luau Script");
             return true;
         }
@@ -2278,6 +2292,30 @@ void EditorWorkspace::DrawWorkspaceStrip(const char* backend) {
     }
 }
 
+namespace {
+
+// Cuts `text` on a code-point boundary so it fits `max_width`, ending in "..." when it had to.
+std::string Ellipsize(const char* text, float max_width) {
+    if (text == nullptr || text[0] == '\0' || max_width <= 0.0f) return {};
+    if (ImGui::CalcTextSize(text).x <= max_width) return text;
+    const char* ellipsis = "...";
+    const float ellipsis_width = ImGui::CalcTextSize(ellipsis).x;
+    std::string cut;
+    const char* cursor = text;
+    while (*cursor != '\0') {
+        const char* next = cursor + 1;
+        while ((static_cast<unsigned char>(*next) & 0xC0) == 0x80) ++next;
+        std::string trial = cut;
+        trial.append(cursor, next);
+        if (ImGui::CalcTextSize(trial.c_str()).x + ellipsis_width > max_width) break;
+        cut = std::move(trial);
+        cursor = next;
+    }
+    return cut.empty() ? std::string(ellipsis) : cut + ellipsis;
+}
+
+} // namespace
+
 void EditorWorkspace::DrawToolList(f32 width) {
     const std::string count = std::to_string(impl_->tools.size()) + " tools";
     ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(count.c_str()).x - 12.0f, 80.0f));
@@ -2321,11 +2359,12 @@ void EditorWorkspace::DrawToolList(f32 width) {
             draw->AddText(ImVec2(badge_at.x + (badge - glyph_size.x) * 0.5f, badge_at.y + (badge - glyph_size.y) * 0.5f),
                           IM_COL32(20, 20, 24, 255), glyph);
             const f32 text_x = badge_at.x + badge + 6.0f;
-            draw->AddText(ImVec2(text_x, row_min.y + 2.0f), ImGui::GetColorU32(ImGuiCol_Text), t.name.c_str());
-            draw->PushClipRect(ImVec2(text_x, row_min.y), ImVec2(row_max.x - 4.0f, row_max.y), true);
+            const float text_width = std::max(row_max.x - text_x - 8.0f, 24.0f);
+            const std::string name = Ellipsize(t.name.c_str(), text_width);
+            const std::string about = Ellipsize(t.description.c_str(), text_width);
+            draw->AddText(ImVec2(text_x, row_min.y + 2.0f), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
             draw->AddText(ImVec2(text_x, row_min.y + 2.0f + ImGui::GetTextLineHeight()), ImGui::GetColorU32(ImGuiCol_TextDisabled),
-                          t.description.c_str());
-            draw->PopClipRect();
+                          about.c_str());
             ImGui::PopID();
         }
         if (visible_tools == 0) ImGui::TextDisabled("No tools match this search.");
@@ -2343,13 +2382,15 @@ void EditorWorkspace::DrawSelectedTool() {
         if (ImGui::SmallButton("Pop out")) impl_->tools[sel].window_open = true;
         ImGui::SetItemTooltip("Open the tool in its own window");
         ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(impl_->tools[sel].name.c_str());
-        ImGui::SameLine();
-        ImGui::TextDisabled("(%s)", impl_->tools[sel].category.c_str());
-        if (!impl_->tools[sel].description.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("%s", impl_->tools[sel].description.c_str());
-            ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered() && !impl_->tools[sel].description.empty())
+            ImGui::SetTooltip("%s", impl_->tools[sel].description.c_str());
+        // "Scene" in the Scene category would otherwise read as "Scene Scene".
+        if (impl_->tools[sel].category != impl_->tools[sel].name) {
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", impl_->tools[sel].category.c_str());
         }
         ImGui::Separator();
         // A popped-out tool draws in its own window, not twice.
@@ -2448,7 +2489,7 @@ void EditorWorkspace::DrawMainToolbar() {
     ImGui::SameLine();
     ImGui::TextDisabled("|");
     ImGui::SameLine();
-    if (command_button("project.build", "Build and Package")) impl_->commands.Run("project.build");
+    if (command_button("project.build", "Build")) impl_->commands.Run("project.build");
     ImGui::SameLine();
     if (command_button("view.preferences", "Settings")) impl_->commands.Run("view.preferences");
 
@@ -2897,9 +2938,78 @@ EditorSettings& EditorWorkspace::Settings() { return impl_->editor_settings; }
 
 bool EditorWorkspace::SaveSettings() { return impl_->editor_settings.Save(EditorSettings::DefaultFile()); }
 
-bool EditorWorkspace::HasUnsavedChanges() const {
-    return (impl_->scene_panel != nullptr && ActiveDocument().IsDirty()) || impl_->HasUnsavedTilemap();
+std::vector<EditorWorkspace::Impl::QuitChoice> EditorWorkspace::Impl::FindUnsaved() const {
+    std::vector<QuitChoice> choices;
+    Impl* self = const_cast<Impl*>(this);
+    const auto add = [&](const char* kind, std::string label, std::function<bool(std::string*)> commit) {
+        choices.push_back(QuitChoice{kind, std::move(label), true, std::move(commit)});
+    };
+    if (scene_panel != nullptr) {
+        for (std::size_t i = 0; i < document_tabs.Count(); ++i) {
+            EditorDocument* document = &document_tabs.At(i);
+            if (!document->IsDirty()) continue;
+            const std::string label = document->FilePath().empty() ? std::string("Untitled") : document->DisplayName();
+            const bool scene = document == &scene_panel->Document();
+            add(document->Kind(), label, [self, document, scene](std::string* error) {
+                if (scene) {
+                    if (self->scene_panel->SaveScene()) return true;
+                    if (error != nullptr)
+                        *error = self->scene_panel->Status().empty() ? std::string("The scene could not be saved.")
+                                                                    : self->scene_panel->Status();
+                    self->NotifySaveFailure();
+                    return false;
+                }
+                return document->Save({}, error);
+            });
+        }
+    }
+    if (HasUnsavedTilemap()) {
+        add("tilemap", tilemap_doc->TilemapFile().filename().string(), [doc = tilemap_doc.get()](std::string* error) {
+            return doc->Save(error);
+        });
+    }
+    const auto file_doc = [&](const char* kind, auto& doc) {
+        if (!doc || !doc->Dirty() || doc->Path().empty()) return;
+        add(kind, doc->Path().filename().string(), [raw = doc.get()](std::string* error) { return raw->Save(error); });
+    };
+    file_doc("blueprint", blueprint_doc);
+    file_doc("material", material_doc);
+    file_doc("particle system", particle_doc);
+    file_doc("animation", anim_doc);
+    file_doc("blend space", blend_doc);
+    file_doc("sound cue", cue_doc);
+    file_doc("UI layout", ui_doc);
+    file_doc("behavior tree", bt_doc);
+    file_doc("terrain", terrain_doc);
+    file_doc("foliage", foliage_doc);
+    file_doc("sequence", sequence_doc);
+    if (loc_doc && loc_doc->Dirty() && loc_doc->IsOpen()) {
+        add("string table", loc_doc->File().filename().string(), [doc = loc_doc.get()](std::string* error) {
+            if (doc->Save()) return true;
+            if (error != nullptr)
+                *error = doc->Errors().empty() ? std::string("The string table could not be saved.") : doc->Errors().front();
+            return false;
+        });
+    }
+    if (script_doc && script_doc->Dirty() && !script_file.empty()) {
+        add("script", script_file.filename().string(), [self](std::string* error) {
+            if (!WriteStagedAsset(self->script_file, self->script_doc->Text())) {
+                if (error != nullptr) *error = "Can't write " + self->script_file.string() + ".";
+                return false;
+            }
+            self->script_doc->MarkSaved();
+            return true;
+        });
+    }
+    if (project_settings && project_settings->Dirty() && !project_file.empty()) {
+        add("project settings", project_file.filename().string(), [self](std::string* error) {
+            return self->project_settings->Save(error);
+        });
+    }
+    return choices;
 }
+
+bool EditorWorkspace::HasUnsavedChanges() const { return !impl_->FindUnsaved().empty(); }
 
 bool EditorWorkspace::HasRecoverableAutosave() const {
     return impl_->autosaves.Find(impl_->project_file).IsValid();
@@ -2948,7 +3058,8 @@ void EditorWorkspace::OfferRecovery() {
 }
 
 void EditorWorkspace::RequestQuit() {
-    if (!HasUnsavedChanges()) {
+    impl_->quit_choices = impl_->FindUnsaved();
+    if (impl_->quit_choices.empty()) {
         if (on_quit_confirmed) on_quit_confirmed();
         return;
     }
@@ -2958,17 +3069,31 @@ void EditorWorkspace::RequestQuit() {
 
 bool EditorWorkspace::QuitPromptOpen() const { return impl_->quit_prompt; }
 
+std::size_t EditorWorkspace::QuitUnsavedCount() const { return impl_->quit_choices.size(); }
+
+EditorWorkspace::QuitUnsavedItem EditorWorkspace::QuitUnsavedAt(std::size_t index) const {
+    const Impl::QuitChoice& choice = impl_->quit_choices.at(index);
+    return {choice.kind, choice.label, choice.save};
+}
+
+void EditorWorkspace::SetQuitUnsaved(std::size_t index, bool save) { impl_->quit_choices.at(index).save = save; }
+
 bool EditorWorkspace::SaveAndQuit() {
     impl_->quit_error.clear();
-    if (impl_->HasUnsavedTilemap() && !impl_->tilemap_doc->Save(&impl_->quit_error)) return false;
-    if (impl_->scene_panel != nullptr && ActiveDocument().IsDirty() && !impl_->scene_panel->SaveScene()) {
-        impl_->NotifySaveFailure();
-        return false;
+    if (impl_->quit_choices.empty()) impl_->quit_choices = impl_->FindUnsaved();
+    for (Impl::QuitChoice& choice : impl_->quit_choices) {
+        if (!choice.save) continue;
+        std::string error;
+        if (!choice.commit(&error)) {
+            impl_->quit_error = error.empty() ? "Couldn't save " + choice.label + "." : error;
+            return false;
+        }
     }
     impl_->autosaves.Clear(impl_->project_file); // a normal quit leaves nothing to recover
     impl_->autosave_dirty_seen = false;
     impl_->autosave_elapsed = 0.0f;
     impl_->quit_prompt = false;
+    impl_->quit_choices.clear();
     if (on_quit_confirmed) on_quit_confirmed();
     return true;
 }
@@ -3025,18 +3150,17 @@ void EditorWorkspace::DrawDataSafetyWindows() {
             impl.quit_prompt_opened = true;
         }
         if (ImGui::BeginPopupModal("Quit Aether Editor?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            if (impl.scene_panel != nullptr && ActiveDocument().IsDirty()) {
-                const EditorDocument& document = ActiveDocument();
-                ImGui::Text("The open %s has changes that are not saved.", document.Kind());
-                ImGui::TextDisabled("%s", document.FilePath().empty()
-                    ? "an untitled document"
-                    : document.DisplayName().c_str());
-                if (!impl.scene_panel->Status().empty()) ImGui::TextWrapped("%s", impl.scene_panel->Status().c_str());
+            ImGui::TextUnformatted("Checked documents are saved. The others keep their files as they are.");
+            for (std::size_t i = 0; i < impl.quit_choices.size(); ++i) {
+                Impl::QuitChoice& choice = impl.quit_choices[i];
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::Checkbox(choice.label.c_str(), &choice.save);
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", choice.kind.c_str());
+                ImGui::PopID();
             }
-            if (impl.HasUnsavedTilemap()) {
-                const auto name = impl.tilemap_doc->TilemapFile().filename().string();
-                ImGui::TextWrapped("The tilemap %s has unsaved changes.", name.c_str());
-            }
+            if (impl.scene_panel != nullptr && !impl.scene_panel->Status().empty())
+                ImGui::TextWrapped("%s", impl.scene_panel->Status().c_str());
             if (!impl.quit_error.empty()) ImGui::TextWrapped("%s", impl.quit_error.c_str());
             ImGui::Separator();
             if (ImGui::Button("Save and quit")) {

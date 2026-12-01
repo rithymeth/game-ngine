@@ -10,6 +10,7 @@
 #include "sprite2d/tilemap_document.h"
 #include "sprite2d/tilemap_panel.h"
 #include "workspace/editor_workspace.h"
+#include "world/scene_panel.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -1936,6 +1937,45 @@ AETHER_TEST(TilemapEditor_EditorQuitProtectsUnsavedProjectMap) {
     CHECK(ws.SaveAndQuit() && !ws.QuitPromptOpen() && quits == 1 && !doc.dirty());
     TilemapData saved;
     CHECK(LoadTilemap(doc.TilemapFile(), saved, &error) && saved.Get(0, 20, 1) == AutotileCell(0));
+}
+
+AETHER_TEST(TilemapEditor_QuitCanLeaveOneDocumentUnsaved) {
+    NewProjectPanel starter;
+    starter.location = (std::filesystem::temp_directory_path() / "aether_tilemap_quit_choice").string();
+    starter.name = "TilemapQuitChoice";
+    starter.template_id = "platformer_2d";
+    std::string error;
+    if (!starter.Create(&error)) { CHECK(false); return; }
+    EditorWorkspace ws(starter.Created());
+    int quits = 0;
+    ws.on_quit_confirmed = [&] { ++quits; };
+    if (!ws.OpenAsset("Tiles/Level1.atilemap", &error)) { CHECK(false); return; }
+    auto& doc = ws.Tilemap();
+    TilemapData before;
+    CHECK(LoadTilemap(doc.TilemapFile(), before, &error));
+    doc.brush = AutotileCell(0);
+    doc.BeginStroke();
+    doc.Apply(20, 1);
+    ws.Scene().Document().CreateEntity("also unsaved");
+    ws.RequestQuit();
+    CHECK(ws.QuitPromptOpen() && quits == 0);
+    bool saw_map = false, saw_scene = false;
+    for (std::size_t i = 0; i < ws.QuitUnsavedCount(); ++i) {
+        const auto item = ws.QuitUnsavedAt(i);
+        CHECK(item.save);
+        if (item.kind == "tilemap") {
+            saw_map = true;
+            ws.SetQuitUnsaved(i, false);
+        }
+        if (item.kind == "scene") saw_scene = true;
+    }
+    CHECK(saw_map && saw_scene && ws.QuitUnsavedCount() == 2);
+    // The scene has no file yet; leave it unchecked so the quit only has to skip the map.
+    for (std::size_t i = 0; i < ws.QuitUnsavedCount(); ++i)
+        if (ws.QuitUnsavedAt(i).kind == "scene") ws.SetQuitUnsaved(i, false);
+    CHECK(ws.SaveAndQuit() && quits == 1 && doc.dirty() && ws.Scene().Document().IsDirty());
+    TilemapData after;
+    CHECK(LoadTilemap(doc.TilemapFile(), after, &error) && after.Get(0, 20, 1) == before.Get(0, 20, 1));
 }
 
 AETHER_TEST(TilemapEditor_ProjectSwitchProtectsAndClearsOldMap) {

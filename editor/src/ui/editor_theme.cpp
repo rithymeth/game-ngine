@@ -32,43 +32,45 @@ std::filesystem::path FindFont() {
 
 bool ApplyEditorTheme(float font_size, const std::filesystem::path& font_file) {
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowPadding = ImVec2(10, 10);
-    s.FramePadding = ImVec2(8, 5);
+    // Tight enough that a toolbar row stays one line, with rounding small enough that docked panels
+    // read as one surface instead of a stack of cards.
+    s.WindowPadding = ImVec2(10, 8);
+    s.FramePadding = ImVec2(8, 4);
     s.ItemSpacing = ImVec2(8, 6);
     s.ItemInnerSpacing = ImVec2(6, 4);
-    s.IndentSpacing = 18.0f;
-    s.ScrollbarSize = 13.0f;
+    s.IndentSpacing = 16.0f;
+    s.ScrollbarSize = 12.0f;
     s.GrabMinSize = 10.0f;
     s.WindowBorderSize = 1.0f;
     s.FrameBorderSize = 0.0f;
     s.PopupBorderSize = 1.0f;
-    s.WindowRounding = 6.0f;
-    s.ChildRounding = 5.0f;
-    s.FrameRounding = 4.0f;
-    s.PopupRounding = 6.0f;
-    s.ScrollbarRounding = 8.0f;
-    s.GrabRounding = 4.0f;
-    s.TabRounding = 4.0f;
+    s.WindowRounding = 3.0f;
+    s.ChildRounding = 3.0f;
+    s.FrameRounding = 3.0f;
+    s.PopupRounding = 4.0f;
+    s.ScrollbarRounding = 6.0f;
+    s.GrabRounding = 3.0f;
+    s.TabRounding = 3.0f;
     s.WindowTitleAlign = ImVec2(0.0f, 0.5f);
 
     const ImVec4 accent = Rgb(66, 150, 250);
     const ImVec4 accent_hover = Rgb(96, 170, 255);
     const ImVec4 accent_dim = Rgb(40, 92, 160);
     ImVec4* c = s.Colors;
-    c[ImGuiCol_Text] = Rgb(226, 230, 236);
-    c[ImGuiCol_TextDisabled] = Rgb(128, 135, 148);
-    c[ImGuiCol_WindowBg] = Rgb(27, 29, 34);
-    c[ImGuiCol_ChildBg] = Rgb(31, 33, 39);
-    c[ImGuiCol_PopupBg] = Rgb(34, 37, 44, 0.98f);
-    c[ImGuiCol_Border] = Rgb(52, 56, 66);
+    c[ImGuiCol_Text] = Rgb(232, 235, 240);
+    c[ImGuiCol_TextDisabled] = Rgb(140, 148, 162);
+    c[ImGuiCol_WindowBg] = Rgb(24, 26, 31);
+    c[ImGuiCol_ChildBg] = Rgb(24, 26, 31);
+    c[ImGuiCol_PopupBg] = Rgb(32, 35, 42, 0.98f);
+    c[ImGuiCol_Border] = Rgb(58, 64, 76);
     c[ImGuiCol_BorderShadow] = Rgb(0, 0, 0, 0.0f);
     c[ImGuiCol_FrameBg] = Rgb(40, 43, 51);
     c[ImGuiCol_FrameBgHovered] = Rgb(50, 55, 66);
     c[ImGuiCol_FrameBgActive] = Rgb(58, 66, 80);
-    c[ImGuiCol_TitleBg] = Rgb(22, 24, 28);
-    c[ImGuiCol_TitleBgActive] = Rgb(30, 34, 42);
-    c[ImGuiCol_TitleBgCollapsed] = Rgb(22, 24, 28);
-    c[ImGuiCol_MenuBarBg] = Rgb(22, 24, 28);
+    c[ImGuiCol_TitleBg] = Rgb(18, 20, 24);
+    c[ImGuiCol_TitleBgActive] = Rgb(28, 32, 40);
+    c[ImGuiCol_TitleBgCollapsed] = Rgb(18, 20, 24);
+    c[ImGuiCol_MenuBarBg] = Rgb(16, 18, 22);
     c[ImGuiCol_ScrollbarBg] = Rgb(27, 29, 34, 0.0f);
     c[ImGuiCol_ScrollbarGrab] = Rgb(70, 76, 90);
     c[ImGuiCol_ScrollbarGrabHovered] = Rgb(90, 98, 114);
