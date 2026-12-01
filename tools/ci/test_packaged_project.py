@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -116,6 +117,28 @@ def verify_compression_options(tools, project, root):
         run(tools["aether_pak"], "verify", archive, cwd=root)
 
 
+def verify_offscreen_pixels(path):
+    data = path.read_bytes()
+    width, height = 320, 180
+    if (len(data) != 54 + width * height * 4 or data[:2] != b"BM"
+            or struct.unpack_from("<I", data, 10) != (54,)
+            or struct.unpack_from("<IiiHHI", data, 14) != (40, width, -height, 1, 32, 0)):
+        raise RuntimeError("packaged player did not produce the expected 320x180 BGRA capture")
+    tiles = hero = dark = 0
+    for blue, green, red, _ in struct.iter_unpack("BBBB", data[54:]):
+        low, high = min(blue, green, red), max(blue, green, red)
+        if low > 110 and high - low < 40:
+            tiles += 1
+        elif high > 140 and high - low > 60:
+            hero += 1
+        elif high < 50:
+            dark += 1
+    total = width * height
+    if not (tiles > total / 20 and hero > 20 and dark > total / 3):
+        raise RuntimeError(f"packaged platformer capture lacked its scene: {tiles} tile, {hero} hero, {dark} dark pixels")
+    print(f"Offscreen Shipping capture: {tiles} tile, {hero} hero, {dark} dark pixels of {total}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools_dir", nargs="?", type=Path, help="Directory containing the distributed tools and player")
@@ -125,7 +148,11 @@ def main():
     parser.add_argument("--editor-runner", type=Path, help="Also exercise the editor's packaging command layer")
     parser.add_argument("--jump-envelope", action="store_true",
                         help="Also verify the Jump Envelope experiment on the two packaged 2D builds")
+    parser.add_argument("--offscreen-pixels", action="store_true",
+                        help="Require Vulkan pixel evidence from the relocated Shipping 2D package")
     args = parser.parse_args()
+    if args.offscreen_pixels and (args.template != "platformer_2d" or not args.headless_build_tools):
+        parser.error("--offscreen-pixels requires --template platformer_2d and --headless-build-tools")
     if args.jump_envelope and args.template != "platformer_2d":
         parser.error("--jump-envelope requires --template platformer_2d")
     if args.jump_envelope and not (Path(__file__).resolve().parents[1] / "jump_envelope.py").is_file():
@@ -436,6 +463,22 @@ def main():
                     or direction * (float(moved_position[axis + 1]) - float(idle_position[axis + 1])) <= .1):
                 raise RuntimeError(f"the packaged {args.template} did not respond to {key} input")
 
+
+        if args.offscreen_pixels:
+            shot = root / "Packaged Offscreen.bmp"
+            env = os.environ.copy()
+            env.pop("DISPLAY", None)
+            env.pop("WAYLAND_DISPLAY", None)
+            env.pop("AETHER_PLAYER_HEADLESS", None)
+            for invalid in (["--frames", "12"], ["--screenshot", shot],
+                            ["--frames", "12", "--screenshot", shot, "--headless"]):
+                rejected = subprocess.run([game, "--offscreen", *invalid], cwd=empty_cwd,
+                                          env=env, capture_output=True, text=True, timeout=10)
+                if rejected.returncode != 2 or "--offscreen requires --frames and --screenshot" not in rejected.stderr or shot.exists():
+                    raise RuntimeError(f"packaged player accepted invalid offscreen options {invalid!r}: {rejected.stderr}")
+            run(game, "--offscreen", "--frames", "12", "--size", "320x180", "--screenshot", shot,
+                "--user-dir", root / "Offscreen Player Data", cwd=empty_cwd, env=env)
+            verify_offscreen_pixels(shot)
 
         if args.template == "platformer_2d":
             route = root / "Jump Proof route.json"
