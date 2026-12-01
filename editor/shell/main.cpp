@@ -229,7 +229,7 @@ void DrawEditor(EditorWorkspace& workspace, LayoutState& layouts, const char* ba
     // The status bar's platform segment is the host's to name ("Windows · Vulkan").
     if (backend_label != nullptr) workspace.SetBackendLabel(backend_label);
     if (ImGui::BeginMainMenuBar()) {
-        ImGui::TextColored(ImVec4(0.36f, 0.62f, 1.0f, 1.0f), "AETHER"); // the concept's mark at the bar's left
+        ImGui::TextColored(ImVec4(0.42f, 0.66f, 0.98f, 1.0f), "AETHER"); // the concept's mark at the bar's left
         ImGui::SameLine(0.0f, 12.0f);
         workspace.DrawProjectChip(); // "Ironvale · All changes saved", between the mark and the menus
         ImGui::SameLine(0.0f, 12.0f);

@@ -2196,10 +2196,10 @@ void EditorWorkspace::DrawWorkspaceStrip(const char* backend) {
         const bool is_active = active == entry.label;
         const ImVec2 min = ImGui::GetItemRectMin();
         const ImVec2 max = ImGui::GetItemRectMax();
-        const ImU32 accent = IM_COL32(79, 142, 247, 255);
-        if (is_active) draw->AddRectFilled(min, max, IM_COL32(41, 47, 60, 255), 4.0f);
-        else if (hovered) draw->AddRectFilled(min, max, IM_COL32(32, 36, 45, 255), 4.0f);
-        if (is_active) draw->AddRectFilled(ImVec2(min.x + 6.0f, max.y - 2.0f), ImVec2(max.x - 6.0f, max.y), accent, 1.0f);
+        const ImU32 accent = IM_COL32(91, 156, 246, 255);
+        if (is_active) draw->AddRectFilled(min, max, IM_COL32(36, 48, 70, 255), 6.0f);
+        else if (hovered) draw->AddRectFilled(min, max, IM_COL32(32, 36, 46, 255), 6.0f);
+        if (is_active) draw->AddRectFilled(ImVec2(min.x + 8.0f, max.y - 2.0f), ImVec2(max.x - 8.0f, max.y), accent, 1.0f);
         // The icon carries the tool's category colour, faded until its workspace is active or hovered.
         ImU32 tint = CategoryColor(entry.category);
         if (!is_active && !hovered) tint = (tint & 0x00FFFFFFu) | (0x0000009Au);
@@ -2357,11 +2357,14 @@ void EditorWorkspace::DrawToolList(f32 width) {
             ImDrawList* draw = ImGui::GetWindowDrawList();
             const f32 badge = ImGui::GetFontSize();
             const ImVec2 badge_at(row_min.x + 4.0f, row_min.y + (row_h - badge) * 0.5f);
-            draw->AddRectFilled(badge_at, ImVec2(badge_at.x + badge, badge_at.y + badge), CategoryColor(t.category), badge * 0.25f);
+            draw->AddRectFilled(badge_at, ImVec2(badge_at.x + badge, badge_at.y + badge), CategoryColor(t.category), badge * 0.5f);
+            if (impl_->selected == i) {
+                draw->AddRectFilled(ImVec2(row_min.x, row_min.y + 4.0f), ImVec2(row_min.x + 2.0f, row_max.y - 4.0f), IM_COL32(91, 156, 246, 255), 1.0f);
+            }
             const char glyph[2] = {t.category.empty() ? '?' : t.category[0], '\0'};
             const ImVec2 glyph_size = ImGui::CalcTextSize(glyph);
             draw->AddText(ImVec2(badge_at.x + (badge - glyph_size.x) * 0.5f, badge_at.y + (badge - glyph_size.y) * 0.5f),
-                          IM_COL32(20, 20, 24, 255), glyph);
+                          IM_COL32(255, 255, 255, 235), glyph);
             const f32 text_x = badge_at.x + badge + 6.0f;
             const float text_width = std::max(row_max.x - text_x - 8.0f, 24.0f);
             const std::string name = Ellipsize(t.name.c_str(), text_width);
@@ -2586,9 +2589,9 @@ void EditorWorkspace::DrawStatusBar() {
     const StatusBarInfo info = StatusBar();
     impl_->status_rects = StatusBarRects{};
     const auto separator = [] {
-        ImGui::SameLine(0.0f, 10.0f);
-        ImGui::TextDisabled("|");
-        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::TextDisabled("\xC2\xB7");
+        ImGui::SameLine(0.0f, 8.0f);
     };
     // A small filled dot before a label, as the concept leads its build state and trails its session state.
     const auto dot = [](const ImVec4& color) {
