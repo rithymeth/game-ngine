@@ -128,9 +128,11 @@ Set **Output folder** to the folder that contains `PackageManifest.json`.
 Verifying a saved package does not enable **Launch** in the editor.
 For a freshly staged game, **Smoke test** runs three headless frames from a
 temporary folder with isolated user data. It does not use or change the
-Launch arguments. The editor reports pass, exit failure, timeout, or
-cancellation in the build log. On failure, it also shows recent player
-warnings and errors. The temporary log is removed with the test data.
+Launch arguments. To pass, the player must exit cleanly and report exactly
+three completed frames once in its log. A clean exit alone is not a pass.
+A custom player must support the current `--report` and `--log-file` options.
+On failure, the build log also shows recent player warnings and errors.
+The temporary log is removed with the test data.
 This is not a graphics test. Use **Warnings and errors only** to hide normal
 build progress, and **Copy log** to copy the visible diagnostic text.
 
