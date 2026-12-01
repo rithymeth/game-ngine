@@ -439,4 +439,34 @@ AETHER_TEST(PlayerSave_PlayerExecutableLeavesSettingsAloneUnlessChanged) {
     CHECK(stdfs::last_write_time(store.Path()) == written);
 #endif
 }
+AETHER_TEST(PlayerSave_PlayerExecutableRetriesBlockedBindingMigration) {
+#if !defined(_WIN32)
+    const stdfs::path dir = TestDir("blocked_migration");
+    const stdfs::path pak = MakeGame(dir);
+    const stdfs::path user = dir / "user";
+    save::SettingsStore<save::GameSettings> store(user / "Config");
+    const stdfs::path legacy = input::UserBindingsPath(user);
+    stdfs::path archived = legacy;
+    archived += ".migrated";
+    // Block settings writes deterministically, including when running as root.
+    stdfs::create_directories(store.Path());
+    input::UserBindings bindings;
+    bindings.Set("Gameplay", "Jump", 0, input::Key::K);
+    std::string error;
+    CHECK(input::SaveUserBindings(bindings, legacy, &error));
+    CHECK(RunPlayer(pak, user) == 0);
+    CHECK(stdfs::is_directory(store.Path()));
+    CHECK(stdfs::is_regular_file(legacy));
+    CHECK(!stdfs::exists(archived));
+
+    CHECK(stdfs::remove(store.Path()));
+    CHECK(RunPlayer(pak, user) == 0);
+    CHECK(!stdfs::exists(legacy));
+    CHECK(stdfs::is_regular_file(archived));
+    CHECK(stdfs::is_regular_file(store.Path()));
+    CHECK(store.Load().ok);
+    const auto* jump = store.Get().bindings.Find("Gameplay", "Jump", 0);
+    CHECK(jump != nullptr && jump->key == input::Key::K);
+#endif
+}
 #endif
