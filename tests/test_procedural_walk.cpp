@@ -72,6 +72,20 @@ AETHER_TEST(ProceduralWalk_ACharacterStandsOnTheBakedGroundAndWalksItsHills) {
         for (u32 x = 12; x + 12 < t.Width(); x += 5) {
             const f32 wx = static_cast<f32>(x) * cell, wz = static_cast<f32>(z) * cell;
             if (t.heightmap.SampleLinear(wx, wz) < t.sea_height + 4.0f) continue;
+            // The capsule stands on the triangles around the drop, not on the ray it will walk. Rise/run above 1 is
+            // steeper than the controller's 45 degree limit, so the capsule slides and never counts as grounded.
+            bool standable = true;
+            for (i32 dz = -1; standable && dz <= 1; ++dz) {
+                for (i32 dx = -1; dx <= 1; ++dx) {
+                    const i32 xx = static_cast<i32>(x) + dx, zz = static_cast<i32>(z) + dz;
+                    if (xx < 0 || zz < 0 || xx >= static_cast<i32>(t.Width()) || zz >= static_cast<i32>(t.Height())
+                        || t.slope[t.Index(static_cast<u32>(xx), static_cast<u32>(zz))] > 1.0f) {
+                        standable = false;
+                        break;
+                    }
+                }
+            }
+            if (!standable) continue;
             for (int k = 0; k < 8; ++k) {
                 const f32 angle = static_cast<f32>(k) * 0.7853982f, dx = std::cos(angle), dz = std::sin(angle);
                 bool ok = wx + 11.0f * dx > 0 && wx + 11.0f * dx < extent && wz + 11.0f * dz > 0 && wz + 11.0f * dz < extent;
