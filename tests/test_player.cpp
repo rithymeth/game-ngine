@@ -2,6 +2,7 @@
 #include "aether/core/log.h"
 #include "aether/sprite2d/components.h"
 #include "aether/audio/sound.h"
+#include "aether/audio/backend.h"
 #include "aether/audio/audio_system.h"
 #include "aether/blueprint/system.h"
 #include "aether/cook/cooker.h"
@@ -2994,4 +2995,97 @@ AETHER_TEST(Player_NormalTransformMatchesTheGeneralInverse) {
     Mat4 projective = LocalTransformMatrix(Transform{});
     projective.cols[0].w = 0.25f;
     CHECK(close(BuildNormalTransform(projective), reference(projective), 1e-6f));
+}
+
+// The host's backend, not the headless scratch mixer, must receive audio in both scenes.
+AETHER_TEST(Player_SceneTransitionKeepsHostAudioOutput) {
+    const auto dir = TestDir("SceneTransitionKeepsHostAudioOutput");
+    AudioSource source;
+    source.cue = "Audio/next.acue";
+    source.auto_play = true;
+    const json next = {{"$type", "Scene"}, {"$version", 1}, {"entities", json::array({
+        {{"components", {{"Transform", Transform3(0, 0, 0)}, {"AudioSource", reflect::ToJson(source)},
+                          {"AudioListener", reflect::ToJson(AudioListener{})}}}}
+    })}};
+    audio::SoundCue cue;
+    cue.name = "Next Tone";
+    cue.root = 1;
+    audio::CueNode wave;
+    wave.id = 1;
+    wave.sound = "Audio/next.wav";
+    cue.nodes.push_back(wave);
+    const auto wav = audio::EncodeWav(audio::GenerateTone(660, 2));
+    const auto pak = MakeAudioPak(dir, false, false, false, {
+        {"Scenes/next.ascene", "Scene", assets::NewAssetGuid(), next.dump()},
+        {"Scenes/broken.ascene", "Scene", assets::NewAssetGuid(), "{not a scene"},
+        {"Audio/next.acue", "SoundCue", assets::NewAssetGuid(), audio::SaveCue(cue)},
+        {"Audio/next.wav", "Wav", assets::NewAssetGuid(),
+         std::string(reinterpret_cast<const char*>(wav.data()), wav.size())}
+    });
+    GamePackage package;
+    std::string error;
+    CHECK(package.Mount(pak.string(), 0, &error));
+    CHECK(package.LoadManifest(&error));
+    {
+        Game silent(package);
+        CHECK(silent.LoadStartupScene(&error));
+        silent.BeginPlay();
+        CHECK(silent.RequestScene("Scenes/next.ascene"));
+        silent.Tick(1.0f / 60.0f);
+        CHECK(silent.SceneName() == "Scenes/next.ascene");
+        CHECK(!silent.AudioSystem()->GetMixer().Threaded());
+    }
+    Game game(package);
+    CHECK(game.LoadStartupScene(&error));
+    struct CaptureBackend final : audio::AudioBackend {
+        explicit CaptureBackend(std::shared_ptr<audio::NullBackend> sink) : sink(std::move(sink)) {}
+        ~CaptureBackend() override { Stop(); }
+        const char* Name() const override { return sink->Name(); }
+        bool Start(const audio::BackendConfig& cfg, audio::RenderCallback cb, std::string* error) override {
+            return sink->Start(cfg, std::move(cb), error);
+        }
+        void Stop() override { sink->Stop(); }
+        bool Running() const override { return sink->Running(); }
+        std::shared_ptr<audio::NullBackend> sink;
+    };
+    auto sink = std::make_shared<audio::NullBackend>(false, true);
+    CHECK(game.StartAudioOutputWithBackend(std::make_unique<CaptureBackend>(sink), &error));
+    game.BeginPlay();
+    game.Tick(1.0f / 60.0f);
+    const auto frequency = [](const std::vector<f32>& pcm) -> f32 {
+        constexpr usize samples = 4800 * 2;
+        if (pcm.size() < samples) return 0.0f;
+        int rising = 0;
+        for (usize i = pcm.size() - samples + 2; i < pcm.size(); i += 2) {
+            if (pcm[i - 2] <= 0 && pcm[i] > 0) ++rising;
+        }
+        return rising * 10.0f;
+    };
+    CHECK(sink->Pump(4800));
+    CHECK(std::abs(frequency(sink->Captured()) - 440.0f) <= 20.0f);
+    CHECK(game.RequestScene("Scenes/broken.ascene"));
+    game.Tick(1.0f / 60.0f);
+    CHECK(game.SceneName() == "Scenes/start.ascene");
+    CHECK(sink->Pump(480));
+    CHECK(game.RequestScene("Scenes/next.ascene"));
+    game.Tick(1.0f / 60.0f);
+    CHECK(game.SceneName() == "Scenes/next.ascene");
+    CHECK(game.IsPlaying());
+    if (!game.AudioSystem()->GetMixer().Threaded()) {
+        CHECK(false && "scene replacement dropped host audio output");
+        return;
+    }
+    CHECK(sink->Pump(4800));
+    CHECK(std::abs(frequency(sink->Captured()) - 660.0f) <= 20.0f);
+
+    platform::MockLifecycleBackend lifecycle(game.Platform());
+    lifecycle.InjectSuspend();
+    CHECK(!sink->Running());
+    CHECK(game.RequestScene("Scenes/start.ascene"));
+    game.Tick(1.0f / 60.0f);
+    CHECK(game.SceneName() == "Scenes/start.ascene");
+    CHECK(!game.AudioSystem()->GetMixer().Threaded());
+    lifecycle.InjectResume();
+    CHECK(game.AudioSystem()->GetMixer().Threaded());
+    CHECK(sink->Pump(4800));
 }

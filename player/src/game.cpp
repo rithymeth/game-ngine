@@ -474,6 +474,14 @@ bool Game::StartAudioOutput(std::string* error) {
     return runtime_->output->Start(480, error);
 }
 
+bool Game::StartAudioOutputWithBackend(std::unique_ptr<audio::AudioBackend> backend, std::string* error) {
+    if (!runtime_ || !runtime_->audio) return Fail(error, "Load a scene before starting audio output");
+    if (!backend) return Fail(error, "Audio output requires a backend");
+    if (runtime_->output && runtime_->output->Running()) return Fail(error, "Audio output is already running");
+    runtime_->output = std::make_unique<audio::AudioOutput>(runtime_->mixer, std::move(backend));
+    return runtime_->output->Start(480, error);
+}
+
 std::vector<std::string> Game::StartModules() {
     std::vector<std::string> warnings;
     if (modules_started_) return warnings;
@@ -589,6 +597,7 @@ bool Game::LoadScene(const std::string& path, std::string* error) {
     const bool loaded = is_json ? LoadSceneJsonFromMemory(*world, bytes, path) : LoadSceneFromMemory(*world, bytes, path);
     if (!loaded) return Fail(error, "Can't load the scene " + path);
 
+    const bool output_was_running = runtime_ && runtime_->output && runtime_->output->Running();
     // A successful replacement supersedes any earlier request from the outgoing scene.
     pending_scene_.clear();
     pending_spawn_.clear();
@@ -597,6 +606,7 @@ bool Game::LoadScene(const std::string& path, std::string* error) {
     LoadLocalization();
     LoadKitAssets(); // dependency order loads effects before abilities, items and quests
     EndPlay();
+    auto output_backend = runtime_ && runtime_->output ? runtime_->output->ReleaseBackend() : nullptr;
     runtime_.reset();
     sequences_.clear(); // players in the old runtime must release their sequence assets first
     physics2d_.reset();
@@ -715,6 +725,14 @@ bool Game::LoadScene(const std::string& path, std::string* error) {
     });
 #endif
     scene_ = path;
+    if (output_backend) {
+        // Preserve the selected backend, but never wake a paused or suspended session.
+        runtime_->output = std::make_unique<audio::AudioOutput>(runtime_->mixer, std::move(output_backend));
+        std::string audio_error;
+        if (output_was_running && !StartAudioOutput(&audio_error)) {
+            AETHER_LOG_WARN("Player", "Audio did not restart after scene load: %s", audio_error.c_str());
+        }
+    }
     for (const std::string& w : warnings_) AETHER_LOG_WARN("Player", "%s", w.c_str());
     AETHER_LOG_INFO("Player", "Loaded %s: %zu entities, %zu prefab instances", path.c_str(), world_->EntityCount(),
                     prefab_instances_);

@@ -155,6 +155,11 @@ void AudioOutput::Stop() {
     mixer_.SetThreaded(false);
 }
 
+std::unique_ptr<AudioBackend> AudioOutput::ReleaseBackend() {
+    Stop();
+    return std::move(backend_);
+}
+
 std::unique_ptr<AudioBackend> CreateDefaultBackend(u32 sample_rate) {
     // Try the device briefly: if it opens, hand over a fresh (stopped) one.
     MiniaudioBackend probe;
