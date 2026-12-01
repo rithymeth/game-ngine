@@ -150,13 +150,15 @@ AETHER_TEST(Vsm_FeedbackImagesDecodeToRequestsMostLookedAtFirst) {
 
 // A ground plane seen by a camera, its depth copied, and the pages the GPU asks for compared with the same rays worked out on the CPU.
 static void Vsm_TheFeedbackPassFindsTheGroundPagesTheCameraSees(rhi::Backend backend) {
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("requested graphics backend is not built");
     std::unique_ptr<rhi::IDevice> device;
     try {
         device = rhi::CreateDevice(backend, false);
-    } catch (const std::exception&) {
+    } catch (const std::exception& error) {
+        AETHER_SKIP(error.what());
     }
-    if (!device || !device->SupportsReadback()) return;
+    if (!device) AETHER_SKIP("could not create the requested graphics device");
+    if (!device->SupportsReadback()) AETHER_SKIP("graphics device does not support readback");
     constexpr u32 kWidth = 320, kHeight = 180;
     std::unique_ptr<rhi::ISwapChain> target = device->CreateSwapChain(nullptr, kWidth, kHeight, 2);
     const rhi::SampledTextureHandle depth_texture = (target->SceneColorTexture(), target->SceneDepthTexture());
