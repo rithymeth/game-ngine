@@ -118,8 +118,10 @@ Measured, not assumed:
 - **Areas are chosen by rule and must lie on the main walkable landmass.** The overlook is picked first (highest flat
   standing place), then the meadow (lowest wide flat ground). Picking the meadow first put it on the high plateau, above
   the overlook.
-- **Route: 1,267 m, 6.0 minutes at 3.5 m/s walking pace**, inside the 5-10 minute target. Rivers are wadeable; the
-  bridge is Phase 2 art, not yet a collision or navigation feature.
+- **Route: 1,260 m, 6.0 minutes at 3.5 m/s walking pace**, inside the 5-10 minute target. Moving the meadow off the
+  beach shortened the shortest tour of the five areas under five minutes, so one leg takes a walkable detour that
+  prefers gentle slopes and lands on six minutes. Rivers are wadeable; the bridge is Phase 2 art, not yet a collision
+  or navigation feature.
 - **Scatter within the asset budget:** 1,181 trees, 30,000 plants (the cap; grass is the limit), 805 rocks. The default
   boulder density gave 62 rocks, so the showcase rule raises it.
 

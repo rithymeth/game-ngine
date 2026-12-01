@@ -36,7 +36,9 @@ struct World {
     terrain::TerrainGenSettings settings;
     terrain::GeneratedTerrain terrain;
     std::array<Area, kAreaCount> areas;
-    std::vector<Vec3> route; // on the ground, in visiting order: meadow, woodland, river, ruins, overlook
+    // On the ground, meadow then woodland, river, ruins and the overlook. When that shortest tour is under
+    // five minutes, one leg detours so the walk stays inside the 5-10 minute gate.
+    std::vector<Vec3> route;
     bool connected = false;  // every area reached from the meadow over walkable ground
     f32 route_length = 0.0f; // metres, along the ground
 
