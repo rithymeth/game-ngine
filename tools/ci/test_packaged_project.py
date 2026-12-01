@@ -377,6 +377,21 @@ def main():
                                        capture_output=True, text=True, timeout=10)
             if no_window.returncode != 2 or "only supports --headless" not in no_window.stderr:
                 raise RuntimeError(f"headless-only player did not reject a windowed launch: {no_window.stderr}")
+        if args.template == "blank":
+            for value in (["nonsense"], ["2oops"], ["0"], ["-1"], ["9223372036854775808"], [""], []):
+                profile = root / "Invalid Frame Count Data"
+                rejected = subprocess.run([game, "--headless", "--report", "--user-dir", profile, "--frames", *value],
+                                          cwd=empty_cwd, capture_output=True, text=True, timeout=5)
+                log = rejected.stdout + rejected.stderr
+                if (rejected.returncode != 2 or "--frames requires a positive integer" not in log
+                        or "Simulation frames:" in log or profile.exists()):
+                    raise RuntimeError(f"packaged player accepted invalid frame count {value!r}: {log}")
+            record = root / "Unexpected Recording"
+            rejected = subprocess.run([game, "--frames", "9223372036854775807", "--record-dir", record],
+                                      cwd=empty_cwd, capture_output=True, text=True, timeout=5)
+            if (rejected.returncode != 2 or "recording warm-up frames" not in rejected.stdout + rejected.stderr
+                    or record.exists()):
+                raise RuntimeError("packaged player did not reject recording frame-count overflow")
         output = run(game, "--headless", "--frames", "60", "--report",
                      "--user-dir", root / "Player Data", cwd=empty_cwd, capture=True)
         if not SIXTY_FRAMES.search(output):

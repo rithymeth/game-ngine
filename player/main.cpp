@@ -53,6 +53,7 @@
 #include "aether/scene/gameplay.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -73,6 +74,8 @@ namespace rhi = aether::gfx::rhi;
 namespace stdfs = std::filesystem;
 
 namespace {
+
+constexpr i64 kRecordWarmup = 4;
 
 struct Options {
     std::vector<std::string> paks;
@@ -155,7 +158,7 @@ void Usage() {
                  "                     [--token <join token>] [--build-id <n>] (opt-in UDP + Jolt)\n");
 }
 
-bool ParseArgs(int argc, char** argv, Options& o) {
+bool ParseArgs(int argc, char** argv, Options& o, const char*& argument_error) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has_value = i + 1 < argc;
@@ -163,8 +166,14 @@ bool ParseArgs(int argc, char** argv, Options& o) {
             o.paks.push_back(argv[++i]);
         } else if (a == "--scene" && has_value) {
             o.scene = argv[++i];
-        } else if (a == "--frames" && has_value) {
-            o.frames = std::atoll(argv[++i]);
+        } else if (a == "--frames") {
+            argument_error = "--frames requires a positive integer";
+            if (!has_value) return false;
+            const char* first = argv[++i];
+            const char* last = first + std::strlen(first);
+            const auto parsed = std::from_chars(first, last, o.frames);
+            if (parsed.ec != std::errc{} || parsed.ptr != last || o.frames <= 0) return false;
+            argument_error = "Invalid launch arguments";
         } else if (a == "--headless") {
             o.headless = true;
         } else if (a == "--press" && has_value) {
@@ -303,15 +312,21 @@ const Transform* JumpProofPlayer(Game& game) {
 
 int main(int argc, char** argv) {
     Options options;
-    const bool valid_arguments = ParseArgs(argc, argv, options);
+    const char* argument_error = "Invalid launch arguments";
+    const bool valid_arguments = ParseArgs(argc, argv, options, argument_error);
     PlayerLogFile log;
     if (!options.log_file.empty() && !log.Open(options.log_file)) {
         AETHER_LOG_ERROR("Player", "Couldn't open the requested diagnostic log");
         return 2;
     }
     if (!valid_arguments) {
-        AETHER_LOG_ERROR("Player", "Invalid launch arguments");
+        AETHER_LOG_ERROR("Player", "%s", argument_error);
         Usage();
+        return 2;
+    }
+    if (!options.record_dir.empty() && options.camera_path.empty() &&
+        options.frames > std::numeric_limits<i64>::max() - kRecordWarmup) {
+        AETHER_LOG_ERROR("Player", "--frames is too large to include recording warm-up frames");
         return 2;
     }
     if (options.jump_trace && options.jump_proof.empty()) {
@@ -701,7 +716,6 @@ int main(int argc, char** argv) {
         // A camera path: the scene's camera follows it, game time advances one film frame a frame, and with --record-dir every frame is written. A few
         // frames at the first pose come first (not recorded) so resources are in and the temporal filter has settled.
         CameraPath camera_path;
-        constexpr i64 kRecordWarmup = 4;
         if (!options.camera_path.empty()) {
             std::ifstream file(options.camera_path);
             const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());

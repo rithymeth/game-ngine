@@ -69,7 +69,9 @@ not need to set `AETHER_PAK_KEY` yourself for the smoke test.
 
 On Linux or macOS build agents without graphics dependencies, configure with
 `-DAETHER_BUILD_WINDOWING=OFF -DAETHER_BUILD_VULKAN=OFF`. The resulting player
-requires `--headless` and cannot capture screenshots. For an end-to-end package
+requires `--headless` and cannot capture screenshots. When supplied to the player, `--frames`
+must be a positive integer; malformed values fail instead of silently running
+zero or unintended frames. For an end-to-end package
 check, build `aether_new aether_loc_tool aether_package aether_cook aether_pak
 aether_player`, then run `ctest --test-dir build -R '^packaged_project_headless_'
 --output-on-failure`. This builds strict Shipping packages, moves them to a
