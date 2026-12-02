@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 MOTION = {
     "platformer_2d": ("Right", 0, 1),
@@ -49,7 +50,8 @@ def verify_jump_envelope(baseline, changed, route, press_frame, root, cwd, *, lo
     result = subprocess.run([sys.executable, envelope, "--player", baseline, "--candidate", changed,
                              "--route", route, "--key", "Space", "--press-frame", str(press_frame),
                              "--radius", "1", "--require-preserved-offsets", "--capture-evidence",
-                             "--output", output], cwd=cwd, capture_output=True, text=True, timeout=260)
+                             "--include-tilemap-overlay", "--output", output],
+                            cwd=cwd, capture_output=True, text=True, timeout=260)
     if result.returncode != 5 or not output.is_file():
         raise RuntimeError(f"timing gate did not publish the expected loss: {result.stdout}{result.stderr}")
     report = json.loads(output.read_text(encoding="utf-8"))
@@ -71,7 +73,25 @@ def verify_jump_envelope(baseline, changed, route, press_frame, root, cwd, *, lo
                     for line in result.stdout.splitlines() if line.startswith("Jump Proof: ")]
         if result.returncode != exit_code or verdicts != [expected]:
             raise RuntimeError(f"exported replay disagreed with {label} build: {result.stderr}")
-    print(f"Jump Envelope: verified and reproduced the A/B loss at offset {lost_offset}", flush=True)
+    # Exercise the offline designer outputs on evidence from real packaged players.
+    timing_map = envelope.with_name("jump_envelope_map.py")
+    svg = root / "Jump Envelope timing.svg"
+    overlay_path = root / "Jump Envelope overlay.json"
+    run(Path(sys.executable), timing_map, output, "--output", svg, cwd=cwd)
+    run(Path(sys.executable), timing_map, output, "--tilemap-overlay", "--output", overlay_path, cwd=cwd)
+    rows = {int(row.get("data-offset")): row.get("data-result")
+            for row in ET.parse(svg).findall(".//{http://www.w3.org/2000/svg}g[@data-offset]")}
+    if rows.get(lost_offset) != "lost" or rows.get(0) != ("lost" if lost_offset == 0 else "kept"):
+        raise RuntimeError("timing map misreported the lost offset or the original timing")
+    lost = evidence["nearest_lost_replay"]
+    overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
+    if (overlay["frames"] != lost["route"]["frames"]
+            or any(len(overlay[key]) != overlay["frames"] for key in ("before_path", "after_path"))
+            or overlay["before_status"] != "pass" or overlay["after_status"] != "missed"
+            or overlay["verdict_changed"] is not True
+            or overlay["first_difference_frame"] != lost["divergence"]["first_frame"]):
+        raise RuntimeError("Tilemap overlay did not preserve the lost replay evidence")
+    print(f"Jump Envelope: verified A/B loss and review exports at offset {lost_offset}", flush=True)
 
 
 def verify_compression_options(tools, project, root):

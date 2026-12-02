@@ -7,6 +7,7 @@
 #include "aether/sprite2d/atlas.h"
 #include "aether/sprite2d/batch.h"
 #include "aether/sprite2d/pixel_camera.h"
+#include "aether/sprite2d/platformer.h"
 #include "aether/sprite2d/tilemap.h"
 
 #include <array>
@@ -1435,6 +1436,45 @@ AETHER_TEST(Sprite2D_PixelPerfectCamera) {
     const Vec3 p = SnapToPixelGrid(Vec3(1.03f, -2.49f, 5.5f), 16.0f);
     CHECK(Near(p.x, 1.0f) && Near(p.y, -2.5f) && Near(p.z, 5.5f));
     CHECK(Near(SnapToPixelGrid(Vec3(0.1f, 0.2f, 0), 0.0f).x, 0.1f)); // no grid: unchanged
+}
+
+AETHER_TEST(Sprite2D_CameraFollowKeepsSmallSmoothingSteps) {
+    World world;
+    const Entity target = world.CreateEntity();
+    world.AddComponent<Transform>(target, Transform{Vec3(10, -10, 0), Quaternion::Identity()});
+    world.AddComponent<PlatformerController2D>(target);
+    const Entity camera = world.CreateEntity();
+    world.AddComponent<Transform>(camera, Transform{Vec3(0, 0, 5), Quaternion::Identity()});
+    CameraFollow2D follow;
+    follow.smoothing = 1e-6f;
+    follow.offset = {0.0f, 0.0f};
+    world.AddComponent<CameraFollow2D>(camera, follow);
+
+    UpdateCameraFollow2D(world, 1.0f / 60.0f);
+
+    const Vec3 position = world.GetComponent<Transform>(camera)->position;
+    CHECK(Near(position.x, 1.666667e-7f, 1e-10f));
+    CHECK(Near(position.y, -1.666667e-7f, 1e-10f));
+    CHECK(position.z == 5.0f);
+}
+
+AETHER_TEST(Sprite2D_CameraFollowStaysFiniteForLargeCoordinates) {
+    World world;
+    const f32 limit = std::numeric_limits<f32>::max();
+    const Entity target = world.CreateEntity();
+    world.AddComponent<Transform>(target, Transform{Vec3(limit, -limit, 0), Quaternion::Identity()});
+    world.AddComponent<PlatformerController2D>(target);
+    const Entity camera = world.CreateEntity();
+    world.AddComponent<Transform>(camera, Transform{Vec3(-limit, limit, 5), Quaternion::Identity()});
+    CameraFollow2D follow;
+    follow.smoothing = 0.0f;
+    follow.offset = {limit, -limit};
+    world.AddComponent<CameraFollow2D>(camera, follow);
+
+    UpdateCameraFollow2D(world, 1.0f / 60.0f);
+
+    const Vec3 position = world.GetComponent<Transform>(camera)->position;
+    CHECK(position.x == limit && position.y == -limit && position.z == 5.0f);
 }
 
 // --- 2D physics ---------------------------------------------------------------
