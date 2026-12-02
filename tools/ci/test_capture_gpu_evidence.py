@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Fixture-only tests for the physical GPU evidence capture wrapper."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+
+CAPTURE = Path(__file__).with_name("capture_gpu_evidence.py")
+SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+class CaptureGpuEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="aether-gpu-evidence-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+
+    def player(self, receipt, *, code=0, screenshot=True):
+        path = self.root / "shipping_player.py"
+        path.write_text(textwrap.dedent(f"""\
+            import json
+            from pathlib import Path
+            import struct
+            import sys
+
+            if {screenshot!r}:
+                target = Path(sys.argv[sys.argv.index('--screenshot') + 1])
+                width, height = 2, 2
+                pixels = bytes([0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 255, 255, 0, 0, 0, 255])
+                header = bytearray(54)
+                header[:2] = b'BM'
+                struct.pack_into('<I', header, 2, len(header) + len(pixels))
+                struct.pack_into('<I', header, 10, 54)
+                struct.pack_into('<I', header, 14, 40)
+                struct.pack_into('<ii', header, 18, width, height)
+                struct.pack_into('<HH', header, 26, 1, 32)
+                target.write_bytes(header + pixels)
+            print('GPU adapter: ' + json.dumps({receipt!r}))
+            raise SystemExit({code})
+            """), encoding="utf-8")
+        return path
+
+    def run_capture(self, player, *extra):
+        output = self.root / "evidence.json"
+        shot = self.root / "capture.bmp"
+        output.unlink(missing_ok=True)
+        shot.unlink(missing_ok=True)
+        result = subprocess.run([sys.executable, CAPTURE, player, "--engine-sha", SHA,
+                                 "--config", "Shipping; MSVC 19.44", "--backend", "d3d12",
+                                 "--screenshot", shot, "--output", output, *extra],
+                                cwd=self.root, capture_output=True, text=True, timeout=10)
+        return result, output
+
+    @staticmethod
+    def receipt(**updates):
+        value = {"backend": "d3d12", "kind": "hardware", "name": "Fixture GPU",
+                 "vendor_id": 1, "device_id": 2, "submitted_frames": 120}
+        value.update(updates)
+        return value
+
+    def test_records_exact_build_driver_adapter_and_capture_hashes(self):
+        result, output = self.run_capture(self.player(self.receipt()), "--driver-version", "32.0.15.6094")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        evidence = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(evidence["schema"], "aether.hardware-gpu-evidence.v1")
+        self.assertEqual(evidence["engine_sha"], SHA)
+        self.assertEqual(evidence["driver_version"], "32.0.15.6094")
+        self.assertEqual(evidence["driver_version_source"], "operator")
+        self.assertEqual(evidence["adapter"]["submitted_frames"], 120)
+        self.assertIn("--require-hardware-gpu", evidence["run"]["arguments"])
+        self.assertEqual((evidence["capture"]["width"], evidence["capture"]["height"]), (2, 2))
+        self.assertEqual(len(evidence["player"]["sha256"]), 64)
+        self.assertEqual(len(evidence["capture"]["sha256"]), 64)
+
+    def test_accepts_driver_from_vulkan_style_receipt(self):
+        result, output = self.run_capture(self.player(self.receipt(driver_version_raw=1234)))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        evidence = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(evidence["driver_version"], "1234")
+        self.assertEqual(evidence["driver_version_source"], "player")
+
+    def test_refuses_uncontrolled_or_incomplete_evidence(self):
+        cases = [
+            (self.receipt(kind="software"), 0, True, ["--driver-version", "1"], "requested hardware backend"),
+            (self.receipt(submitted_frames=0), 0, True, ["--driver-version", "1"], "submitted GPU frame"),
+            (self.receipt(), 0, True, [], "driver version is missing"),
+            (self.receipt(), 0, False, ["--driver-version", "1"], "did not write"),
+            (self.receipt(), 7, True, ["--driver-version", "1"], "exited 7"),
+        ]
+        for index, (receipt, code, screenshot, extra, message) in enumerate(cases):
+            with self.subTest(index=index):
+                result, output = self.run_capture(self.player(receipt, code=code, screenshot=screenshot), *extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stdout + result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_rejects_ambiguous_sha_before_launch(self):
+        player = self.player(self.receipt())
+        result = subprocess.run([sys.executable, CAPTURE, player, "--engine-sha", "deadbeef",
+                                 "--config", "Shipping", "--backend", "d3d12"],
+                                cwd=self.root, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("40-character", result.stdout + result.stderr)
+
+    def test_refuses_to_overwrite_evidence_or_reuse_a_profile(self):
+        player = self.player(self.receipt())
+        for argument, existing in (("--screenshot", self.root / "capture.bmp"),
+                                   ("--output", self.root / "evidence.json"),
+                                   ("--user-dir", self.root / "profile")):
+            with self.subTest(argument=argument):
+                if argument == "--user-dir":
+                    existing.mkdir(exist_ok=True)
+                else:
+                    existing.write_text("keep", encoding="utf-8")
+                command = [sys.executable, CAPTURE, player, "--engine-sha", SHA,
+                           "--config", "Shipping", "--backend", "d3d12",
+                           "--driver-version", "1", argument, existing]
+                result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("already exists", result.stdout + result.stderr)
+                if existing.is_dir():
+                    existing.rmdir()
+                else:
+                    existing.unlink()
+
+
+if __name__ == "__main__":
+    unittest.main()

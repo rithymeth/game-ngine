@@ -60,8 +60,10 @@ On a machine with a supported graphics backend, run the **installed** package
 from outside the checkout. For example, on Windows:
 
 ```powershell
-& "$gameDir/AETHER-01.exe" --require-hardware-gpu --backend d3d12 --frames 120 --size 960x540 --report --screenshot scene.bmp --user-dir gpu-profile
-if ($LASTEXITCODE -ne 0) { throw "Hardware rendering check failed" }
+python tools/ci/capture_gpu_evidence.py "$gameDir/AETHER-01.exe" `
+  --engine-sha <40-character-commit> --config "Shipping; MSVC <version>" `
+  --backend d3d12 --driver-version <installed-driver-version> `
+  --screenshot scene.bmp --user-dir gpu-profile --output gpu-evidence.json
 python tools/verify_aether01_capture.py scene.bmp
 ```
 
@@ -77,6 +79,11 @@ Use the package manifest and capture to tie this evidence to the build, and
 record the driver and device on the test machine. A submission count alone
 does not prove correct pixels or completion of a playable route; validate
 the screenshot and independently replay the mission to the ending.
+`capture_gpu_evidence.py` refuses non-hardware, wrong-backend, zero-submission,
+missing-driver, missing-capture and ambiguous-SHA results. On success its JSON
+ties the adapter receipt to the exact engine SHA/configuration and SHA256 hashes
+of both the installed executable and capture. The wrapper's tests use fixture
+players only; they are not physical-GPU evidence.
 
 ## Baseline verification recorded 2026-10-07
 

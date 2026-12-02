@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Capture a self-contained receipt from an installed, windowed Shipping player."""
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import struct
+import subprocess
+import sys
+
+
+SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
+RECEIPT_PREFIX = "GPU adapter: "
+
+
+def digest(path):
+    value = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            value.update(block)
+    return value.hexdigest()
+
+
+def inspect_bmp(path):
+    data = path.read_bytes()
+    if len(data) < 54 or data[:2] != b"BM":
+        raise ValueError("the player did not write a BMP capture")
+    pixel_offset = struct.unpack_from("<I", data, 10)[0]
+    dib_size = struct.unpack_from("<I", data, 14)[0]
+    width, height = struct.unpack_from("<ii", data, 18)
+    bits_per_pixel = struct.unpack_from("<H", data, 28)[0]
+    if dib_size < 40 or width <= 0 or height == 0 or bits_per_pixel not in (24, 32):
+        raise ValueError("the BMP capture has unsupported dimensions or pixels")
+    if pixel_offset >= len(data) or len(set(data[pixel_offset:])) < 2:
+        raise ValueError("the BMP capture has no varied pixel evidence")
+    return {"width": width, "height": abs(height), "bits_per_pixel": bits_per_pixel}
+
+
+def parser():
+    result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("player", type=Path, help="Installed Shipping player executable")
+    result.add_argument("--engine-sha", required=True, help="Exact 40-character engine commit SHA")
+    result.add_argument("--config", required=True, help="Exact build configuration or release identifier")
+    result.add_argument("--backend", required=True, choices=("d3d12", "vulkan"))
+    result.add_argument("--driver-version", help="OS-reported driver version when the player receipt has none")
+    result.add_argument("--frames", type=int, default=120)
+    result.add_argument("--size", default="960x540")
+    result.add_argument("--screenshot", type=Path, default=Path("gpu-evidence.bmp"))
+    result.add_argument("--user-dir", type=Path, default=Path("gpu-evidence-profile"))
+    result.add_argument("--output", type=Path, default=Path("gpu-evidence.json"))
+    result.add_argument("--timeout", type=int, default=120)
+    return result
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    player = args.player.resolve()
+    screenshot = args.screenshot.resolve()
+    output = args.output.resolve()
+    user_dir = args.user_dir.resolve()
+    if not player.is_file():
+        raise SystemExit(f"player does not exist: {player}")
+    if not SHA_RE.fullmatch(args.engine_sha):
+        raise SystemExit("--engine-sha must be an exact 40-character commit SHA")
+    if not args.config.strip():
+        raise SystemExit("--config must describe the exact build configuration")
+    if args.frames < 1 or args.timeout < 1:
+        raise SystemExit("--frames and --timeout must be positive")
+    if not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", args.size):
+        raise SystemExit("--size must be positive WIDTHxHEIGHT")
+    for label, path in (("screenshot", screenshot), ("output", output), ("user directory", user_dir)):
+        if path.exists():
+            raise SystemExit(f"{label} already exists; use a clean evidence path: {path}")
+
+    launcher = [sys.executable, str(player)] if player.suffix.lower() == ".py" else [str(player)]
+    command = [*launcher, "--require-hardware-gpu", "--backend", args.backend,
+               "--frames", str(args.frames), "--size", args.size, "--report",
+               "--screenshot", str(screenshot), "--user-dir", str(user_dir)]
+    environment = dict(os.environ)
+    environment.pop("AETHER_PLAYER_HEADLESS", None)
+    run = subprocess.run(command, cwd=player.parent, env=environment, capture_output=True,
+                         text=True, timeout=args.timeout)
+    log = run.stdout + run.stderr
+    if run.returncode != 0:
+        raise SystemExit(f"hardware player exited {run.returncode}:\n{log}")
+
+    lines = [line.removeprefix(RECEIPT_PREFIX) for line in log.splitlines()
+             if line.startswith(RECEIPT_PREFIX)]
+    if len(lines) != 1:
+        raise SystemExit(f"expected one hardware adapter receipt, found {len(lines)}")
+    try:
+        adapter = json.loads(lines[0])
+    except json.JSONDecodeError as error:
+        raise SystemExit(f"invalid hardware adapter receipt: {error}") from error
+    if adapter.get("backend") != args.backend or adapter.get("kind") != "hardware":
+        raise SystemExit(f"player did not report the requested hardware backend: {adapter}")
+    if not isinstance(adapter.get("submitted_frames"), int) or adapter["submitted_frames"] < 1:
+        raise SystemExit("hardware receipt did not report a submitted GPU frame")
+    if not adapter.get("name") or not adapter.get("vendor_id") or not adapter.get("device_id"):
+        raise SystemExit("hardware receipt is missing adapter identity")
+    driver = adapter.get("driver_version") or adapter.get("driver_version_raw") or args.driver_version
+    if driver in (None, ""):
+        raise SystemExit("driver version is missing; pass --driver-version from the test machine")
+    if not screenshot.is_file():
+        raise SystemExit("hardware run did not write the requested screenshot")
+    try:
+        capture = inspect_bmp(screenshot)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+
+    evidence = {
+        "schema": "aether.hardware-gpu-evidence.v1",
+        "captured_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "engine_sha": args.engine_sha.lower(),
+        "config": args.config,
+        "platform": {"system": platform.system(), "release": platform.release(), "machine": platform.machine()},
+        "adapter": adapter,
+        "driver_version": str(driver),
+        "driver_version_source": "player" if ("driver_version" in adapter or "driver_version_raw" in adapter) else "operator",
+        "player": {"name": player.name, "sha256": digest(player)},
+        "capture": {"name": screenshot.name, "sha256": digest(screenshot), **capture},
+        "run": {"backend": args.backend, "frames": args.frames, "size": args.size,
+                "arguments": command[len(launcher):]},
+    }
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_name(output.name + ".tmp")
+    temporary.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(output)
+    print(output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
