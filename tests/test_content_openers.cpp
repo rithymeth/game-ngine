@@ -22,6 +22,7 @@
 #include "aether/scene/components.h"
 #include "aether/scene/model_assets.h"
 #include "aether/scene/serialization.h"
+#include "aether/scene/script_component.h"
 #include "aether/sequencer/sequence.h"
 #include "aether/sprite2d/atlas.h"
 #include "aether/sprite2d/tilemap.h"
@@ -33,6 +34,7 @@
 #include "aether/vfx/emitter.h"
 #include "content/content_browser_panel.h"
 #include "core/notifications.h"
+#include "packaging/build_window.h"
 #include "sprite2d/tilemap_document.h"
 #include "sprite2d/tilemap_panel.h"
 #include "sprite2d/sprite_atlas_panel.h"
@@ -52,6 +54,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <string_view>
 
@@ -249,6 +252,83 @@ AETHER_TEST(Openers_DirtySampleScriptDoesNotBlockOpeningAFile) {
 
     std::error_code ec;
     stdfs::remove_all(project, ec);
+}
+
+AETHER_TEST(Openers_SaveScriptReleasesTheBuildAndOtherScripts) {
+    HeadlessImGui ui;
+    ProjectPaths paths;
+    FreshProject("script_save_and_build", paths);
+    const auto door = paths.content / "Door.luau";
+    const auto backup = paths.content / "Door.backup";
+    Write(door, "print(\"door\")\n");
+    Write(paths.content / "Other.luau", "print(\"other\")\n");
+    assets::AssetDatabase database(paths.content);
+    database.Scan();
+    const auto* script = database.FindByPath("Door.luau");
+    if (!script) { CHECK(false); return; }
+    World world;
+    ScriptComponent behavior;
+    behavior.script.guid = script->guid;
+    world.CreateEntity(Transform{Vec3(0, 0, 0), Quaternion::Identity()}, behavior);
+    if (!SaveSceneJson(world, (paths.content / "Main.ascene").string())) { CHECK(false); return; }
+    ProjectSettings settings;
+    std::string error;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Main.ascene";
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+
+    EditorWorkspace ws(paths.file);
+    if (!ws.OpenAsset("Door.luau", &error)) { CHECK(false); return; }
+    ws.Script().Type("-- keep this edit\n");
+    const std::string expected = ws.Script().Text();
+    auto* build = ws.PackageWindow();
+    if (!build) { CHECK(false); return; }
+    if (build->StartCook()) { build->WaitForBuild(); CHECK(false); return; }
+    CHECK(!ws.OpenAsset("Other.luau", &error));
+
+    ImVec2 button;
+    const auto frame = [&] {
+        ui.Frame([&] {
+            const auto start = ImGui::GetCursorScreenPos();
+            button = {start.x + 14.0f, start.y + ImGui::GetFrameHeight() * 0.5f};
+            ws.DrawTool(ws.Selected());
+        });
+    };
+    auto& io = ImGui::GetIO();
+    const auto click_save = [&] {
+        frame();
+        io.AddMousePosEvent(button.x, button.y);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+    };
+
+    // A failed staged write cannot clear the dirty flag or unblock a build.
+    stdfs::rename(door, backup);
+    stdfs::create_directory(door);
+    click_save();
+    CHECK(ws.Script().Dirty() && ws.Script().Text() == expected);
+    if (build->StartCook()) { build->WaitForBuild(); CHECK(false); return; }
+    stdfs::remove(door);
+    stdfs::rename(backup, door);
+
+    click_save();
+    CHECK(!ws.Script().Dirty());
+    std::ifstream saved(door, std::ios::binary);
+    const std::string on_disk((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
+    CHECK(on_disk == expected);
+    if (!build->StartCook()) { CHECK(false); return; }
+    build->WaitForBuild();
+    CHECK(build->LastResult() == PackageRunner::Result::Succeeded);
+    player::GamePackage pak;
+    const auto archive = paths.saved / "Cooked" / cook::ConfigurationName(build->configuration) / "Game.apak";
+    if (!pak.Mount(archive, 0, &error) || !pak.LoadManifest(&error)) { CHECK(false); return; }
+    std::vector<u8> cooked;
+    CHECK(pak.ReadContent("Door.luau", cooked) && std::string(cooked.begin(), cooked.end()) == expected);
+    CHECK(ws.OpenAsset("Other.luau", &error));
+    CHECK(ws.Script().Text().find("other") != std::string::npos);
 }
 
 AETHER_TEST(Openers_SequenceReplacementClearsThePreviousKeySelection) {

@@ -488,6 +488,8 @@ struct EditorWorkspace::Impl {
     std::vector<QuitChoice> FindUnsaved() const;
     std::vector<QuitChoice> quit_choices;
     std::filesystem::path script_file; // the .luau open in the script editor; empty for the sample
+    std::filesystem::path script_project;
+    std::string script_save_error;
     std::string quit_error;
     bool quit_prompt = false;
     bool quit_prompt_opened = false; // OpenPopup once, not every frame while the modal is up
@@ -548,7 +550,7 @@ struct EditorWorkspace::Impl {
             {"Blueprint - BP_Door", "Scripting", "Graph the door's events, variables and functions; play and debug it.",
              [this] { blueprint_editor->Draw(); }},
             {"Luau Script - door.luau", "Scripting", "Write door.luau with syntax highlighting and diagnostics.",
-             [this] { DrawCodeEditor("##luau", *script_doc, script_state); }},
+             [this] { DrawScript(); }},
             {"Material - M_Lit", "Rendering", "Build M_Lit from nodes: textures, maths and the material's output.",
              [this] { material_editor->Draw(); }},
             {"Particle System - PS_Sparks", "Rendering", "Tune the sparks emitter's spawn, life and rendering modules.",
@@ -690,6 +692,33 @@ struct EditorWorkspace::Impl {
     }
 
     void BuildScript() { script_doc = std::make_unique<CodeDocument>(kLuauSample); }
+
+    bool HasUnsavedScript() const { return script_doc && !script_file.empty() && script_doc->Dirty(); }
+
+    bool SaveScript(std::string* error) {
+        if (!HasUnsavedScript()) return true;
+        if (!WriteStagedAsset(script_file, script_doc->Text())) {
+            if (error) *error = "Can't write " + script_file.string() + ".";
+            return false;
+        }
+        script_doc->MarkSaved();
+        return true;
+    }
+
+    void DrawScript() {
+        if (!script_file.empty()) {
+            ImGui::BeginDisabled(!HasUnsavedScript());
+            if (ImGui::Button("Save Script")) {
+                script_save_error.clear();
+                SaveScript(&script_save_error);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextUnformatted(script_file.filename().string().c_str());
+            if (!script_save_error.empty() && HasUnsavedScript()) ImGui::TextWrapped("%s", script_save_error.c_str());
+        }
+        DrawCodeEditor("##luau", *script_doc, script_state);
+    }
 
     void BuildMaterial() {
         using mat::PinType;
@@ -1206,6 +1235,8 @@ struct EditorWorkspace::Impl {
             if (project_settings && project_settings->Dirty()) return "Save or revert Project Settings before building.";
             if (tilemap_doc && tilemap_project == project_file && tilemap_doc->dirty())
                 return "Save " + tilemap_doc->TilemapFile().filename().string() + " in the Tilemap tool before building.";
+            if (script_project == project_file && HasUnsavedScript())
+                return "Save " + script_file.filename().string() + " in the Luau Script tool before building.";
             for (std::size_t i = 0; i < document_tabs.Count(); ++i) {
                 const EditorDocument& document = document_tabs.At(i);
                 if (document.IsDirty())
@@ -1469,12 +1500,14 @@ struct EditorWorkspace::Impl {
         if (ext == ".luau") {
             // The sample has no file, so it is not on the quit list and cannot be saved. Only a script that was
             // opened from a file is kept until that file is saved, the same rule as a practice tilemap.
-            if (script_doc != nullptr && script_doc->Dirty() && !script_file.empty())
+            if (HasUnsavedScript())
                 return fail("The script has unsaved changes; save it before opening " + relative + ".");
             std::string text;
             if (!fs::ReadFileText(file.string(), text)) return fail("Couldn't read " + relative + ".");
             script_doc->SetText(text);
             script_file = file;
+            script_project = project_file;
+            script_save_error.clear();
             ShowTool("Luau Script");
             return true;
         }
@@ -2995,15 +3028,8 @@ std::vector<EditorWorkspace::Impl::QuitChoice> EditorWorkspace::Impl::FindUnsave
             return false;
         });
     }
-    if (script_doc && script_doc->Dirty() && !script_file.empty()) {
-        add("script", script_file.filename().string(), [self](std::string* error) {
-            if (!WriteStagedAsset(self->script_file, self->script_doc->Text())) {
-                if (error != nullptr) *error = "Can't write " + self->script_file.string() + ".";
-                return false;
-            }
-            self->script_doc->MarkSaved();
-            return true;
-        });
+    if (HasUnsavedScript()) {
+        add("script", script_file.filename().string(), [self](std::string* error) { return self->SaveScript(error); });
     }
     if (project_settings && project_settings->Dirty() && !project_file.empty()) {
         add("project settings", project_file.filename().string(), [self](std::string* error) {
