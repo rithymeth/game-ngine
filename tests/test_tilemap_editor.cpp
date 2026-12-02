@@ -556,6 +556,28 @@ AETHER_TEST(TilemapEditor_SolidHistoryRestoresByteAndTrimmedLength) {
     CHECK((doc.GetTileset().solid == std::vector<u8>{0, 0, 1}) && !doc.CanRedo());
 }
 
+AETHER_TEST(TilemapEditor_LargeArtIdsCanBePaintedButNotFlaggedSolid) {
+    TilemapData map;
+    map.Resize(3, 3);
+    map.AddLayer("Terrain");
+    Tileset tiles;
+    tiles.texture = assets::NewAssetGuid();
+    tiles.texture_width = tiles.texture_height = 1025;
+    tiles.tile_width = tiles.tile_height = 1;
+    TilemapEditDocument doc(std::move(map), std::move(tiles));
+    constexpr i32 limit = 1 << 20;
+    const auto revision = doc.Revision();
+    doc.SetSolid(limit, true);
+    CHECK(!doc.GetTileset().IsSolid(limit) && !doc.CanUndo() && doc.Revision() == revision);
+    doc.SetSolid(limit - 1, true);
+    CHECK(doc.GetTileset().IsSolid(limit - 1) && doc.CanUndo());
+    doc.brush = limit;
+    doc.Apply(0, 0);
+    CHECK(doc.Map().Get(0, 0, 0) == limit && !doc.HasOutOfGridBrush());
+    CHECK(doc.Undo() && doc.Map().Get(0, 0, 0) == kEmpty && doc.GetTileset().IsSolid(limit - 1));
+    CHECK(doc.Undo() && !doc.GetTileset().IsSolid(limit - 1));
+}
+
 AETHER_TEST(TilemapEditor_LayersSolidsAndResize) {
     TilemapEditDocument doc = Doc();
     CHECK(doc.Map().layers.size() == 1 && !doc.RemoveLayer(0)); // the last layer stays

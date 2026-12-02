@@ -5,6 +5,7 @@
 #include "aether/assets/gltf_references.h"
 #include "aether/assets/image.h"
 #include "aether/assets/importer.h"
+#include "aether/assets/tileset_format.h"
 #include "aether/cook/mesh_cook.h"
 #include "aether/cook/texture_cook.h"
 #include "aether/core/log.h"
@@ -298,6 +299,14 @@ std::string Check2DReference(const AssetRecord& record, const std::vector<u8>& b
         const auto clip_problem = CheckSpriteClipFrames(document, stored.frames);
         if (!clip_problem.empty()) return clip_problem;
     } else if (!tilemap) {
+        // The file limit applies even to tilesets with no texture grid.
+        if (const auto solid = document.find("solid"); solid != document.end() && solid->is_array()) {
+            for (const auto& value : *solid) {
+                if (value.is_number_integer() && (value.is_number_unsigned() || value.get<i64>() >= 0) &&
+                    value.get<u64>() >= assets::kTilesetSolidIdLimit)
+                    return "solid tile index " + std::to_string(value.get<u64>()) + " exceeds the tileset format limit";
+            }
+        }
         const auto rules = document.find("autotiles");
         if (rules == document.end() || rules->is_array())
             checks.tileset_rule_counts.emplace(record.guid, rules == document.end() ? 0 : rules->size());

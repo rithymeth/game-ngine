@@ -1584,6 +1584,33 @@ AETHER_TEST(Openers_TilemapDropRefusesAnUnreadableTileset) {
     CHECK(scene.Entities().size() == before && !scene.CanUndo() && scene.CanRedo());
 }
 
+AETHER_TEST(Openers_StrictShippingRejectsTilesetSolidIdsThePlayerCannotLoad) {
+    ProjectPaths paths;
+    FreshProject("tileset_solid_format_limit", paths);
+    WriteScene(paths.content / "Main.ascene");
+    std::string error;
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Main.ascene";
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    options.always_cook = {"Collision.atileset"};
+    options.output_dir = paths.root / "Good";
+    const auto path = paths.content / "Collision.atileset";
+    // Procedural collision-only tilesets may have no texture. The file limit
+    // still applies, even when there's no art grid to validate.
+    Write(path, R"({"$type":"Tileset","tile_size":[1,1],"solid":[1048575]})");
+    CHECK(cook::Cook(options).ok);
+    Write(path, R"({"$type":"Tileset","tile_size":[1,1],"solid":[1048576]})");
+    options.output_dir = paths.root / "Bad";
+    const auto result = cook::Cook(options);
+    CHECK(!result.ok && result.error.find("Collision.atileset: solid tile index 1048576 exceeds the tileset format limit") != std::string::npos);
+    CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+}
+
 AETHER_TEST(Openers_AuthoredTilemapWorksInAnIndependentStrictShippingPackage) {
     ProjectPaths paths;
     FreshProject("place_authored_tilemap", paths);

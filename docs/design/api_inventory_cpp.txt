@@ -1624,6 +1624,7 @@
   u32 MipHeight(usize level)const
   u32 MipWidth(usize level)const
   u32 Version()const override
+[engine/include/aether/assets/tileset_format.h] experimental
 [engine/include/aether/assets/vcs.h] experimental
   type enum class VcsState
   type struct VcsStatus

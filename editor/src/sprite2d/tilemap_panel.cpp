@@ -1,6 +1,7 @@
 #include "tilemap_panel.h"
 
 #include "aether/assets/asset_database.h"
+#include "aether/assets/tileset_format.h"
 
 #include <imgui.h>
 #include <misc/cpp/imgui_stdlib.h>
@@ -632,12 +633,19 @@ void TilemapPanel::DrawPalette() {
                               static_cast<u32>(doc_.brush) >= count;
     if (doc_.brush >= 0) {
         bool solid = ts.IsSolid(doc_.brush);
-        ImGui::BeginDisabled(outside_grid && !solid);
+        const bool outside_solid_range = doc_.brush >= assets::kTilesetSolidIdLimit;
+        ImGui::BeginDisabled((outside_grid || outside_solid_range) && !solid);
         if (ImGui::Checkbox("Tile blocks movement", &solid)) doc_.SetSolid(doc_.brush, solid);
         ImGui::EndDisabled();
-        if (outside_grid && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip(solid ? "Clear this collision flag: the tile is outside the current tileset."
-                                    : "Pick a tile from the palette to set collision.");
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (outside_grid)
+                ImGui::SetTooltip(solid ? "Clear this collision flag: the tile is outside the current tileset."
+                                        : "Pick a tile from the palette to set collision.");
+            else if (outside_solid_range)
+                ImGui::SetTooltip(solid ? "Clear this collision flag: the tile ID exceeds the format limit."
+                                        : "This tile can be painted, but collision flags stop at tile ID %d.",
+                                  assets::kTilesetSolidIdLimit - 1);
+        }
     }
 
     ImGui::SeparatorText("Autotiles");

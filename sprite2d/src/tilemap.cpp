@@ -1,4 +1,5 @@
 #include "aether/sprite2d/tilemap.h"
+#include "aether/assets/tileset_format.h"
 #include "aether/core/json_util.h"
 
 #include "aether/platform/filesystem.h"
@@ -178,7 +179,7 @@ bool TilesetFromJsonImpl(const nlohmann::json& data, Tileset& out, std::string* 
     for (const nlohmann::json& s : data.value("solid", nlohmann::json::array())) {
         i32 tile = 0;
         if (!ReadSigned(s, tile)) return fail("solid tile indices need whole numbers in range");
-        if (tile >= (1 << 20)) return fail("a solid tile index is too large");
+        if (tile >= assets::kTilesetSolidIdLimit) return fail("a solid tile index is too large");
         t.SetSolid(tile, true);
     }
     for (const nlohmann::json& a : data.value("autotiles", nlohmann::json::array())) {
@@ -207,6 +208,15 @@ bool LoadTileset(const std::filesystem::path& file, Tileset& out, std::string* e
     return ReadJsonFile(file, data, error) && TilesetFromJson(data, out, error);
 }
 bool SaveTileset(const std::filesystem::path& file, const Tileset& t, std::string* error) {
+    if (t.solid.size() > assets::kTilesetSolidIdLimit) {
+        const auto invalid = std::find_if(t.solid.begin() + assets::kTilesetSolidIdLimit, t.solid.end(),
+                                          [](u8 flag) { return flag != 0; });
+        if (invalid != t.solid.end()) {
+            if (error) *error = "Couldn't write " + file.string() + ": solid tile index " +
+                                std::to_string(invalid - t.solid.begin()) + " exceeds the tileset format limit";
+            return false;
+        }
+    }
     try {
         return WriteJsonText(file, TilesetToJson(t).dump(2), error);
     } catch (const nlohmann::json::type_error&) {

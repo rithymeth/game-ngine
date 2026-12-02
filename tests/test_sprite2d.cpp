@@ -457,6 +457,27 @@ AETHER_TEST(Sprite2D_TilesetRejectsTruncatedTileIds) {
     CHECK(out.autotiles.size() == 1 && out.autotiles[0].tiles[0] == 3 && out.autotiles[0].tiles[7] == kEmpty);
 }
 
+AETHER_TEST(Sprite2D_TilesetSaveKeepsLastReopenableSolidFlag) {
+    Tileset tiles;
+    tiles.texture_width = tiles.texture_height = 1025;
+    tiles.tile_width = tiles.tile_height = 1;
+    constexpr i32 limit = 1 << 20; // Existing on-disk format boundary, not the art grid.
+    const auto path = std::filesystem::temp_directory_path() / "aether-solid-id-boundary.atileset";
+    CHECK(tiles.TileCount() == 1050625);
+    tiles.SetSolid(limit - 1, true);
+    tiles.solid.resize(limit + 1); // An unused trailing byte is not serialized.
+    std::string error;
+    if (!SaveTileset(path, tiles, &error)) { CHECK(false); return; }
+    Tileset loaded;
+    CHECK(LoadTileset(path, loaded, &error) && loaded.IsSolid(limit - 1));
+    tiles.SetSolid(limit, true);
+    CHECK(!SaveTileset(path, tiles, &error));
+    CHECK(error.find("solid tile index 1048576") != std::string::npos);
+    CHECK(LoadTileset(path, loaded, &error) && loaded.IsSolid(limit - 1) && !loaded.IsSolid(limit));
+    f32 uv[4];
+    CHECK(loaded.Uv(limit, uv)); // Larger art IDs remain valid.
+}
+
 AETHER_TEST(Sprite2D_TilemapEditingAndAutotiles) {
     TilemapData map;
     map.tileset = Guid();
