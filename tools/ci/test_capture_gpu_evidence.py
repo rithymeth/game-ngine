@@ -84,6 +84,13 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence["driver_version"], "1234")
         self.assertEqual(evidence["driver_version_source"], "player")
 
+        result, output = self.run_capture(
+            self.player(self.receipt(driver_version="")), "--driver-version", "32.0.15.6094")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        evidence = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(evidence["driver_version"], "32.0.15.6094")
+        self.assertEqual(evidence["driver_version_source"], "operator")
+
     def test_refuses_uncontrolled_or_incomplete_evidence(self):
         cases = [
             (self.receipt(kind="software"), 0, True, ["--driver-version", "1"], "requested hardware backend"),

@@ -103,8 +103,17 @@ def main(argv=None):
         raise SystemExit("hardware receipt did not report a submitted GPU frame")
     if not adapter.get("name") or not adapter.get("vendor_id") or not adapter.get("device_id"):
         raise SystemExit("hardware receipt is missing adapter identity")
-    driver = adapter.get("driver_version") or adapter.get("driver_version_raw") or args.driver_version
-    if driver in (None, ""):
+    driver = None
+    driver_source = None
+    for field in ("driver_version", "driver_version_raw"):
+        if adapter.get(field) not in (None, ""):
+            driver = adapter[field]
+            driver_source = "player"
+            break
+    if driver is None and args.driver_version not in (None, ""):
+        driver = args.driver_version
+        driver_source = "operator"
+    if driver is None:
         raise SystemExit("driver version is missing; pass --driver-version from the test machine")
     if not screenshot.is_file():
         raise SystemExit("hardware run did not write the requested screenshot")
@@ -121,7 +130,7 @@ def main(argv=None):
         "platform": {"system": platform.system(), "release": platform.release(), "machine": platform.machine()},
         "adapter": adapter,
         "driver_version": str(driver),
-        "driver_version_source": "player" if ("driver_version" in adapter or "driver_version_raw" in adapter) else "operator",
+        "driver_version_source": driver_source,
         "player": {"name": player.name, "sha256": digest(player)},
         "capture": {"name": screenshot.name, "sha256": digest(screenshot), **capture},
         "run": {"backend": args.backend, "frames": args.frames, "size": args.size,
