@@ -68,16 +68,18 @@ u32 Tileset::TileCount() const {
 }
 
 bool Tileset::Uv(i32 tile, f32 out[4]) const {
+    if (!out || tile < 0 || tile_height == 0) return false;
     const u32 columns = Columns();
-    if (!out || tile < 0 || texture_width == 0 || texture_height == 0 || columns == 0 ||
-        static_cast<u32>(tile) >= TileCount()) return false;
+    if (columns == 0) return false;
     const u32 col = static_cast<u32>(tile) % columns;
     const u32 row = static_cast<u32>(tile) / columns;
     const u64 x = static_cast<u64>(margin) + static_cast<u64>(col) * (static_cast<u64>(tile_width) + spacing);
     const u64 y = static_cast<u64>(margin) + static_cast<u64>(row) * (static_cast<u64>(tile_height) + spacing);
     const u64 right = x + tile_width;
     const u64 bottom = y + tile_height;
-    if (right > texture_width || bottom > texture_height) return false;
+    // Columns() guarantees the right margin fits. Check the bottom
+    // margin directly instead of dividing again to compute the row count.
+    if (bottom + margin > texture_height) return false;
     out[0] = static_cast<f32>(x) / static_cast<f32>(texture_width);
     out[1] = static_cast<f32>(y) / static_cast<f32>(texture_height);
     out[2] = static_cast<f32>(right) / static_cast<f32>(texture_width);

@@ -381,6 +381,32 @@ AETHER_TEST(Sprite2D_TilesetGeometryAndJson) {
     CHECK(!TilesetFromJson(nlohmann::json::parse(R"({"$type":"Tileset","autotiles":[{"name":"x","tiles":[1]}]})"), back, &error));
 }
 
+AETHER_TEST(Sprite2D_TilesetUvRespectsBottomMarginAndSignedTileIds) {
+    Tileset t;
+    t.texture_width = 36;
+    t.texture_height = 38;
+    t.tile_width = t.tile_height = 16;
+    t.margin = 2;
+    t.spacing = 2;
+    f32 uv[4]{};
+    CHECK(t.Columns() == 1 && t.Rows() == 2 && t.Uv(1, uv));
+    CHECK(Near(uv[3], 36.0f / 38.0f));
+    t.texture_height = 37; // The tile rectangle still fits, but its bottom margin doesn't.
+    CHECK(t.Rows() == 1 && !t.Uv(1, uv));
+    CHECK(Near(uv[3], 36.0f / 38.0f)); // Failure leaves the output intact.
+    t.tile_height = 0;
+    CHECK(!t.Uv(0, uv));
+
+    t.texture_width = 1;
+    t.texture_height = std::numeric_limits<u32>::max();
+    t.tile_width = t.tile_height = 1;
+    t.margin = t.spacing = 0;
+    const i32 last = std::numeric_limits<i32>::max();
+    CHECK(t.TileCount() == static_cast<u32>(last) + 1 && t.Uv(last, uv));
+    t.tile_height = t.spacing = t.texture_height;
+    CHECK(!t.Uv(last, uv)); // Huge strides must not wrap back into the grid.
+}
+
 AETHER_TEST(Sprite2D_TilesetRejectsNarrowedGeometryWithoutChangingTheOutput) {
     using Json = nlohmann::json;
     Tileset out;
