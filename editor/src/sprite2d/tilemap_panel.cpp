@@ -844,6 +844,7 @@ void TilemapPanel::DrawCanvas() {
         constexpr u8 kBlocked = 1, kInvalidPaint = 2;
         const usize visible_count = columns * static_cast<usize>(top - bottom);
         std::vector<u8> marks(show_solid || grid_tiles != 0 ? visible_count : 0);
+        bool has_marks = false;
         for (usize layer = 0; layer < map.layers.size(); ++layer) {
             const bool draw_art = !solo_layer_art || layer == doc_.active_layer;
             const bool mark_solid = show_solid && map.layers[layer].collides;
@@ -860,6 +861,7 @@ void TilemapPanel::DrawCanvas() {
                     if (invalid_paint(raw)) {
                         if (marks.empty()) marks.resize(visible_count);
                         marks[visible_cell(x, y)] |= kInvalidPaint;
+                        has_marks = true;
                     }
                     if (!draw_art && !mark_solid) continue;
                     const i32 tile = raw >= kEmpty ? raw : ResolveTile(map, ts, layer, x, y);
@@ -869,16 +871,23 @@ void TilemapPanel::DrawCanvas() {
                         const ImVec2 b(a.x + zoom, a.y + zoom);
                         if (!DrawTileArt(dl, a, b, tile)) dl->AddRectFilled(a, b, TileColor(tile));
                     }
-                    if (mark_solid && ts.IsSolid(tile)) marks[visible_cell(x, y)] |= kBlocked;
+                    if (mark_solid && ts.IsSolid(tile)) {
+                        marks[visible_cell(x, y)] |= kBlocked;
+                        has_marks = true;
+                    }
                 }
             }
         }
-        // Draw map diagnostics once per visible cell, after all tile art.
-        if (!marks.empty()) {
+        // Draw map diagnostics after all tile art, but skip the pass when
+        // no visible cell actually has a marker.
+        if (has_marks) {
+            const auto marked = [](u8 flags) { return flags != 0; };
             for (i32 y = bottom; y < top; ++y) {
-                for (i32 x = left; x < right; ++x) {
-                    const u8 flags = marks[visible_cell(x, y)];
-                    if (flags == 0) continue;
+                const u8* const first = marks.data() + visible_cell(left, y);
+                const u8* const end = first + columns;
+                for (const u8* hit = std::find_if(first, end, marked); hit != end; hit = std::find_if(hit + 1, end, marked)) {
+                    const i32 x = left + static_cast<i32>(hit - first);
+                    const u8 flags = *hit;
                     const ImVec2 a(to_screen_x(x), to_screen_y(y));
                     const ImVec2 b(a.x + zoom, a.y + zoom);
                     if (flags & kBlocked) dl->AddRect(a, b, IM_COL32(220, 40, 40, 255), 0, 0, 1.5f);
