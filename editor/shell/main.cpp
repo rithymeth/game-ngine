@@ -229,7 +229,7 @@ void DrawEditor(EditorWorkspace& workspace, LayoutState& layouts, const char* ba
     // The status bar's platform segment is the host's to name ("Windows · Vulkan").
     if (backend_label != nullptr) workspace.SetBackendLabel(backend_label);
     if (ImGui::BeginMainMenuBar()) {
-        ImGui::TextColored(ImVec4(0.36f, 0.62f, 1.0f, 1.0f), "AETHER"); // the concept's mark at the bar's left
+        ImGui::TextColored(ImVec4(0.42f, 0.66f, 0.98f, 1.0f), "AETHER"); // the concept's mark at the bar's left
         ImGui::SameLine(0.0f, 12.0f);
         workspace.DrawProjectChip(); // "Ironvale · All changes saved", between the mark and the menus
         ImGui::SameLine(0.0f, 12.0f);
@@ -267,26 +267,37 @@ void DrawEditor(EditorWorkspace& workspace, LayoutState& layouts, const char* ba
     }
     DrawSaveLayoutPopup(layouts);
 
-    // The workspaces run across the top as the concept draws them, the toolbar claims the strip below, and the status
-    // bar the one along the bottom, so the dockspace fills what is left.
+    // Each strip is exactly one control tall. The thickness includes the bar's own padding, or the buttons draw
+    // through into the strip above and below.
+    const auto bar = [](float padding_y) {
+        return ImGui::GetFrameHeight() + padding_y * 2.0f;
+    };
     ImGuiViewport* viewport = ImGui::GetMainViewport();
-    if (ImGui::BeginViewportSideBar("##workspaces", viewport, ImGuiDir_Up, ImGui::GetFrameHeight(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 4.0f));
+    if (ImGui::BeginViewportSideBar("##workspaces", viewport, ImGuiDir_Up, bar(4.0f), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
         workspace.DrawWorkspaceStrip(backend_label);
     }
     ImGui::End();
-    if (ImGui::BeginViewportSideBar("##toolbar", viewport, ImGuiDir_Up, ImGui::GetFrameHeight(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
+    ImGui::PopStyleVar();
+    // A shorter frame keeps Save, the gizmo and the view controls on one line.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 3.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 3.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 2.0f));
+    if (ImGui::BeginViewportSideBar("##toolbar", viewport, ImGuiDir_Up, bar(3.0f), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
         workspace.DrawMainToolbar();
     }
     ImGui::End();
-    // The open documents, as tabs, on their own strip under the toolbar.
-    if (ImGui::BeginViewportSideBar("##document_tabs", viewport, ImGuiDir_Up, ImGui::GetFrameHeight(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
+    ImGui::PopStyleVar(3);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 4.0f));
+    if (ImGui::BeginViewportSideBar("##document_tabs", viewport, ImGuiDir_Up, bar(4.0f), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
         workspace.DrawDocumentTabs();
     }
     ImGui::End();
-    if (ImGui::BeginViewportSideBar("##status", viewport, ImGuiDir_Down, ImGui::GetFrameHeight(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
+    if (ImGui::BeginViewportSideBar("##status", viewport, ImGuiDir_Down, bar(4.0f), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {
         workspace.DrawStatusBar();
     }
     ImGui::End();
+    ImGui::PopStyleVar();
 
     const ImGuiID dockspace = ImGui::DockSpaceOverViewport(0, viewport);
     if (viewport->WorkSize.x > 1.0f && viewport->WorkSize.y > 1.0f) {
@@ -381,8 +392,8 @@ int main(int argc, char** argv) {
         ImGuiIO& io = ImGui::GetIO();
         io.IniFilename = nullptr; // set below, once it is known whether this run remembers anything
         io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-        // Shortcuts use Ctrl everywhere: the engine's key set has no Cmd key
-        // yet, so ImGui's macOS Ctrl/Cmd swap would leave none reachable.
+        // Keep physical Ctrl for shared editor commands. Panels with native
+        // macOS shortcuts can bind Command locally without swapping all keys.
         io.ConfigMacOSXBehaviors = false;
         ApplyEditorTheme();
         ImGuiVulkanHost host(*device, *swap_chain);
@@ -431,6 +442,7 @@ int main(int argc, char** argv) {
         GameViewPanel game_view_panel;
         LiveGameView game_view(*device, workspace.Scene(), [&workspace] { return workspace.ProjectFile(); });
         game_view_panel.surface = &game_view;
+        workspace.SetGameplaySourceProvider([&] { return game_view.GameplaySource(workspace.Scene().Document()); });
         workspace.Extensions().AddPanel({"Game View", "Scene",
                                          [&game_view_panel, &workspace, &frame_dt] { game_view_panel.Draw(workspace.Scene().Document(), frame_dt); },
                                          "shell"});
@@ -496,11 +508,12 @@ int main(int argc, char** argv) {
         // A last session that did not end cleanly left an autosave; offer it once the editor is up. Headless runs
         // (tests, screenshots) skip it: nothing there can answer the prompt, and the answer must not be "discard".
         if (!headless) workspace.OfferRecovery();
+        ImGuiWindowInput window_input;
         for (i32 frame = 0; !quit && (max_frames < 0 || frame < max_frames); ++frame) {
             if (window) {
                 if (!window->PumpMessages()) break;
                 const std::vector<WindowEvent> events = window->TakeEvents();
-                FeedImGuiEvents(events, io);
+                window_input.Feed(events, io);
                 if (window->IsMinimized()) continue;
                 if (resized) {
                     device->WaitForFence(fence);
@@ -530,6 +543,8 @@ int main(int argc, char** argv) {
             if (frame > 0 && frame % 300 == 0) workspace.RefreshSourceControl(); // a checkout outside the editor shows up within a few seconds
             select_pending();
             DrawEditor(workspace, layouts, backend_label);
+            // Keep a started preview ticking, or allow Stop to release it, even if Game View is hidden.
+            game_view_panel.EndHostFrame(workspace.Scene().Document(), frame_dt);
             ImGui::Render();
 
             device->WaitForFence(fence); // one command list: the last frame must be done with it

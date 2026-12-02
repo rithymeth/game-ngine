@@ -1,6 +1,7 @@
 #include "gameplay/gameplay_debugger_document.h"
 
 #include "aether/ecs/component.h"
+#include "aether/scene/components.h"
 
 #include <algorithm>
 #include <cctype>
@@ -23,10 +24,10 @@ bool EntityLess(Entity a, Entity b) { return a.index != b.index ? a.index < b.in
 
 } // namespace
 
-void GameplayDebuggerDocument::Rebuild() {
+void GameplayDebuggerDocument::Rebuild(bool selected_only) {
     entities_.clear();
     total_ = 0;
-    if (world_ == nullptr) return;
+    if (world_ == nullptr || (selected_only && !Alive(selected_))) return;
     std::vector<Entity> found;
     const auto collect = [&](ComponentId id) {
         world_->ForEachArchetype([&](const Archetype& a) {
@@ -43,7 +44,7 @@ void GameplayDebuggerDocument::Rebuild() {
     collect(GetComponentId<TagContainer>());
     std::sort(found.begin(), found.end(), EntityLess);
     found.erase(std::unique(found.begin(), found.end()), found.end());
-    if (!selected_.IsNull()) {
+    if (selected_only) {
         found.erase(std::remove_if(found.begin(), found.end(), [&](Entity e) { return e != selected_; }), found.end());
     }
     total_ = found.size();
@@ -53,6 +54,9 @@ void GameplayDebuggerDocument::Rebuild() {
         DebugEntityRows rows;
         rows.entity = e;
         rows.label = "Entity " + std::to_string(e.index);
+        if (const EntityName* name = world_->GetComponent<EntityName>(e); name != nullptr && !name->value.empty()) {
+            rows.label = name->value + " (" + rows.label + ")";
+        }
         const bool entity_matches = !filter.empty() && Has(rows.label, filter);
         const auto keep = [&](const std::string& name) { return filter.empty() || entity_matches || Has(name, filter); };
         if (const AttributeSet* set = world_->GetComponent<AttributeSet>(e)) {
@@ -122,26 +126,26 @@ std::string GameplayDebuggerDocument::SetBase(Entity entity, const std::string& 
 
 std::string GameplayDebuggerDocument::RemoveEffect(Entity entity, u32 handle) {
     if (!Alive(entity)) return "No such entity.";
-    if (EffectSystem* sys = effect_system_) {
-        return sys->Remove(handle) ? "Removed the effect." : "No such effect.";
-    }
     EffectContainer* c = world_->GetComponent<EffectContainer>(entity);
     if (c == nullptr) return "No such effect.";
     const auto it = std::find_if(c->active.begin(), c->active.end(), [&](const ActiveEffect& a) { return a.handle == handle; });
     if (it == c->active.end()) return "No such effect.";
+    if (EffectSystem* sys = effect_system_) {
+        return sys->Remove(handle) ? "Removed the effect." : "No such effect.";
+    }
     c->active.erase(it); // no system to release its tags and modifiers: the next run rebuilds them
     return "Removed the effect (no running system: its modifiers go on the next play).";
 }
 
 std::string GameplayDebuggerDocument::CancelAbility(Entity entity, u32 handle) {
     if (!Alive(entity)) return "No such entity.";
-    if (AbilitySystem* sys = ability_system_) {
-        return sys->Cancel(handle) ? "Cancelled the ability." : "No such running ability.";
-    }
     AbilityContainer* c = world_->GetComponent<AbilityContainer>(entity);
     if (c == nullptr) return "No such running ability.";
     const auto it = std::find_if(c->active.begin(), c->active.end(), [&](const ActiveAbility& a) { return a.handle == handle; });
     if (it == c->active.end()) return "No such running ability.";
+    if (AbilitySystem* sys = ability_system_) {
+        return sys->Cancel(handle) ? "Cancelled the ability." : "No such running ability.";
+    }
     c->active.erase(it);
     return "Cancelled the ability (no running system: its tags stay until they are removed).";
 }

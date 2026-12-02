@@ -2,6 +2,7 @@
 #include "aether/reflection/serialize.h"
 #include "test_framework.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -90,6 +91,30 @@ AETHER_TEST(Input_KeysAndDeviceState) {
     AETHER_CHECK(!state.IsDown(Key::Space));
 }
 
+AETHER_TEST(Input_WheelSamplesKeepTheirPositionsUntilReset) {
+    InputState state;
+    state.AddWheel(1.0f); // before any pointer location was reported
+    state.SetPointer(0, 10, 20, false, true);
+    state.AddWheel(-2.0f);
+    state.SetPointer(0, 30, 40, false, true);
+    state.AddWheel(1.0f);
+    const auto samples = state.WheelSamples();
+    AETHER_CHECK(state.Value(Key::MouseWheel) == 0.0f && state.WheelWithoutPosition() == 1.0f);
+    AETHER_CHECK(samples.size() == 2);
+    if (samples.size() == 2) {
+        AETHER_CHECK(samples[0].x == 10 && samples[0].y == 20 && samples[0].delta == -2.0f);
+        AETHER_CHECK(samples[1].x == 30 && samples[1].y == 40 && samples[1].delta == 1.0f);
+    }
+    state.SetAxis(Key::MouseWheel, 0.5f); // a raw assignment replaces prior samples
+    AETHER_CHECK(state.WheelSamples().empty() && state.WheelWithoutPosition() == 0.5f);
+    state.AddWheel(-1.0f);
+    state.EndFrame();
+    AETHER_CHECK(state.WheelSamples().empty() && state.WheelWithoutPosition() == 0.0f && state.Value(Key::MouseWheel) == 0.0f);
+    state.AddWheel(-1.0f);
+    state.Clear();
+    AETHER_CHECK(state.WheelSamples().empty() && state.WheelWithoutPosition() == 0.0f && state.Value(Key::MouseWheel) == 0.0f);
+}
+
 AETHER_TEST(Input_ModifiersBuildAxes) {
     // WASD into a 2D Move action, the Enhanced Input way.
     InputModifier swizzle = Modifier(ModifierType::Swizzle);
@@ -172,6 +197,42 @@ AETHER_TEST(Input_PressReleaseAndHold) {
     // Triggered fires every frame an action is triggered (as with Down).
     AETHER_CHECK((h.Frames(Key::E, true, 3) == Events{"Charge:Triggered", "Charge:Triggered", "Charge:Triggered"}));
     AETHER_CHECK(h.system.IsTriggered("Charge") && Near(h.system.GetAction("Charge").triggered_time, 0.3f));
+}
+
+AETHER_TEST(Input_OneShotHoldWaitsForChord) {
+    Harness h;
+    InputMappingContext context;
+    context.name = "HoldChord";
+    InputTrigger chord = Trigger(TriggerType::Chord);
+    chord.chord_action = "Shift";
+    context.bindings = {Bind("Shift", Key::LeftShift),
+                        Bind("Charge", Key::E, {Trigger(TriggerType::Hold, 0.2f), chord})};
+    h.system.AddContext(context);
+
+    h.Frames(Key::E, true, 5); // Past the hold threshold, but the chord is not ready.
+    AETHER_CHECK(h.system.GetAction("Charge").phase == ActionPhase::Ongoing);
+    h.state.SetButton(Key::LeftShift, true);
+    h.Frames(Key::E, true, 1);
+    AETHER_CHECK(h.system.IsTriggered("Charge"));
+
+    const Events after = h.Frames(Key::E, true, 3);
+    AETHER_CHECK(std::count(after.begin(), after.end(), "Charge:Triggered") == 0);
+    h.Frames(Key::E, false, 1);
+    const Events rearmed = h.Frames(Key::E, true, 5);
+    AETHER_CHECK(std::count(rearmed.begin(), rearmed.end(), "Charge:Triggered") == 1);
+}
+
+AETHER_TEST(Input_OneShotHoldWaitsForAllHoldThresholds) {
+    Harness h;
+    InputMappingContext context;
+    context.name = "TwoHolds";
+    context.bindings = {Bind("Charge", Key::E, {Trigger(TriggerType::Hold, 0.1f),
+                                              Trigger(TriggerType::Hold, 0.3f)})};
+    h.system.AddContext(context);
+
+    AETHER_CHECK((h.Frames(Key::E, true, 3) == Events{"Charge:Started"}));
+    AETHER_CHECK((h.Frames(Key::E, true, 1) == Events{"Charge:Triggered"}));
+    AETHER_CHECK((h.Frames(Key::E, true, 2) == Events{"Charge:Completed"}));
 }
 
 AETHER_TEST(Input_TapDoubleTapAndChord) {

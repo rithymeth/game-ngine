@@ -3,6 +3,7 @@
 #include "aether/platform/filesystem.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 
 namespace aether::loc {
@@ -27,7 +28,32 @@ bool IsLocalizeNode(const std::string& type) {
            type == "Call.Native:UI.SetTextKey";
 }
 
-void Walk(const Json& j, const std::string& where, const std::string& path, GatherReport& report) {
+struct WiredPins {
+    bool key = false;
+    bool default_text = false;
+};
+
+u32 ReadNodeId(const Json& value) {
+    if (!value.is_number_integer()) return 0;
+    const u64 id = value.get<u64>();
+    return id <= std::numeric_limits<u32>::max() ? static_cast<u32>(id) : 0;
+}
+
+std::map<u32, WiredPins> WiredLocalizationPins(const Json& links) {
+    std::map<u32, WiredPins> pins;
+    for (const Json& link : links) {
+        const auto to = link.find("to");
+        if (to == link.end() || !to->is_array() || to->size() != 2 || !(*to)[1].is_string()) continue;
+        const u32 id = ReadNodeId((*to)[0]);
+        if (id == 0) continue;
+        const auto& pin = (*to)[1].get_ref<const std::string&>();
+        if (pin == "key") pins[id].key = true;
+        if (pin == "default") pins[id].default_text = true;
+    }
+    return pins;
+}
+
+void Walk(const Json& j, const std::string& where, const std::string& path, GatherReport& report, WiredPins pins = {}) {
     if (j.is_array()) {
         usize i = 0;
         for (const Json& item : j) Walk(item, where, path + "/" + std::to_string(i++), report);
@@ -45,14 +71,32 @@ void Walk(const Json& j, const std::string& where, const std::string& path, Gath
     if (IsText(j, "hint_key")) add(j["hint_key"].get<std::string>(), IsText(j, "hint") ? j["hint"].get<std::string>() : std::string());
     if (IsText(j, "type") && IsLocalizeNode(j["type"].get<std::string>())) {
         const Json defaults = j.contains("defaults") && j["defaults"].is_object() ? j["defaults"] : Json::object();
-        if (IsText(defaults, "key") && !defaults["key"].get<std::string>().empty()) {
-            add(defaults["key"].get<std::string>(), IsText(defaults, "default") ? defaults["default"].get<std::string>() : std::string());
+        if (!pins.key && IsText(defaults, "key") && !defaults["key"].get<std::string>().empty()) {
+            const bool has_default = !pins.default_text && IsText(defaults, "default");
+            add(defaults["key"].get<std::string>(), has_default ? defaults["default"].get<std::string>() : std::string());
         } else {
             report.warnings.push_back(where + ": " + (path.empty() ? "/" : path) + ": a " + j["type"].get<std::string>() +
                                       " node's key isn't a literal, so it can't be gathered");
         }
     }
-    for (auto it = j.begin(); it != j.end(); ++it) Walk(it.value(), where, path + "/" + it.key(), report);
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        const std::string child_path = path + "/" + it.key();
+        const auto links = it.key() == "nodes" && it->is_array() ? j.find("links") : j.end();
+        if (links == j.end() || !links->is_array()) {
+            Walk(it.value(), where, child_path, report);
+            continue;
+        }
+        // IDs are local to each Blueprint graph, and incoming links win over
+        // the saved defaults that are retained for when the wire is removed.
+        const auto wired = WiredLocalizationPins(*links);
+        usize index = 0;
+        for (const Json& node : *it) {
+            const auto id = node.find("id");
+            const auto found = id != node.end() ? wired.find(ReadNodeId(*id)) : wired.end();
+            Walk(node, where, child_path + "/" + std::to_string(index++), report,
+                 found == wired.end() ? WiredPins{} : found->second);
+        }
+    }
 }
 
 } // namespace
@@ -66,7 +110,11 @@ GatherReport GatherContent(const stdfs::path& content_dir) {
     if (stdfs::is_directory(content_dir, ec)) {
         for (stdfs::recursive_directory_iterator it(content_dir, ec), end; !ec && it != end; it.increment(ec)) {
             if (!it->is_regular_file()) continue;
-            const std::string ext = it->path().extension().string();
+            std::string ext = it->path().extension().string();
+            // Match the asset database for ASCII extensions, without depending on the system locale.
+            for (char& c : ext) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
             if (ext == ".ascene" || ext == ".aprefab" || ext == ".aui" || ext == ".abp") files.push_back(it->path());
         }
     }
@@ -87,7 +135,7 @@ GatherReport GatherContent(const stdfs::path& content_dir) {
         GatherJson(doc, rel, raw);
     }
     for (std::string& w : raw.warnings) out.warnings.push_back(std::move(w));
-    std::map<std::string, GatheredText> by_key; // first seen wins (files are in path order)
+    std::map<std::string, GatheredText> by_key; // first nonempty source wins (files are in path order)
     for (const GatheredText& t : raw.entries) {
         const auto it = by_key.find(t.key);
         if (it == by_key.end()) {
@@ -95,8 +143,8 @@ GatherReport GatherContent(const stdfs::path& content_dir) {
         } else if (it->second.source != t.source && !t.source.empty() && !it->second.source.empty()) {
             out.warnings.push_back("The key '" + t.key + "' has two different texts: \"" + it->second.source + "\" (" + it->second.where + ") and \"" +
                                    t.source + "\" (" + t.where + "); the first is kept");
-        } else if (it->second.source.empty()) {
-            it->second.source = t.source; // a use with no text gets the one that has it
+        } else if (it->second.source.empty() && !t.source.empty()) {
+            it->second = t; // Keep the chosen text and its source location together.
         }
     }
     for (auto& [key, text] : by_key) out.entries.push_back(std::move(text));

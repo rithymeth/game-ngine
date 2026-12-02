@@ -39,6 +39,26 @@ AETHER_TEST(Loc_LanguageTagsNormalizeAndFallBack) {
     CHECK((FallbackChain("fr-CA", "fr") == std::vector<std::string>{"fr-CA", "fr"}));
 }
 
+AETHER_TEST(Loc_FallbackSkipsDanglingExtensionSingletons) {
+    CHECK((FallbackChain("zh-Hant-CN-x-private1-private2") ==
+           std::vector<std::string>{"zh-Hant-CN-x-private1-private2", "zh-Hant-CN-x-private1",
+                                    "zh-Hant-CN", "zh-Hant", "zh", "en"}));
+    CHECK((FallbackChain("x-studio") == std::vector<std::string>{"x-studio", "en"}));
+    CHECK((FallbackChain("en-0-demo") == std::vector<std::string>{"en-0-Demo", "en"}));
+}
+
+AETHER_TEST(Loc_MalformedExtensionColumnDoesNotShadowRegionalText) {
+    StringTable table;
+    CHECK(table.ImportCsv("key,en,km-KH,km-KH-u,km-KH-u-nu-latn\n"
+                          "play,Play,Regional,Incomplete,\n"
+                          "quit,Quit,Regional,Incomplete,Exact\n"));
+    Localizer localizer;
+    localizer.SetTable(&table);
+    localizer.SetLanguage("km-KH-u-nu-latn");
+    CHECK(localizer.Resolve(LocText{"play", "Play"}) == "Regional");
+    CHECK(localizer.Resolve(LocText{"quit", "Quit"}) == "Exact");
+}
+
 AETHER_TEST(Loc_StringTableSetFindRemove) {
     StringTable table;
     CHECK(table.Empty());
@@ -103,6 +123,23 @@ AETHER_TEST(Loc_CsvReportsProblems) {
     // Imports merge into what is there.
     CHECK(table.ImportCsv("key,en,fr\nb,bee,abeille\n"));
     CHECK(table.KeyCount() == 2 && *table.Find("fr", "b") == "abeille");
+}
+
+AETHER_TEST(Loc_CsvReportsDuplicateNormalizedLanguageColumns) {
+    StringTable table;
+    std::vector<std::string> errors;
+    CHECK(table.ImportCsv("key,pt_BR,PT-br,en\nplay,Jogar,Iniciar,Play\nquit,Sair,,Quit\n", &errors));
+    CHECK(errors.size() == 1);
+    if (!errors.empty()) {
+        CHECK(errors.front().find("Column 3") != std::string::npos);
+        CHECK(errors.front().find("pt-BR") != std::string::npos);
+        CHECK(errors.front().find("column 2") != std::string::npos);
+    }
+    const auto* play = table.Find("pt-BR", "play");
+    const auto* quit = table.Find("pt-BR", "quit");
+    CHECK(play != nullptr && *play == "Iniciar"); // later nonempty translation wins
+    CHECK(quit != nullptr && *quit == "Sair"); // an empty later cell is still no translation
+    CHECK((table.Languages() == std::vector<std::string>{"en", "pt-BR"}));
 }
 
 AETHER_TEST(Loc_PluralCategories) {
@@ -182,6 +219,30 @@ AETHER_TEST(Loc_LocalizerResolvesThroughTheChain) {
     CHECK(bare.Resolve(LocText{"k", "src"}) == "src" && bare.Resolve(LocText{"k", ""}) == "k");
 }
 
+AETHER_TEST(Loc_FallbackLookupTracksLanguageAndDefaultChanges) {
+    StringTable table;
+    table.Set("en", "play", "Play");
+    table.Set("pt", "play", "Jogar");
+    table.Set("fr", "play", "Jouer");
+    table.Set("fr", "retry", "Réessayer");
+    const LocText play{"play", "Start"}, retry{"retry", "Retry"};
+    Localizer localizer;
+    localizer.SetTable(&table);
+    CHECK(localizer.Resolve(play) == "Play" && !localizer.IsTranslated(retry));
+    localizer.SetLanguage("pt_BR");
+    CHECK(localizer.Resolve(play) == "Jogar" && !localizer.IsTranslated(retry));
+    localizer.SetDefaultLanguage("FR");
+    CHECK((localizer.Chain() == std::vector<std::string>{"pt-BR", "pt", "fr"}));
+    CHECK(localizer.Resolve(play) == "Jogar" && localizer.IsTranslated(retry));
+    localizer.SetLanguage("");
+    CHECK(localizer.Language() == "fr" && localizer.Resolve(play) == "Jouer");
+    CHECK((localizer.Chain() == std::vector<std::string>{"fr"}));
+    localizer.SetLanguage("ja");
+    localizer.SetDefaultLanguage("");
+    CHECK(localizer.Resolve(play) == "Play" && !localizer.IsTranslated(retry));
+    CHECK((localizer.Chain() == std::vector<std::string>{"ja", "en"}));
+}
+
 AETHER_TEST(Loc_FallbackEntriesUseTheLanguageTheyWereWrittenIn) {
     StringTable table;
     table.Set("en", "coins", "{count} coin{count|s}");
@@ -198,6 +259,46 @@ AETHER_TEST(Loc_FallbackEntriesUseTheLanguageTheyWereWrittenIn) {
     CHECK(localizer.Resolve("coins", &zero) == "0 moeda"); // The base pt entry was selected.
     localizer.SetLanguage("fr");
     CHECK(localizer.Resolve("coins", &zero) == "0 piece"); // Existing exact-language behavior stays intact.
+}
+
+AETHER_TEST(Loc_PortuguesePluralRulesKeepTheRegionWithExtensions) {
+    CHECK(PluralCategory("pt-PT", 0) == "other");
+    CHECK(PluralCategory("pt-PT-u-nu-latn", 0) == "other");
+    CHECK(PluralCategory("pt-Latn-PT-x-game", 0.5) == "other");
+    CHECK(PluralCategory(" PT_latn_pt_u_nu_latn ", 1) == "one");
+    CHECK(PluralCategory("pt-BR-u-nu-latn", 0) == "one");
+    CHECK(PluralCategory("pt-x-pt", 0) == "one"); // Private use is not a region.
+    CHECK(PluralCategory("pt-BR-x-pt", 0) == "one");
+
+    const FormatArgs zero{{"count", i64{0}}};
+    const LocText coins{"coins", "{count} moeda{count|s}"};
+    Localizer localizer;
+    localizer.SetDefaultLanguage("pt-PT-u-nu-latn");
+    localizer.SetLanguage("ja");
+    CHECK(localizer.Resolve(coins, &zero) == "0 moedas"); // Authored source uses the default locale.
+
+    StringTable table;
+    table.Set("pt-Latn-PT", "coins", coins.source);
+    localizer.SetTable(&table);
+    localizer.SetDefaultLanguage("pt-BR");
+    localizer.SetLanguage("pt-Latn-PT-x-game");
+    CHECK(localizer.IsTranslated(coins));
+    CHECK(localizer.Resolve(coins, &zero) == "0 moedas"); // Found text uses the entry's locale.
+}
+
+AETHER_TEST(Loc_KeyedSourceFallbackUsesTheDefaultLanguage) {
+    Localizer localizer;
+    localizer.SetLanguage("km-KH");
+    const FormatArgs one{{"count", i64{1}}}, zero{{"count", i64{0}}};
+    const LocText missing{"coins.missing", "{count} coin{count|s}"};
+    CHECK(localizer.Resolve(missing, &one) == "1 coin");
+    CHECK(localizer.Resolve(missing, &zero) == "0 coins");
+    CHECK(localizer.Resolve(missing) == missing.source);
+    CHECK(localizer.Resolve(LocText::Literal("{count|one:singular;other:other}"), &one) == "other");
+
+    localizer.SetDefaultLanguage("fr");
+    const LocText french{"coins.missing", "{count|one:piece;other:pieces}"};
+    CHECK(localizer.Resolve(french, &zero) == "piece");
 }
 
 AETHER_TEST(Loc_KhmerCountsUseOneFormAndEnglishFallbackKeepsItsSingular) {

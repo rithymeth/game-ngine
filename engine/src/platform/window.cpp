@@ -150,13 +150,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                 window->PushEvent(e);
                 break;
             }
-            case WM_CHAR: {
-                WindowEvent e;
-                e.type = WindowEventType::Char;
-                e.codepoint = static_cast<u32>(wparam);
-                window->PushEvent(e);
+            case WM_CHAR:
+                window->PushUtf16Character(static_cast<u16>(wparam));
                 break;
-            }
             case WM_SETFOCUS:
             case WM_KILLFOCUS: {
                 WindowBackendAccess::ApplyCursorClip(*window); // runs again below on SETFOCUS once the window is foreground

@@ -7,13 +7,33 @@
 #include <string>
 
 // Blueprint function library for quests (Phase 30 step 7c, §30.10), acting on
-// QuestSystem::Active(); without one everything returns false / 0 / "". The reply of the
+// the calling game's QuestSystem (or the active system for standalone calls).
+// With no system, queries return their inactive defaults. The reply of the
 // functions that start or change a quest is true if it worked. `Event.OnQuestStarted` (quest),
 // `Event.OnQuestProgress` (quest, objective, progress, required), `Event.OnQuestCompleted` (quest)
 // and `Event.OnQuestFailed` (quest) are what an entity's Blueprint hears. Kinds are "count",
 // "tag" and "flag".
 
 namespace aether::quest {
+
+class QuestSystem;
+
+// A synchronous library call uses its own QuestSystem, even when null.
+// Nested calls restore the previous selection on return.
+class QuestLibraryScope {
+public:
+    explicit QuestLibraryScope(QuestSystem* system);
+    ~QuestLibraryScope();
+    QuestLibraryScope(const QuestLibraryScope&) = delete;
+    QuestLibraryScope& operator=(const QuestLibraryScope&) = delete;
+
+    static QuestSystem* Current();
+
+private:
+    static thread_local const QuestLibraryScope* current_;
+    const QuestLibraryScope* previous_;
+    QuestSystem* system_;
+};
 
 struct Quests {
     static bool StartQuest(const Entity& owner, const std::string& quest);

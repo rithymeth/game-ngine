@@ -211,8 +211,8 @@ PictureChip PlaceChipRight(f32& right, f32 y, const char* text, const ImVec2& mo
 
 void DrawChip(ImDrawList* draw, const PictureChip& chip, const char* text, bool interactive, bool caret = false) {
     const bool lit = interactive && chip.hovered;
-    draw->AddRectFilled(chip.min, chip.max, lit ? Color(31, 35, 44, 235) : Color(15, 17, 22, 215), 4.0f);
-    draw->AddRect(chip.min, chip.max, lit ? Color(115, 125, 145, 235) : Color(58, 64, 76, 220), 4.0f);
+    draw->AddRectFilled(chip.min, chip.max, lit ? Color(40, 52, 74, 235) : Color(16, 18, 24, 210), 6.0f);
+    draw->AddRect(chip.min, chip.max, lit ? Color(120, 164, 224, 230) : Color(58, 66, 80, 200), 6.0f);
     const ImVec2 text_size = ImGui::CalcTextSize(text);
     const f32 text_x = chip.min.x + kChipPadding;
     draw->AddText(ImVec2(text_x, chip.min.y + (kChipHeight - text_size.y) * 0.5f), lit ? Color(242, 245, 250) : Color(204, 210, 220), text);
@@ -379,6 +379,7 @@ void SceneViewPanel::DrawLookToolbar() {
                              : ortho                                      ? "Orthographic"
                                                                           : "Perspective";
     if (drop("##look_projection", projection, look_.projection_min, look_.projection_max)) ImGui::OpenPopup("##look_projection_menu");
+    ImGui::SetItemTooltip("Perspective is a normal camera. Orthographic, Top, Front and Side are flat views.");
     if (ImGui::BeginPopup("##look_projection_menu")) {
         struct Choice {
             const char* label;
@@ -405,6 +406,7 @@ void SceneViewPanel::DrawLookToolbar() {
     ImGui::SameLine();
     // Wireframe is the boxes above the grid; Lit, Unlit and Normals are the shell's renderer.
     if (drop("##look_mode", kViewModes[static_cast<int>(mode)].name, look_.mode_min, look_.mode_max)) ImGui::OpenPopup("##look_mode_menu");
+    ImGui::SetItemTooltip("Wireframe draws the edges. Lit, Unlit and Normals are shaded pictures.");
     if (ImGui::BeginPopup("##look_mode_menu")) {
         for (const ViewModeEntry& entry : kViewModes) {
             if (item(entry.name, mode == entry.mode)) mode = entry.mode;
@@ -414,6 +416,7 @@ void SceneViewPanel::DrawLookToolbar() {
     ImGui::SameLine();
     // Show: the overlays, as checkboxes because several can be on at once.
     if (drop("##look_show", "Show", look_.show_min, look_.show_max)) ImGui::OpenPopup("##look_show_menu");
+    ImGui::SetItemTooltip("Extra drawings on the picture: the grid, icons, boxes, guides and collision.");
     if (ImGui::BeginPopup("##look_show_menu")) {
         struct Flag {
             const char* label;
@@ -421,10 +424,10 @@ void SceneViewPanel::DrawLookToolbar() {
             const char* tip;
         };
         const Flag flags[] = {{"Grid", &show.grid, "The ground grid"},
-                              {"Gizmos", &show.gizmos, "Cursors, cameras and lights"},
-                              {"Bounds", &show.bounds, "Each entity's box"},
-                              {"Helpers", &show.helpers, "Axes and other helpers"},
-                              {"Collision", &show.collision, "Collider wireframes"}};
+                              {"Gizmos", &show.gizmos, "Icons for cameras, lights and other helpers"},
+                              {"Bounds", &show.bounds, "A box around each object"},
+                              {"Helpers", &show.helpers, "Guide lines, including how to move the camera"},
+                              {"Collision", &show.collision, "Collision shapes"}};
         for (const Flag& flag : flags) {
             look_.items.emplace_back(flag.label);
             ImGui::Checkbox(flag.label, flag.value);
@@ -489,14 +492,39 @@ void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bound
         return std::string(text);
     };
     const std::string snap_before = snap_label();
+    const char* gizmo_text = tools_.Mode() == GizmoMode::Move ? "Move" : (tools_.Mode() == GizmoMode::Rotate ? "Rotate" : "Scale");
+    const auto chip_width = [](const char* text, bool caret) {
+        return ImGui::CalcTextSize(text).x + kChipPadding * 2.0f + (caret ? kChipCaret : 0.0f);
+    };
+    // The centre column is narrower than a full viewport. Drop the name, then Show, before the left chips run into
+    // the ones on the right. A wide view still draws every chip.
+    const char* mode_name = kViewModes[static_cast<int>(mode)].name;
+    const char* space_text = tools_.Space() == GizmoSpace::Local ? "Local" : "World";
+    const char* grid_text = show.grid ? "Grid on" : "Grid off";
+    float left_width = chip_width("Viewport 1", false) + kChipGap + chip_width(projection_text, true) + kChipGap +
+                       chip_width(mode_name, true) + kChipGap + chip_width(gizmo_text, true) + kChipGap + chip_width("Show", true);
+    const float right_width = chip_width(grid_text, false) + kChipGap + chip_width(snap_before.c_str(), false) + kChipGap + chip_width(space_text, false);
+    const float room = (end.x - 10.0f) - (origin.x + 10.0f);
+    bool draw_label = true;
+    bool draw_show = true;
+    if (left_width + kChipGap + right_width > room) {
+        left_width -= chip_width("Viewport 1", false) + kChipGap;
+        draw_label = false;
+    }
+    if (left_width + kChipGap + right_width > room) {
+        draw_show = false;
+    }
     f32 chip_x = origin.x + 10.0f;
     const f32 chip_y = origin.y + 10.0f;
-    const PictureChip viewport_label = PlaceChip(chip_x, chip_y, "Viewport 1", io.MousePos, false);
+    PictureChip viewport_label;
+    if (draw_label) viewport_label = PlaceChip(chip_x, chip_y, "Viewport 1", io.MousePos, false);
+    else viewport_label.min = viewport_label.max = ImVec2(origin.x + 10.0f, chip_y);
     const PictureChip projection_chip = PlaceChip(chip_x, chip_y, projection_text, io.MousePos, hovered, true);
-    const PictureChip view_mode_chip = PlaceChip(chip_x, chip_y, kViewModes[static_cast<int>(mode)].name, io.MousePos, hovered, true);
-    const char* gizmo_text = tools_.Mode() == GizmoMode::Move ? "Move" : (tools_.Mode() == GizmoMode::Rotate ? "Rotate" : "Scale");
+    const PictureChip view_mode_chip = PlaceChip(chip_x, chip_y, mode_name, io.MousePos, hovered, true);
     const PictureChip gizmo_chip = PlaceChip(chip_x, chip_y, gizmo_text, io.MousePos, hovered, true);
-    const PictureChip show_chip = PlaceChip(chip_x, chip_y, "Show", io.MousePos, hovered, true);
+    PictureChip show_chip;
+    if (draw_show) show_chip = PlaceChip(chip_x, chip_y, "Show", io.MousePos, hovered, true);
+    else show_chip.min = show_chip.max = ImVec2(chip_x, chip_y);
     f32 chip_right = end.x - 10.0f;
     const PictureChip grid_chip = PlaceChipRight(chip_right, chip_y, show.grid ? "Grid on" : "Grid off", io.MousePos, hovered);
     const PictureChip snap_chip = PlaceChipRight(chip_right, chip_y, snap_before.c_str(), io.MousePos, hovered);
@@ -526,11 +554,17 @@ void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bound
     }
     append(" · %d FPS", static_cast<int>(std::lround(io.Framerate)));
     stats_text_ = stats_text;
-    f32 bottom_left = origin.x + 10.0f;
     const f32 bottom_y = end.y - kChipHeight - 10.0f;
-    const PictureChip selection_chip = PlaceChip(bottom_left, bottom_y, selection_text.c_str(), io.MousePos, false);
     f32 bottom_right = end.x - 10.0f;
     const PictureChip stats_chip = PlaceChipRight(bottom_right, bottom_y, stats_text, io.MousePos, false);
+    f32 bottom_left = origin.x + 10.0f;
+    std::string selection_shown = selection_text;
+    const float selection_room = stats_chip.min.x - kChipGap - bottom_left - kChipPadding * 2.0f;
+    if (selection_room > 24.0f && ImGui::CalcTextSize(selection_shown.c_str()).x > selection_room) {
+        while (selection_shown.size() > 1 && ImGui::CalcTextSize((selection_shown + "...").c_str()).x > selection_room) selection_shown.pop_back();
+        selection_shown += "...";
+    }
+    const PictureChip selection_chip = PlaceChip(bottom_left, bottom_y, selection_shown.c_str(), io.MousePos, false);
 
     if (hovered && !pie && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         if (projection_chip.hovered) camera_.projection = ortho_now ? SceneViewProjection::Perspective : SceneViewProjection::Orthographic;
@@ -747,16 +781,16 @@ void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bound
     }
     // The chips last, above everything the picture holds: the viewport's name and look, the gizmo's space, snapping and
     // the grid, the selection and the counts.
-    DrawChip(draw, viewport_label, "Viewport 1", false);
+    if (viewport_label.max.x > viewport_label.min.x) DrawChip(draw, viewport_label, "Viewport 1", false);
     DrawChip(draw, projection_chip, drawn_projection, true, true);
     DrawChip(draw, view_mode_chip, drawn_mode, true, true);
     if (!pie) { // the look controls and the scene's summary are the editor's, not the game's
         DrawChip(draw, gizmo_chip, gizmo_text, true, true);
-        DrawChip(draw, show_chip, "Show", true, true);
+        if (show_chip.max.x > show_chip.min.x) DrawChip(draw, show_chip, "Show", true, true);
         DrawChip(draw, space_chip, tools_.Space() == GizmoSpace::Local ? "Local" : "World", true);
         DrawChip(draw, snap_chip, snap_label().c_str(), true);
         DrawChip(draw, grid_chip, show.grid ? "Grid on" : "Grid off", true);
-        DrawChip(draw, selection_chip, selection_text.c_str(), false);
+        DrawChip(draw, selection_chip, selection_shown.c_str(), false);
     }
     DrawChip(draw, stats_chip, stats_text, false);
     // The PIE banner, centered along the top: what the viewport is showing, and that Stop will discard the play session's edits.
@@ -825,10 +859,30 @@ void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bound
         ImGui::Checkbox("Collision", &show.collision);
         ImGui::EndPopup();
     }
-    if (show.helpers && !pie) {
-        draw->AddText(ImVec2(origin.x + 10.0f, bottom_y - ImGui::GetTextLineHeight() - 4.0f), Color(128, 135, 148),
-                      "right-drag: look + WASD/QE: fly   middle-drag / shift+drag: pan   wheel: zoom (speed flying)   click: select   F: focus   1-9 / Ctrl+1-9: bookmarks");
+    // With nothing selected, the picture says how to begin. Once something is selected the selection chip takes over.
+    if (show.helpers && !pie && document.Selection().empty()) {
+        const char* lines[] = {"Click an object to select it, or click its name on the left.",
+                               "Right-drag to look. WASD flies. The wheel zooms."};
+        const float max_width = std::max(40.0f, end.x - origin.x - 20.0f);
+        const float line_h = ImGui::GetTextLineHeight();
+        float y = bottom_y - 8.0f - line_h * 2.0f;
+        for (const char* line : lines) {
+            std::string shown(line);
+            if (ImGui::CalcTextSize(line).x > max_width) {
+                while (shown.size() > 1 && ImGui::CalcTextSize((shown + "...").c_str()).x > max_width) shown.pop_back();
+                shown += "...";
+            }
+            draw->AddText(ImVec2(origin.x + 10.0f, y), Color(186, 194, 206), shown.c_str());
+            y += line_h + 2.0f;
+        }
     }
+    if (projection_chip.hovered) ImGui::SetTooltip("Click to switch between a normal camera and a flat view.");
+    else if (view_mode_chip.hovered) ImGui::SetTooltip("Click to change how the scene is drawn: edges, lit, unlit or normals.");
+    else if (gizmo_chip.hovered) ImGui::SetTooltip("Click to switch Move, Rotate and Scale. W, E and R do the same.");
+    else if (show_chip.hovered) ImGui::SetTooltip("Click to choose extra drawings: grid, icons, boxes, guides and collision.");
+    else if (space_chip.hovered) ImGui::SetTooltip("Click to drag along the world's axes, or along the object's own axes.");
+    else if (snap_chip.hovered) ImGui::SetTooltip("Click to snap a drag to a fixed step.");
+    else if (grid_chip.hovered) ImGui::SetTooltip("Click to show or hide the ground grid.");
     draw->PopClipRect();
 }
 

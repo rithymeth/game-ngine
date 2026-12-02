@@ -290,6 +290,46 @@ AETHER_TEST(Aether01_PauseMenusFreezeCombatAndResume) {
     AETHER_CHECK(run.game->Stats().time > stats.time && run.game->GetWorld().GetComponent<Transform>(run.scout)->position.z > scout.z);
 }
 
+AETHER_TEST(Aether01_ControlsMenuPublishesScrolledSelectionAndAcceptsThatRow) {
+    using input::Key;
+    ProofRun run("controls-scroll");
+    const auto bindings = run.game->RebindableInputs();
+    constexpr i32 target = 6;
+    const i32 binding_count = static_cast<i32>(bindings.size());
+    AETHER_CHECK(binding_count > target);
+    if (binding_count <= target) return;
+    run.Tap(Key::Escape);
+    run.Tap(Key::Down);
+    run.Tap(Key::Down);
+    run.Tap(Key::Enter);
+    AETHER_CHECK(run.Stat(run.hero, "MenuState") == 3);
+    for (i32 i = 1; i <= target; ++i) {
+        run.Tap(Key::Down);
+        AETHER_CHECK(run.Stat(run.hero, "MenuRow") == static_cast<f32>(i));
+    }
+
+    run.Tap(Key::Enter);
+    AETHER_CHECK(run.Stat(run.hero, "SettingsStatus") == 3);
+    const Key replacement = bindings[target].current_key == Key::F12 ? Key::F11 : Key::F12;
+    run.Tap(replacement);
+    const auto rebound = run.game->RebindableInputs();
+    AETHER_CHECK(rebound.size() == bindings.size());
+    if (rebound.size() != bindings.size()) return;
+    AETHER_CHECK(rebound[target].current_key == replacement);
+    AETHER_CHECK(rebound[0].current_key == bindings[0].current_key);
+
+    for (i32 i = target; i > 0; --i) run.Tap(Key::Up);
+    run.Tap(Key::Up);
+    AETHER_CHECK(run.Stat(run.hero, "MenuRow") == static_cast<f32>(binding_count + 1)); // Back
+    run.Tap(Key::Up);
+    AETHER_CHECK(run.Stat(run.hero, "MenuRow") == static_cast<f32>(binding_count)); // Reset all
+    run.Tap(Key::Enter);
+    AETHER_CHECK(run.game->Settings().Get().bindings.overrides.empty());
+    run.Tap(Key::Down);
+    run.Tap(Key::Enter);
+    AETHER_CHECK(run.Stat(run.hero, "MenuState") == 1 && run.Stat(run.hero, "MenuRow") == 0);
+}
+
 AETHER_TEST(Aether01_AudioMenuPersistsVolumesAndReportsWriteFailure) {
     ProofRun run("settings-menu");
     run.Tap(input::Key::GamepadStart);

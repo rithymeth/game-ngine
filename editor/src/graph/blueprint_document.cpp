@@ -2,6 +2,7 @@
 
 #include "aether/blueprint/nodes.h"
 #include "graph/blueprint_graph.h"
+#include "ui/staged_asset_write.h"
 
 #include <algorithm>
 #include <cctype>
@@ -76,19 +77,19 @@ BlueprintDocument::BlueprintDocument(bp::Blueprint blueprint, std::filesystem::p
 bool BlueprintDocument::Load(const std::filesystem::path& path, std::string* error) {
     bp::Blueprint loaded;
     if (!bp::LoadBlueprint(path, loaded, error)) return false;
+    const u64 next_load = load_generation_ + 1;
     *this = BlueprintDocument(std::move(loaded), path);
+    load_generation_ = next_load;
     return true;
 }
 
 bool BlueprintDocument::Save(std::string* error) {
     if (path_.empty()) return Fail(error, "the Blueprint has no file yet (use Save As)");
-    if (!bp::SaveBlueprint(blueprint_, path_, error)) return false;
-    dirty_ = false;
-    return true;
+    return SaveAs(path_, error);
 }
 
 bool BlueprintDocument::SaveAs(const std::filesystem::path& path, std::string* error) {
-    if (!bp::SaveBlueprint(blueprint_, path, error)) return false;
+    if (!WriteStagedAsset(path, bp::BlueprintToJson(blueprint_).dump(2) + "\n")) return Fail(error, "can't write " + path.string());
     path_ = path;
     dirty_ = false;
     return true;
@@ -125,11 +126,11 @@ bool BlueprintDocument::Undo() {
     return true;
 }
 
-void BlueprintDocument::CancelEdit() {
-    if (undo_.empty()) return;
-    Snapshot snap = std::move(undo_.back());
-    undo_.pop_back();
-    Restore(snap.state);
+bool BlueprintDocument::TryEdit(const std::string& label, const std::function<bool(bp::Blueprint&)>& change) {
+    bp::Blueprint candidate = blueprint_;
+    if (!change(candidate)) return false;
+    Edit(label, [&](bp::Blueprint& b) { b = std::move(candidate); });
+    return true;
 }
 
 bool BlueprintDocument::Redo() {
@@ -368,7 +369,7 @@ std::vector<NodeId> BlueprintDocument::PasteNodes(const std::string& graph, cons
     const json clip = json::parse(text, nullptr, false);
     if (!clip.is_object() || !clip.contains("aether.nodes") || !clip.value("nodes", json()).is_array()) return {};
     std::vector<NodeId> added;
-    Edit("Paste", [&](bp::Blueprint& b) {
+    TryEdit("Paste", [&](bp::Blueprint& b) {
         Graph& g = *b.FindGraph(graph);
         std::map<NodeId, NodeId> ids;
         NodeId next = g.NextId();
@@ -397,8 +398,8 @@ std::vector<NodeId> BlueprintDocument::PasteNodes(const std::string& graph, cons
             if (a == ids.end() || c == ids.end()) continue;
             g.links.push_back({{a->second, from[1].get<std::string>()}, {c->second, to[1].get<std::string>()}});
         }
+        return !added.empty();
     });
-    if (added.empty()) CancelEdit(); // nothing pasted: don't leave an empty undo step
     return added;
 }
 

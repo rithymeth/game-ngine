@@ -90,6 +90,17 @@ The standalone build compiles the exact engine modules listed above, directly
 from this repository. The full integration links `Aether::Engine`, `Aether::UI`
 and `Aether::Audio`.
 
+## Run gameplay tests without graphics or audio dependencies
+
+The standalone simulation tests compile the Aether ECS and Lanternwake's
+gameplay code directly. This build does not need SDL2, stb, or Emscripten:
+
+```sh
+cmake -S games/LANTERNWAKE -B build-lanternwake-tests -DLANTERNWAKE_BUILD_APP=OFF -DBUILD_TESTING=ON
+cmake --build build-lanternwake-tests --config Release
+ctest --test-dir build-lanternwake-tests -C Release --output-on-failure
+```
+
 ## Build the browser game
 
 Activate Emscripten (verified with 4.0.21), or set `EMSDK` to its installation:

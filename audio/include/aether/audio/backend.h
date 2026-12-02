@@ -103,6 +103,9 @@ public:
     void Stop();
     bool Running() const { return backend_ != nullptr && backend_->Running(); }
     AudioBackend& Backend() { return *backend_; }
+    // Stop callbacks before the old mixer can disappear, then transfer the backend
+    // to an AudioOutput bound to a different mixer.
+    std::unique_ptr<AudioBackend> ReleaseBackend();
 
 private:
     Mixer& mixer_;

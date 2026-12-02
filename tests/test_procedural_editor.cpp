@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <set>
 
 // The visual generation editor: the document (presets, undo, generation, the hand-off to the terrain and foliage editors, baking to files) and the
@@ -322,6 +324,108 @@ AETHER_TEST(ProceduralEditor_ApplyReplacesTheTerrainAndFoliageEditorsContent) {
     CHECK(foliage.Undo() && foliage.Layer().instances.empty()); // one step back
 }
 
+AETHER_TEST(ProceduralEditor_RuleCountsRequireCurrentGeneration) {
+    ProceduralWorldDocument doc(Small());
+    CHECK(doc.CountsByRule().empty());
+    doc.Generate();
+    const auto counts = doc.CountsByRule();
+    CHECK(counts.size() > 1 && counts[0] > 0);
+    CHECK(doc.RemoveRule(0));
+    CHECK(doc.Stale() && !doc.Instances().empty()); // keep the existing preview
+    CHECK(doc.CountsByRule().empty());
+
+    doc.Generate();
+    const auto regenerated = doc.CountsByRule();
+    CHECK(regenerated.size() == doc.Settings().rules.size());
+    usize total = 0;
+    for (const usize count : regenerated) total += count;
+    CHECK(total == doc.Instances().size());
+}
+
+AETHER_TEST(ProceduralEditor_StaleScatterCannotReachOutput) {
+    auto settings = Small();
+    settings.rules = {
+        ScatterRule{.name = "Pine", .slope_max = 100.0f, .density = 30.0f, .max_instances = 12},
+        ScatterRule{.name = "Oak", .slope_max = 100.0f, .density = 30.0f, .max_instances = 12},
+    };
+    settings.slots.resize(settings.rules.size());
+    ProceduralWorldDocument doc(std::move(settings));
+    doc.Generate();
+    const auto counts = doc.CountsByRule();
+    CHECK(counts.size() == 2 && counts[0] > 0 && counts[1] > 0);
+    const auto stale_count = doc.Instances().size();
+    CHECK(doc.RemoveRule(0) && doc.Stale() && doc.Instances().size() == stale_count);
+
+    FoliageLayer existing;
+    existing.name = "Hand painted";
+    FoliagePaintDocument foliage(existing);
+    CHECK(!doc.ApplyToFoliage(foliage));
+    CHECK(foliage.Layer().name == existing.name && !foliage.Dirty() && !foliage.CanUndo());
+    TerrainEditDocument terrain = FlatTerrainDocument();
+    CHECK(doc.ApplyToTerrain(terrain, 8)); // the terrain uses a coherent cached snapshot
+
+    const fs::path root = ScratchDir("aether_procedural_stale_output");
+    BakeOptions options;
+    options.name = "Fresh";
+    options.terrain_texture = options.water_texture = 0;
+    options.terrain_tiles = 1;
+    options.terrain_collision = options.add_player = false;
+    const auto stale = doc.Bake(root.string(), options);
+    CHECK(!stale.ok && stale.files.empty() && stale.error.find("Generate") != std::string::npos);
+    CHECK(fs::is_empty(root));
+
+    doc.Generate();
+    CHECK(doc.ApplyToFoliage(foliage));
+    CHECK(!foliage.Layer().instances.empty() && foliage.Layer().types.size() == 1);
+    for (const auto& item : foliage.Layer().instances) CHECK(item.type_index == 0);
+    const auto fresh = doc.Bake(root.string(), options);
+    CHECK(fresh.ok && fresh.instances_in_scene > 0 && fs::exists(root / fresh.scene));
+    fs::remove_all(root);
+}
+
+AETHER_TEST(ProceduralEditor_BakeKeepsCollidingRuleNamesSeparate) {
+    auto settings = Small();
+    settings.rules = {
+        ScatterRule{.name = "Tall Pine", .slope_max = 100.0f, .density = 30.0f, .max_instances = 8},
+        ScatterRule{.name = "Tall_Pine", .slope_max = 100.0f, .density = 30.0f, .max_instances = 8},
+        ScatterRule{.name = "tall_pine", .slope_max = 100.0f, .density = 30.0f, .max_instances = 8},
+    };
+    settings.slots.resize(3);
+    for (auto& slot : settings.slots) slot.variants = 1;
+    ProceduralWorldDocument doc(std::move(settings));
+    doc.Generate();
+    const auto counts = doc.CountsByRule();
+    CHECK(counts.size() == 3 && counts[0] > 0 && counts[1] > 0 && counts[2] > 0);
+
+    const fs::path root = ScratchDir("aether_procedural_rule_filename_collision");
+    BakeOptions options;
+    options.name = "Forest";
+    options.terrain_texture = options.water_texture = 0;
+    options.terrain_collision = options.add_player = false;
+    const auto baked = doc.Bake(root.string(), options);
+    CHECK(baked.ok && baked.instances_in_scene == doc.Instances().size());
+    World scene;
+    CHECK(LoadSceneJson(scene, (root / baked.scene).string()));
+    std::set<std::string> distinct_paths;
+    scene.ForEachArchetype([&](const Archetype& archetype) {
+        if (!archetype.Mask().test(GetComponentId<ModelRenderer>())) return;
+        for (usize chunk = 0; chunk < archetype.ChunkCount(); ++chunk) {
+            const auto* models = static_cast<const ModelRenderer*>(archetype.ComponentArray(chunk, GetComponentId<ModelRenderer>()));
+            for (usize row = 0; row < archetype.ChunkEntityCount(chunk); ++row) {
+                const std::string path = models[row].asset_path;
+                CHECK(fs::is_regular_file(root / path));
+                if (path.ends_with("_terrain.glb")) continue;
+                std::string key = path;
+                for (char& c : key) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                distinct_paths.insert(key);
+            }
+        }
+    });
+    CHECK(distinct_paths.size() == 3);
+    CHECK(std::find(baked.files.begin(), baked.files.end(), "Generated/Forest/Forest_Tall_Pine_0.glb") != baked.files.end());
+    fs::remove_all(root);
+}
+
 AETHER_TEST(ProceduralEditor_BakeWritesTheTerrainMeshesAndASceneThePlayerLoads) {
     ProceduralWorldDocument doc(Small());
     doc.AddRule(ScatterRule{.name = "Fern"}); // a rule of the user's own starts with no mesh family
@@ -408,6 +512,58 @@ AETHER_TEST(ProceduralEditor_BakeWritesTheTerrainMeshesAndASceneThePlayerLoads) 
     CHECK(!bad.ok && !bad.error.empty());
     std::error_code ec;
     fs::remove_all(root, ec);
+}
+
+AETHER_TEST(ProceduralEditor_FailedRebakePreservesEveryPreviousOutput) {
+    ProceduralWorldDocument doc(Small());
+    doc.Generate();
+    BakeOptions options;
+    options.name = "Forest";
+    options.add_player = false;
+    options.terrain_collision = false;
+    options.terrain_texture = 16;
+    options.water_texture = 0;
+    options.max_scene_instances = 8;
+    const auto root = ScratchDir("aether_rebake_transaction");
+    const auto before = doc.Bake(root.string(), options);
+    CHECK(before.ok && !before.files.empty());
+    if (!before.ok) return;
+    const auto read = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    std::map<std::string, std::string> original;
+    for (const std::string& path : before.files) {
+        original[path] = read(root / path);
+        CHECK(!original[path].empty());
+    }
+    const auto folder = root / "Generated/Forest";
+    const auto sidecar = folder / "Forest_terrain.png.ameta";
+    const auto extra = folder / "ArtistNotes.txt";
+    { std::ofstream(sidecar) << "existing asset identity"; std::ofstream(extra) << "authored notes"; }
+    const auto blocker = folder / "Forest_water.png";
+    CHECK(fs::create_directory(blocker));
+    options.terrain_texture = 32;
+    options.water_texture = 16;
+    const auto refused = doc.Bake(root.string(), options);
+    CHECK(!refused.ok && refused.error.find("Forest_water.png") != std::string::npos);
+    for (const auto& [path, bytes] : original) CHECK(read(root / path) == bytes);
+    CHECK(refused.scene.empty() && refused.files.empty());
+    CHECK(fs::is_directory(blocker) && read(sidecar) == "existing asset identity" && read(extra) == "authored notes");
+    World prior;
+    CHECK(LoadSceneJson(prior, (root / before.scene).string()));
+
+    CHECK(fs::remove(blocker));
+    const auto retry = doc.Bake(root.string(), options);
+    CHECK(retry.ok && retry.scene == before.scene && fs::is_regular_file(blocker));
+    assets::ImageData image;
+    CHECK(assets::DecodeImageFile((folder / "Forest_terrain.png").string(), image) && image.width == 32 && image.height == 32);
+    World after;
+    CHECK(LoadSceneJson(after, (root / retry.scene).string()) && after.EntityCount() == prior.EntityCount());
+    CHECK(read(fs::path((root / before.scene).string() + ".bak")) == original.at(before.scene));
+    CHECK(read(sidecar) == "existing asset identity" && read(extra) == "authored notes");
+    for (const auto& path : fs::directory_iterator(root / "Generated")) CHECK(path.path() == folder);
+    fs::remove_all(root);
 }
 
 AETHER_TEST(ProceduralEditor_ABakeKeepsTheTreesAndThinsTheGrass) {

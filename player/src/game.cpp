@@ -16,11 +16,30 @@
 #include "aether/gameplay/gameplay_kit.h"
 #if AETHER_KIT_INVENTORY
 #include "aether/inventory/inventory.h"
+#include "aether/inventory/inventory_library.h"
+#if AETHER_GAME_SCRIPTING
+#include "aether/script/inventory_api.h"
 #endif
+#endif
+#include "aether/loc/localize.h"
 #include "aether/loc/localized_path.h"
+#if AETHER_KIT_QUESTS
+#include "aether/quests/quest_library.h"
+#include "aether/quests/quest_system.h"
+#if AETHER_GAME_SCRIPTING
+#include "aether/script/quests_api.h"
+#endif
+#endif
 #include "aether/reflection/serialize.h"
+#include "aether/save/save_games.h"
 #include "aether/scene/gameplay.h"
 #include "aether/scene/serialization.h"
+#if AETHER_GAME_SCRIPTING
+#include "aether/script/gameplay_api.h"
+#include "aether/script/loc_api.h"
+#include "aether/script/save_api.h"
+#include "aether/script/ui_api.h"
+#endif
 #include "aether/sprite2d/components.h"
 #include "aether/sprite2d/lights2d.h"
 #include "aether/sprite2d/physics2d.h"
@@ -29,6 +48,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <system_error>
 #include <set>
@@ -70,6 +90,22 @@ namespace {
 bool Fail(std::string* error, std::string message) {
     if (error) *error = std::move(message);
     return false;
+}
+
+// The platform has already validated the scalar. Keep encoding local to
+// the UI dispatch so the raw input journal remains compact.
+std::string_view EncodeCommittedText(u32 cp, char (&bytes)[4]) {
+    if (cp < 0x80) {
+        bytes[0] = static_cast<char>(cp);
+        return {bytes, 1};
+    }
+    const usize length = cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    for (usize i = length - 1; i > 0; --i) {
+        bytes[i] = static_cast<char>(0x80 | (cp & 0x3F));
+        cp >>= 6;
+    }
+    bytes[0] = static_cast<char>((length == 2 ? 0xC0 : length == 3 ? 0xE0 : 0xF0) | cp);
+    return {bytes, length};
 }
 
 // A component that follows its entity from the scene being left to the next one: collected from the old world before it is replaced, put back
@@ -153,6 +189,16 @@ bool ParseGameManifest(std::string_view text, GameManifest& out, std::string* er
                 asset.imported = a.value("imported", false);
                 asset.cooked = a.value("cooked", "");
                 asset.cooked_format = a.value("cooked_format", "");
+                if (const auto subs = a.find("sub_assets"); subs != a.end() && subs->is_array()) {
+                    for (const auto& sub : *subs) {
+                        if (!sub.is_object() || JsonString(sub, "importer") != "Mesh") continue;
+                        const std::string key = JsonString(sub, "key");
+                        assets::AssetGuid guid;
+                        if (key.starts_with("mesh:") && assets::ParseAssetGuid(JsonString(sub, "guid"), guid)) {
+                            asset.mesh_subassets.emplace(key, assets::ToString(guid));
+                        }
+                    }
+                }
                 if (asset.guid.empty() || asset.path.empty()) return Fail(error, "Manifest.json lists an asset with no GUID or path");
                 g.assets.push_back(std::move(asset));
             }
@@ -345,9 +391,9 @@ Game::Game(GamePackage& package)
 Game::~Game() {
     if (platform_lifecycle_ && platform_listener_ != 0) platform_lifecycle_->Unsubscribe(platform_listener_);
     EndPlay();
-    localization_.reset();
     saves_.reset(); // drains queued saves; its world context points into what's below
     runtime_.reset(); // scripts and Blueprints before the world, lifecycle and input they use
+    localization_.reset(); // the scene runtime can reference it
     physics2d_.reset();
     physics_.reset(); // its bodies before the world they belong to
     while (!modules_.empty()) {
@@ -425,6 +471,14 @@ bool Game::StartAudioOutput(std::string* error) {
     if (!runtime_->output) {
         runtime_->output = std::make_unique<audio::AudioOutput>(runtime_->mixer, audio::CreateDefaultBackend(runtime_->mixer.SampleRate()));
     }
+    return runtime_->output->Start(480, error);
+}
+
+bool Game::StartAudioOutputWithBackend(std::unique_ptr<audio::AudioBackend> backend, std::string* error) {
+    if (!runtime_ || !runtime_->audio) return Fail(error, "Load a scene before starting audio output");
+    if (!backend) return Fail(error, "Audio output requires a backend");
+    if (runtime_->output && runtime_->output->Running()) return Fail(error, "Audio output is already running");
+    runtime_->output = std::make_unique<audio::AudioOutput>(runtime_->mixer, std::move(backend));
     return runtime_->output->Start(480, error);
 }
 
@@ -512,7 +566,6 @@ bool Game::LoadScene(const std::string& path, std::string* error) {
     // The UDP client keeps a pointer to this World. Replacing it mid-session
     // would leave replication writing to freed ECS memory.
     if (authoritative_physics_client_) return Fail(error, "Can't replace a scene while authoritative multiplayer is active");
-    shake_.Reset(); // the world it shook is about to go
     StartModules(); // their components, before the scene names them
     bp::RegisterBlueprintComponents(); // BlueprintInstance, before scene deserialization
     ui::RegisterWidgetComponents(); // WidgetComponent (§18.4)
@@ -536,20 +589,28 @@ bool Game::LoadScene(const std::string& path, std::string* error) {
     if (!package_.ReadContent(path, bytes, &read_error)) {
         return Fail(error, "Can't read the scene " + path + (read_error.empty() ? "" : ": " + read_error));
     }
-    LoadInputAssets();
-    LoadLocalization();
-    LoadKitAssets(); // dependency order loads effects before abilities, items and quests
-    EndPlay();
-    runtime_.reset();
-    sequences_.clear(); // players in the old runtime must release their sequence assets first
-    physics2d_.reset();
-    physics_.reset();
+    // Do not tear down the running scene until its replacement has parsed.
     auto world = std::make_unique<World>();
     // JSON scenes start with '{' (after any whitespace); binary ones with "AESC".
     const auto first = std::find_if(bytes.begin(), bytes.end(), [](u8 c) { return c != ' ' && c != '\n' && c != '\r' && c != '\t'; });
     const bool is_json = first != bytes.end() && *first == '{';
     const bool loaded = is_json ? LoadSceneJsonFromMemory(*world, bytes, path) : LoadSceneFromMemory(*world, bytes, path);
     if (!loaded) return Fail(error, "Can't load the scene " + path);
+
+    const bool output_was_running = runtime_ && runtime_->output && runtime_->output->Running();
+    // A successful replacement supersedes any earlier request from the outgoing scene.
+    pending_scene_.clear();
+    pending_spawn_.clear();
+    shake_.Reset(); // the world it shook is about to go
+    LoadInputAssets();
+    LoadLocalization();
+    LoadKitAssets(); // dependency order loads effects before abilities, items and quests
+    EndPlay();
+    auto output_backend = runtime_ && runtime_->output ? runtime_->output->ReleaseBackend() : nullptr;
+    runtime_.reset();
+    sequences_.clear(); // players in the old runtime must release their sequence assets first
+    physics2d_.reset();
+    physics_.reset();
 
 #if AETHER_KIT_QUESTS
     // Quest logs follow their entity into the next scene: the new scene's entity with the same GUID (the player is the usual one) keeps the quests
@@ -664,6 +725,14 @@ bool Game::LoadScene(const std::string& path, std::string* error) {
     });
 #endif
     scene_ = path;
+    if (output_backend) {
+        // Preserve the selected backend, but never wake a paused or suspended session.
+        runtime_->output = std::make_unique<audio::AudioOutput>(runtime_->mixer, std::move(output_backend));
+        std::string audio_error;
+        if (output_was_running && !StartAudioOutput(&audio_error)) {
+            AETHER_LOG_WARN("Player", "Audio did not restart after scene load: %s", audio_error.c_str());
+        }
+    }
     for (const std::string& w : warnings_) AETHER_LOG_WARN("Player", "%s", w.c_str());
     AETHER_LOG_INFO("Player", "Loaded %s: %zu entities, %zu prefab instances", path.c_str(), world_->EntityCount(),
                     prefab_instances_);
@@ -826,7 +895,9 @@ std::unique_ptr<nav::NavWorld> BakeSceneNavigation(World& world, std::vector<std
 #endif
 
 void Game::StartRuntime() {
+    static std::atomic<u64> next_world_generation{1};
     runtime_ = std::make_unique<Runtime>();
+    runtime_->world_generation = next_world_generation.fetch_add(1, std::memory_order_relaxed);
 #if AETHER_GAME_AI && AETHER_GAME_PHYSICS
     runtime_->navigation = BakeSceneNavigation(*world_, warnings_);
     runtime_->perception = std::make_unique<ai::PerceptionWorld>(*world_);
@@ -879,6 +950,29 @@ void Game::StartRuntime() {
     runtime_->effects = std::make_unique<gas::EffectSystem>(*world_, *runtime_->attributes, effects_);
     runtime_->abilities = std::make_unique<gas::AbilitySystem>(*world_, *runtime_->attributes, *runtime_->effects, abilities_, effects_);
     CreateKitRuntime();
+    // Both the VM and these systems are owned by the same scene runtime.
+    runtime_->blueprints->VM().SetStaticNativeInvoker(
+        [this, attrs = runtime_->attributes.get(), effects = runtime_->effects.get(), abilities = runtime_->abilities.get(),
+         audio_system = runtime_->audio.get()
+#if AETHER_KIT_QUESTS
+         , quests = runtime_->kit_runtimes.Get<quest::QuestSystem>("Quests", "QuestSystem")
+#endif
+#if AETHER_KIT_INVENTORY
+         , inventory = runtime_->kit_runtimes.Get<inv::InventorySystem>("Inventory", "InventorySystem")
+#endif
+        ](const reflect::FunctionInfo& function, std::span<reflect::Any> args, reflect::Any* result) {
+            gas::GameplayLibraryScope scope(*attrs, *effects, *abilities);
+            save::SaveGamesScope save_scope(Saves());
+            loc::LocalizationScope localization_scope(localization_.get());
+            audio::AudioLibraryScope audio_scope(audio_system);
+#if AETHER_KIT_QUESTS
+            quest::QuestLibraryScope quest_scope(quests);
+#endif
+#if AETHER_KIT_INVENTORY
+            inv::InventoryLibraryScope inventory_scope(inventory);
+#endif
+            return function.Invoke(nullptr, args, result);
+        });
     runtime_->sequences = std::make_unique<seq::SequenceSystem>(
         *world_, guids_, [this](const std::string& path) { return FindSequence(path); }, lifecycle_.get());
     runtime_->sequences->SetSpawner([this](const seq::Track&, Entity parent, const seq::SpawnKey& key) -> Entity {
@@ -1012,6 +1106,10 @@ void Game::StartRuntime() {
             name = asset->path;
             return true;
         }, false);
+    runtime_->scripts->BindAudioSystem(runtime_->audio.get());
+    script::InstallSaveApi(runtime_->host, [this] { return Saves(); });
+    script::InstallLocApi(runtime_->host, localization_.get());
+    script::InstallUiApi(runtime_->host, *runtime_->ui);
     runtime_->scripts->Register(*lifecycle_);
     runtime_->scripts->BindInput(&input_);
     runtime_->scripts->BindInputState(&input_state_);
@@ -1021,7 +1119,22 @@ void Game::StartRuntime() {
     runtime_->scripts->BindPhysicsScene(physics_ ? physics_->scene.get() : nullptr);
 #endif
     kit::KitScriptApiContext api_context;
-    api_context.install = [this](const std::string& kit_name) { runtime_->scripts->InstallKitApi(kit_name); };
+    api_context.install = [this](const std::string& kit_name) {
+        if (kit_name == "Gameplay") {
+            script::InstallGameplayApi(runtime_->host, script::GameplayApiSystems{.attributes = runtime_->attributes.get(),
+                .effects = runtime_->effects.get(), .abilities = runtime_->abilities.get()});
+#if AETHER_KIT_QUESTS
+        } else if (kit_name == "Quests") {
+            script::InstallQuestsApi(runtime_->host, runtime_->kit_runtimes.Get<quest::QuestSystem>("Quests", "QuestSystem"));
+#endif
+#if AETHER_KIT_INVENTORY
+        } else if (kit_name == "Inventory") {
+            script::InstallInventoryApi(runtime_->host, runtime_->kit_runtimes.Get<inv::InventorySystem>("Inventory", "InventorySystem"));
+#endif
+        } else {
+            runtime_->scripts->InstallKitApi(kit_name);
+        }
+    };
     kits_.InstallScriptApi(&api_context);
 #endif
 }
@@ -1082,6 +1195,12 @@ std::vector<RuntimeError> Game::RuntimeErrors() const {
 #endif
     for (const std::string& text : BlueprintErrors()) errors.push_back({text, "Blueprint", {}, {}});
     return errors;
+}
+
+Game::GameplayDebugContext Game::GameplayForDebugging() const {
+    if (!IsPlaying() || !runtime_) return {};
+    return {world_.get(), runtime_->attributes.get(), runtime_->effects.get(), runtime_->abilities.get(),
+            &effects_, &abilities_, runtime_->world_generation};
 }
 
 void Game::BeginPlay() {
@@ -1255,7 +1374,20 @@ void Game::BuildFrame() {
     update.run = [this](World&, const FrameContext& frame) {
         // Menus: the keys and the pad move focus and press the focused control (only when the game has UI on screen, so a game
         // without one never sees its input used here); scripts read the clicks next frame through UI.WasClicked.
-        if (runtime_ && runtime_->ui_bridge && runtime_->ui_viewport.LayerCount() > 0) runtime_->ui_bridge->Update(input_state_, frame.dt);
+        if (runtime_ && runtime_->ui_bridge && runtime_->ui_viewport.LayerCount() > 0) {
+            if (ui_held_.empty()) {
+                runtime_->ui_bridge->Update(input_state_, frame.dt, true);
+            } else {
+                // On-screen controls write gameplay keys into input_state_.
+                // Do not route those same values back into the UI that produced them.
+                input::InputState navigation = input_state_;
+                for (const HeldControl& held : ui_held_) {
+                    if (held.key_a != input::Key::None) navigation.SetAxis(held.key_a, 0.0f);
+                    if (held.key_b != input::Key::None) navigation.SetAxis(held.key_b, 0.0f);
+                }
+                runtime_->ui_bridge->Update(navigation, frame.dt, true);
+            }
+        }
 #if AETHER_GAME_AI
         // Senses before scripts decide, so AI.GetKnown / AI.GetTarget are this frame's. The runtime's own
         // perception world (physics builds), else the active one a host supplied (a test, a tool).
@@ -1577,28 +1709,86 @@ void Game::UpdateUiPointers(f32 dt) {
     if (!runtime_ || !runtime_->ui_router || runtime_->ui_viewport.LayerCount() == 0) return;
     ui::UIInputRouter& router = *runtime_->ui_router;
     // A windowed player lays the UI out as it draws; without a renderer (tests, the MCP server) nobody has, and a layer nobody has laid out has no
-    // rectangles to hit. Lay it out here, once per layer, with the built-in font (its size, 1920 x 1080 unless a renderer set one, is the pixel space
+    // rectangles to hit. Use the display metrics when known, or the built-in font otherwise (its size, 1920 x 1080 unless a renderer set one, is the pixel space
     // pointers are in).
     for (usize layer = 0; layer < runtime_->ui_viewport.LayerCount(); ++layer) {
         const ui::Widget* root = runtime_->ui_viewport.Layer(layer);
         if (root != nullptr && root->Geometry().Empty()) {
-            runtime_->ui_viewport.Layout(runtime_->ui_font);
+            runtime_->ui_viewport.LayoutForInput(runtime_->ui_font);
             break;
         }
     }
-    for (usize i = 0; i < input::InputState::kMaxPointers; ++i) {
-        const input::InputState::Pointer now = input_state_.GetPointer(i);
+    if (ui_input_clear_generation_ != input_state_.ClearGeneration()) {
+        // Losing focus cancels a UI gesture; treating it as a pointer-up
+        // could click whichever button was being held when focus changed.
+        ui_input_clear_generation_ = input_state_.ClearGeneration();
+        if (runtime_->ui_bridge) runtime_->ui_bridge->CancelOrderedKeys();
+        for (usize i = 0; i < ui_pointers_.size(); ++i) {
+            const auto& before = ui_pointers_[i];
+            if (i == 0 || before.down) {
+                router.CancelPointer({before.x * ui_pointer_scale_x_, before.y * ui_pointer_scale_y_}, static_cast<u32>(i));
+            }
+        }
+        ui_pointers_ = {};
+        ui_pointer_used_ = {};
+    }
+    const auto route_pointer = [&](usize i, input::InputState::Pointer now) {
         const input::InputState::Pointer before = ui_pointers_[i];
         const ui::Vec2 at{now.x * ui_pointer_scale_x_, now.y * ui_pointer_scale_y_};
         const u32 id = static_cast<u32>(i);
         if (now.active && (!before.active || now.x != before.x || now.y != before.y)) router.PointerMove(at, id);
         if (now.active && now.down && !before.down) ui_pointer_used_[i] = router.PointerDown(at, 0, id);
         if (!now.down && before.down) router.PointerUp(at, 0, id);
-        // The mouse and the first finger are also Key::MouseLeft: gameplay must not see a press the UI took.
-        if (ui_pointer_used_[i] && now.down && i <= 1) input_state_.SetButton(input::Key::MouseLeft, false);
         if (!now.down) ui_pointer_used_[i] = false;
         ui_pointers_[i] = now;
+    };
+    const auto pointers = input_state_.PointerSamples();
+    const auto wheel_samples = input_state_.WheelSamples();
+    const auto text_samples = input_state_.TextSamples();
+    const auto reconcile_snapshots = [&] {
+        for (usize i = 0; i < input::InputState::kMaxPointers; ++i) route_pointer(i, input_state_.GetPointer(i));
+    };
+    // Snapshot-only hosts have no sample order, so keep their previous
+    // order of snapshot first, then wheel. Window events retain the
+    // relative order: a wheel can change the target of the next click.
+    if (pointers.empty()) reconcile_snapshots();
+    usize consumed = 0;
+    const auto route_until = [&](usize end) {
+        while (consumed < end) {
+            const auto& sample = pointers[consumed++];
+            route_pointer(sample.index, sample.pointer);
+        }
+    };
+    f32 unhandled = input_state_.WheelWithoutPosition();
+    usize wheel = 0, text = 0;
+    while (wheel < wheel_samples.size() || text < text_samples.size()) {
+        if (text < text_samples.size() && (wheel == wheel_samples.size() || text_samples[text].order < wheel_samples[wheel].order)) {
+            const auto sample = text_samples[text++];
+            route_until(sample.preceding_pointers);
+            if (sample.key != input::Key::None) {
+                if (runtime_->ui_bridge) runtime_->ui_bridge->ReplayOrderedKey(sample.key, sample.down, sample.shift);
+            } else {
+                char bytes[4];
+                router.Text(EncodeCommittedText(sample.codepoint, bytes));
+            }
+        } else {
+            const auto sample = wheel_samples[wheel++];
+            route_until(sample.preceding_pointers);
+            if (!router.Wheel({sample.x * ui_pointer_scale_x_, sample.y * ui_pointer_scale_y_}, sample.delta)) {
+                unhandled += sample.delta;
+            }
+        }
     }
+    if (!wheel_samples.empty()) {
+        input_state_.SetAxis(input::Key::MouseWheel, unhandled); // do not zoom gameplay behind a scrolling menu
+    }
+    if (!pointers.empty()) {
+        route_until(pointers.size());
+        reconcile_snapshots();
+    }
+    // The mouse and first finger also drive MouseLeft. Only suppress the
+    // final held state so a completed UI gesture cannot hide a later press.
+    if (ui_pointer_used_[0] || ui_pointer_used_[1]) input_state_.SetButton(input::Key::MouseLeft, false);
     router.Tick(dt);
 }
 
@@ -1707,24 +1897,17 @@ void Game::PlaceCharacterAt(const std::string& spawn) {
 #endif
 }
 
-// The scene a script asked for, at a point where nothing of the old one is running. It is read and parsed first (into a scratch world), because
-// LoadScene ends the current runtime before it parses: a scene that cannot load must not leave the game with no scripts and nothing to run.
+// The scene a script asked for, at a point where nothing of the old one is running. LoadScene leaves the old runtime in place if parsing fails.
 void Game::ApplyPendingScene() {
     const std::string path = std::move(pending_scene_);
     const std::string spawn = std::move(pending_spawn_);
     pending_scene_.clear();
     pending_spawn_.clear();
-    std::vector<u8> bytes;
     std::string error;
     const auto refuse = [&](const std::string& why) {
         warnings_.push_back("Scene.Load(\"" + path + "\"): " + why + "; " + scene_ + " keeps running");
         AETHER_LOG_WARN("Player", "%s", warnings_.back().c_str());
     };
-    if (!package_.ReadContent(path, bytes, &error)) return refuse("can't read it" + (error.empty() ? std::string() : " (" + error + ")"));
-    World scratch;
-    const auto first = std::find_if(bytes.begin(), bytes.end(), [](u8 c) { return c != ' ' && c != '\n' && c != '\r' && c != '\t'; });
-    const bool is_json = first != bytes.end() && *first == '{';
-    if (!(is_json ? LoadSceneJsonFromMemory(scratch, bytes, path) : LoadSceneFromMemory(scratch, bytes, path))) return refuse("it does not parse as a scene");
     const bool was_playing = lifecycle_ && lifecycle_->IsPlaying();
     if (!LoadScene(path, &error)) return refuse(error);
     if (!spawn.empty()) PlaceCharacterAt(spawn);
@@ -1786,6 +1969,8 @@ void Game::UpdateProofMenu() {
     menu_previous_ = input_state_;
     const i32 previous_menu = proof_menu_;
     const std::vector<RebindableInput> bindings = RebindableInputs();
+    const i32 binding_count = static_cast<i32>(bindings.size());
+    const i32 controls_back_row = binding_count + 1;
     if (proof_key_capture_active_) {
         if (pressed(Key::Escape) || pressed(Key::GamepadB) || pressed(Key::GamepadStart)) {
             proof_key_capture_.Cancel();
@@ -1839,10 +2024,8 @@ void Game::UpdateProofMenu() {
             proof_settings_status_ = settings_->Save().ok ? 1 : -1;
         }
     } else if (proof_menu_ == 3) {
-        const i32 binding_count = static_cast<i32>(bindings.size());
         const i32 reset_all_row = binding_count;
-        const i32 back_row = binding_count + 1;
-        const i32 row_count = binding_count + 2;
+        const i32 row_count = controls_back_row + 1;
         if (row_count > 0) proof_menu_row_ = (proof_menu_row_ + (down ? 1 : up ? row_count - 1 : 0)) % row_count;
         if (pressed(Key::Delete) && proof_menu_row_ < binding_count) {
             const RebindableInput& binding = bindings[static_cast<usize>(proof_menu_row_)];
@@ -1873,7 +2056,7 @@ void Game::UpdateProofMenu() {
                 } else {
                     proof_settings_status_ = 0;
                 }
-            } else if (proof_menu_row_ == back_row) {
+            } else if (proof_menu_row_ == controls_back_row) {
                 proof_menu_ = 1;
                 proof_menu_row_ = 0;
                 proof_settings_status_ = 0;
@@ -1903,7 +2086,9 @@ void Game::UpdateProofMenu() {
     auto* attributes = world_->GetComponent<gas::AttributeSet>(players.front());
     if (!attributes) return;
     attributes->Define("MenuState", 0, 0, 3);
-    attributes->Define("MenuRow", 0, 0, 5);
+    // The renderer reads this clamped attribute to scroll and highlight Controls.
+    // Publish the same row range the input path uses, including Reset and Back.
+    attributes->Define("MenuRow", 0, 0, proof_menu_ == 3 ? static_cast<f32>(controls_back_row) : 5.0f);
     attributes->Define("SettingsStatus", 0, -2, 3);
     attributes->SetBase("MenuState", static_cast<f32>(proof_menu_));
     attributes->SetBase("MenuRow", static_cast<f32>(proof_menu_row_));

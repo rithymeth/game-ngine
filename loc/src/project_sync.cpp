@@ -12,10 +12,23 @@ namespace stdfs = std::filesystem;
 
 namespace {
 
+bool HasPoExtension(const stdfs::path& file) {
+    const std::string ext = file.extension().string();
+    return ext.size() == 3 && ext[0] == '.' && (ext[1] == 'p' || ext[1] == 'P') && (ext[2] == 'o' || ext[2] == 'O');
+}
+
 bool WriteText(const stdfs::path& file, const std::string& text) {
+    const std::string path = file.string();
+    // Compare raw bytes so CRLF and non-ASCII output are handled identically
+    // on every host. A no-op sync should not wake file watchers.
+    std::vector<u8> existing;
+    if (fs::ReadFileBytes(path, existing, text.size()) && existing.size() == text.size() &&
+        std::equal(text.begin(), text.end(), existing.begin(), [](char c, u8 byte) { return static_cast<u8>(c) == byte; })) {
+        return true;
+    }
     std::error_code ec;
     if (file.has_parent_path()) stdfs::create_directories(file.parent_path(), ec);
-    return fs::WriteFileAtomic(file.string(), text.data(), text.size());
+    return fs::WriteFileAtomic(path, text.data(), text.size());
 }
 
 } // namespace
@@ -27,11 +40,16 @@ SyncReport SyncProject(const SyncOptions& o) {
         r.messages.push_back("The source language is empty");
         return r;
     }
+    std::error_code ec;
+    if (!stdfs::is_directory(o.content_dir, ec)) {
+        const std::string path = o.content_dir.empty() ? "(empty path)" : o.content_dir.string();
+        r.messages.push_back("Couldn't open Content directory " + path + (ec ? ": " + ec.message() : ": not a directory"));
+        return r;
+    }
     r.gathered = GatherContent(o.content_dir);
     for (const std::string& w : r.gathered.warnings) r.messages.push_back(w);
 
     StringTable table;
-    std::error_code ec;
     if (!o.strings_file.empty() && stdfs::exists(o.strings_file, ec)) {
         std::string csv;
         std::vector<std::string> errors;
@@ -44,9 +62,26 @@ SyncReport SyncProject(const SyncOptions& o) {
 
     if (!o.po_in.empty()) {
         std::vector<stdfs::path> files;
-        if (stdfs::is_directory(o.po_in, ec)) {
-            for (const auto& entry : stdfs::directory_iterator(o.po_in, ec)) {
-                if (entry.is_regular_file() && entry.path().extension() == ".po") files.push_back(entry.path());
+        const bool po_directory = stdfs::is_directory(o.po_in, ec);
+        if (ec) {
+            r.messages.push_back("Couldn't inspect PO input " + o.po_in.string() + ": " + ec.message());
+            return r;
+        }
+        if (po_directory) {
+            for (stdfs::directory_iterator it(o.po_in, ec), end; !ec && it != end; it.increment(ec)) {
+                const auto& path = it->path();
+                if (!HasPoExtension(path)) continue;
+                const bool is_file = it->is_regular_file(ec);
+                if (ec) {
+                    r.messages.push_back("Couldn't inspect PO catalog " + path.string() + ": " + ec.message());
+                    return r;
+                }
+                if (is_file) files.push_back(path);
+            }
+            // A failed directory open can produce the end iterator just like an empty directory.
+            if (ec) {
+                r.messages.push_back("Couldn't list PO directory " + o.po_in.string() + ": " + ec.message());
+                return r;
             }
             std::sort(files.begin(), files.end());
         } else {

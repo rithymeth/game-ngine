@@ -47,6 +47,111 @@ struct Screen {
 
 } // namespace
 
+AETHER_TEST(UI_HiddenAncestorsCancelTextAndPointerCapture) {
+    Screen s;
+    auto* menu = s.Place<Canvas>({100, 100, 460, 300});
+    auto* field = menu->Add<TextInput>();
+    field->slot.size = {200, 40};
+    auto* slider = menu->Add<Slider>();
+    slider->slot.position = {0, 80};
+    slider->slot.size = {200, 40};
+    slider->tooltip = "Volume";
+    auto* fallback = s.Place<Button>({600, 100, 200, 40});
+    int commits = 0, changes = 0;
+    field->on_committed = [&](const std::string&) { ++commits; };
+    slider->on_changed = [&](f32) { ++changes; };
+    s.Layout();
+    s.Click({120, 120});
+    AETHER_CHECK(s.router.Text("A") && field->text == "A");
+    menu->visibility = Visibility::Collapsed;
+    AETHER_CHECK(!s.router.Text("\xE1\x9E\x80") && field->text == "A");
+    AETHER_CHECK(!s.router.Key(EditKey::Backspace));
+    AETHER_CHECK(!s.router.Accept() && commits == 0);
+    AETHER_CHECK(!field->IsFocused() && s.router.Focused() == nullptr);
+    s.router.SetFocus(field);
+    AETHER_CHECK(s.router.Focused() == nullptr);
+    AETHER_CHECK(s.router.Navigate(NavDirection::Next) && s.router.Focused() == fallback);
+
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    s.router.SetFocus(field);
+    AETHER_CHECK(s.router.Text("\xE1\x9E\x80") && field->text == "A\xE1\x9E\x80");
+    AETHER_CHECK(s.router.Accept() && commits == 1);
+
+    s.router.PointerMove({120, 200});
+    AETHER_CHECK(s.router.Hovered() == slider);
+    s.router.Tick(1.0f);
+    AETHER_CHECK(s.router.TooltipShown());
+    menu->visibility = Visibility::Hidden;
+    s.router.Tick(1.0f);
+    AETHER_CHECK(!slider->IsHovered() && s.router.Hovered() == nullptr);
+    AETHER_CHECK(!s.router.TooltipShown() && s.router.TooltipText().empty());
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    s.router.PointerMove({120, 200});
+    menu->visibility = Visibility::Hidden; // hide during the delay, before a tooltip is open
+    s.router.Tick(1.0f);
+    AETHER_CHECK(!s.router.TooltipShown());
+
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    AETHER_CHECK(s.router.PointerDown({130, 200}, 0, 5));
+    AETHER_CHECK(s.router.Captured(5) == slider);
+    const int before_hide = changes;
+    menu->visibility = Visibility::Collapsed;
+    s.router.PointerMove({275, 200}, 5);
+    AETHER_CHECK(s.router.Captured(5) == nullptr && changes == before_hide);
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    s.router.PointerMove({290, 200}, 5);
+    s.router.PointerUp({290, 200}, 0, 5);
+    AETHER_CHECK(changes == before_hide);
+}
+
+AETHER_TEST(UI_PopupClosesWhenItsOwnerIsHiddenOrRemoved) {
+    Screen s;
+    auto* menu = s.Place<Canvas>({100, 100, 300, 220});
+    auto* dropdown = menu->Add<Dropdown>();
+    dropdown->slot.size = {200, 40};
+    dropdown->options = {"First", "Second"};
+    auto* fallback = s.Place<Button>({600, 100, 200, 40});
+    s.Layout();
+    s.Click({120, 120});
+    AETHER_CHECK(dropdown->IsOpen() && s.router.PopupOpen());
+    AETHER_CHECK(s.router.Navigate(NavDirection::Next));
+    menu->visibility = Visibility::Collapsed;
+    AETHER_CHECK(!s.router.Accept() && dropdown->selected == -1);
+    AETHER_CHECK(!dropdown->IsOpen() && !s.router.PopupOpen() && s.viewport.LayerCount() == 1);
+    AETHER_CHECK(s.router.Navigate(NavDirection::Next) && s.router.Focused() == fallback);
+
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    s.Click({120, 120});
+    AETHER_CHECK(s.router.PopupOpen());
+    bool accepted_after_hide = true;
+    dropdown->on_changed = [&](i32) {
+        menu->visibility = Visibility::Hidden;
+        accepted_after_hide = s.router.Accept(); // nested input cannot use a closing popup
+    };
+    AETHER_CHECK(s.router.Accept() && dropdown->selected == 0);
+    AETHER_CHECK(!accepted_after_hide && !s.router.PopupOpen() && s.router.Focused() == nullptr);
+    menu->visibility = Visibility::Visible;
+    s.Layout();
+    s.Click({120, 120});
+    AETHER_CHECK(s.router.PopupOpen());
+    // Do not accept an orphaned option: its callback references the old owner.
+    s.canvas->RemoveChild(menu);
+    s.router.Tick(0.0f);
+    AETHER_CHECK(!s.router.PopupOpen() && s.router.Focused() == nullptr && s.viewport.LayerCount() == 1);
+
+    auto popup = std::make_unique<Button>();
+    auto* standalone = s.router.OpenPopup(std::move(popup), {0, 0, 200, 40}, nullptr);
+    s.router.SetFocus(standalone);
+    s.router.Tick(0.0f);
+    AETHER_CHECK(s.router.PopupOpen() && s.router.Focused() == standalone);
+    AETHER_CHECK(s.router.Cancel() && !s.router.PopupOpen());
+}
+
 AETHER_TEST(UI_PointerButtonsTogglesAndSliders) {
     Screen s;
     Button* play = s.Place<Button>({100, 100, 200, 50});
@@ -276,6 +381,92 @@ AETHER_TEST(UI_FocusNavigationAndDeviceBridge) {
     AETHER_CHECK(game.IsTriggered("Jump") && !game.HasContext(UIInputBridge::kModalContext));
 }
 
+AETHER_TEST(UI_ScrollNavigationReachesOffscreenRows) {
+    Screen s;
+    auto* scroll = s.Place<ScrollBox>({100, 100, 200, 120});
+    auto* stack = scroll->Add<VerticalBox>();
+    std::vector<Button*> rows;
+    std::vector<int> accepted;
+    for (int i = 0; i < 4; ++i) {
+        auto* row = stack->Add<Button>();
+        row->Add<Spacer>(Vec2{100, 44}); // height 60
+        row->on_clicked = [&, i] { accepted.push_back(i); };
+        rows.push_back(row);
+    }
+    rows[3]->enabled = false;
+    auto* clipped = s.Place<Canvas>({148, 225, 120, 20});
+    clipped->clip_children = true;
+    auto* impossible = clipped->Add<Button>();
+    impossible->slot.position = {0, 25};
+    impossible->slot.size = {120, 29};
+    s.Layout();
+    AETHER_CHECK(rows[2]->Geometry().Intersect(scroll->Geometry()).Empty());
+
+    UIInputBridge bridge(s.router);
+    InputState in;
+    const auto tap = [&](Key key) {
+        in.SetButton(key, true);
+        bridge.Update(in, 0.016f);
+        in.SetButton(key, false);
+        bridge.Update(in, 0.016f);
+    };
+    for (auto [direction, accept] : {std::pair{Key::Down, Key::Enter}, std::pair{Key::GamepadDPadDown, Key::GamepadA}}) {
+        scroll->ScrollTo(0);
+        s.Layout();
+        s.router.SetFocus(rows[1]);
+        accepted.clear();
+        tap(direction);
+        tap(accept);
+        AETHER_CHECK(s.router.Focused() == rows[2] && Near(scroll->Offset(), 60));
+        AETHER_CHECK(accepted == std::vector<int>{2});
+        AETHER_CHECK(s.viewport.HitTest({150, 200}) == rows[2]); // geometry has actually moved
+        tap(direction);
+        AETHER_CHECK(s.router.Focused() == rows[2] && Near(scroll->Offset(), 60)); // disabled row is skipped
+        tap(accept);
+        AETHER_CHECK(accepted == std::vector<int>({2, 2}));
+    }
+    tap(Key::Up);
+    tap(Key::Up);
+    AETHER_CHECK(s.router.Focused() == rows[0] && Near(scroll->Offset(), 0));
+
+    s.router.SetFocus(rows[1]);
+    tap(Key::Tab);
+    AETHER_CHECK(s.router.Focused() == rows[2] && Near(scroll->Offset(), 60));
+    tap(Key::Tab);
+    AETHER_CHECK(s.router.Focused() == rows[0] && Near(scroll->Offset(), 0));
+}
+
+AETHER_TEST(UI_ScrollNavigationRevealsNestedTargetWithoutStealingSideFocus) {
+    Screen s;
+    auto* launcher = s.Place<Button>({350, 100, 100, 40});
+    auto* outer = s.Place<ScrollBox>({100, 100, 200, 120});
+    auto* content = outer->Add<Canvas>();
+    auto* inner = content->Add<ScrollBox>();
+    inner->slot.position = {0, 130};
+    inner->slot.size = {200, 120};
+    auto* stack = inner->Add<VerticalBox>();
+    Button* last = nullptr;
+    for (int i = 0; i < 3; ++i) {
+        last = stack->Add<Button>();
+        last->Add<Spacer>(Vec2{100, 44});
+    }
+    last->name = "LastRow";
+    s.Layout();
+    s.router.SetFocus(launcher);
+    s.router.Navigate(NavDirection::Left);
+    AETHER_CHECK(s.router.Focused() == launcher && Near(outer->Offset(), 0) && Near(inner->Offset(), 0));
+
+    // Authored links can enter an offscreen nested list. Each scroller
+    // must reveal the portion its child scroller can actually show.
+    launcher->navigation.left = "LastRow";
+    s.router.Navigate(NavDirection::Left);
+    AETHER_CHECK(s.router.Focused() == last);
+    AETHER_CHECK(Near(outer->Offset(), 130) && Near(inner->Offset(), 60));
+    AETHER_CHECK(last->Geometry().Bottom() <= outer->Geometry().Bottom());
+    AETHER_CHECK(last->Geometry().Bottom() <= inner->Geometry().Bottom());
+    AETHER_CHECK(s.viewport.HitTest({150, 200}) == last);
+}
+
 AETHER_TEST(UI_TextInputDropdownListAndTooltips) {
     Screen s;
     TextInput* name = s.Place<TextInput>({100, 100, 300, 40});
@@ -428,4 +619,158 @@ AETHER_TEST(UI_TextInputDropdownListAndTooltips) {
     s.router.SetFocus(help);
     s.viewport.Remove(s.canvas);
     AETHER_CHECK(!s.router.PointerMove({1210, 110}) && s.router.Hovered() == nullptr && !s.router.Accept() && s.router.Focused() == nullptr);
+}
+
+AETHER_TEST(UI_ListViewCancelsInputWhenAPooledRowChangesItem) {
+    Screen s;
+    auto* list = s.Place<ListView>({100, 100, 200, 80});
+    list->item_count = 4;
+    list->item_height = list->wheel_step = 40.0f;
+    std::vector<usize> clicked, released;
+    list->make_row = [] {
+        auto row = std::make_unique<Canvas>();
+        auto* button = row->Add<Button>();
+        button->slot.anchors = Anchors::Stretch();
+        return row;
+    };
+    list->bind_row = [&](Widget& row, usize item, bool) {
+        auto* button = static_cast<Button*>(row.Child(0));
+        button->on_clicked = [&, item] { clicked.push_back(item); };
+        button->on_released = [&, item] { released.push_back(item); };
+    };
+    const Vec2 at{120, 120};
+    s.Layout();
+    auto* first = static_cast<Button*>(list->Child(0)->Child(0));
+    s.router.PointerDown(at);
+    s.Layout(); // relayout of the same binding leaves the press intact
+    s.router.PointerUp(at);
+    AETHER_CHECK(clicked == std::vector<usize>{0} && released == clicked);
+    clicked.clear();
+    released.clear();
+
+    s.router.PointerDown(at);
+    AETHER_CHECK(first->IsPressed() && s.router.Captured() == first);
+    AETHER_CHECK(s.router.Wheel(at, -1));
+    AETHER_CHECK(list->ItemOfRow(first->Parent()) == 1 && list->RowWidgets() == 2);
+    AETHER_CHECK(!first->IsPressed() && s.router.Captured() == nullptr);
+    s.router.PointerUp(at);
+    AETHER_CHECK(clicked.empty() && released.empty());
+    AETHER_CHECK(!s.router.Accept() && clicked.empty()); // old keyboard focus must not activate item 1 either
+    s.Click(at);
+    AETHER_CHECK(clicked == std::vector<usize>{1} && released == clicked);
+
+    // Rebinding away and back before the next router event still cancels
+    // the old press even though the item index looks identical at release.
+    clicked.clear();
+    s.router.PointerDown(at);
+    list->ScrollTo(80.0f);
+    s.Layout();
+    list->ScrollTo(40.0f);
+    s.Layout();
+    s.router.PointerUp(at);
+    AETHER_CHECK(clicked.empty() && !first->IsPressed());
+}
+
+AETHER_TEST(UI_ListViewNeverActivatesASelectionRemovedByDataShrink) {
+    Screen s;
+    auto* list = s.Place<ListView>({100, 100, 200, 80});
+    list->item_count = 10;
+    list->make_row = [] { return std::make_unique<Text>("Row"); };
+    std::vector<i64> activated;
+    list->on_activated = [&](i64 item) { activated.push_back(item); };
+    s.Layout();
+    s.router.SetFocus(list);
+    list->Select(9);
+    AETHER_CHECK(s.router.Accept() && activated == std::vector<i64>{9});
+    activated.clear();
+
+    list->item_count = 2;
+    AETHER_CHECK(!s.router.Accept() && activated.empty()); // even before a new layout
+    s.Layout();
+    AETHER_CHECK(list->selected == -1 && !s.router.Accept());
+    AETHER_CHECK(s.router.Navigate(NavDirection::Down) && s.router.Accept());
+    AETHER_CHECK(activated == std::vector<i64>{0});
+    list->item_count = 1;
+    s.Layout();
+    AETHER_CHECK(s.router.Accept() && activated == std::vector<i64>({0, 0})); // surviving index is kept
+}
+
+AETHER_TEST(UI_DropdownKeepsLongMenusInTheSafeArea) {
+    Screen s;
+    s.viewport.scale_settings.rule = ScaleSettings::Rule::None;
+    s.viewport.SetSize({480, 240});
+    s.viewport.SetSafeArea({28, 14, 16, 20});
+    auto* dd = s.Place<Dropdown>({250, 82, 160, 40});
+    for (int i = 0; i < 12; ++i) dd->options.push_back("Wide option " + std::to_string(i));
+    dd->selected = 10;
+    std::vector<i32> picked;
+    dd->on_changed = [&](i32 i) { picked.push_back(i); };
+    s.Layout();
+    s.router.SetFocus(dd);
+    AETHER_CHECK(s.router.Accept() && s.router.PopupOpen());
+    auto* root = s.router.Popup();
+    if (root == nullptr) return;
+    const auto fits = [](const Rect& inner, const Rect& outer) {
+        return !inner.Empty() && inner.x >= outer.x && inner.y >= outer.y &&
+            inner.Right() <= outer.Right() && inner.Bottom() <= outer.Bottom();
+    };
+    const Rect panel = root->Child(0)->Geometry(), safe = s.viewport.SafeRect();
+    AETHER_CHECK(fits(panel, safe));
+    auto* selected = root->Find("option10");
+    auto* last = root->Find("option11");
+    AETHER_CHECK(selected != nullptr && last != nullptr);
+    if (!selected || !last) return;
+    AETHER_CHECK(s.router.Focused() == selected && fits(selected->Geometry(), panel));
+    UIInputBridge bridge(s.router);
+    InputState in;
+    const auto tap = [&](Key key) {
+        in.SetButton(key, true);
+        bridge.Update(in, 0.016f);
+        in.SetButton(key, false);
+        bridge.Update(in, 0.016f);
+    };
+    tap(Key::GamepadDPadDown);
+    AETHER_CHECK(s.router.Focused() == last && fits(last->Geometry(), panel));
+    tap(Key::GamepadA);
+    AETHER_CHECK(picked == std::vector<i32>{11} && s.router.Focused() == dd && !s.router.PopupOpen());
+
+    dd->selected = 0;
+    tap(Key::Enter);
+    root = s.router.Popup();
+    if (root == nullptr) { AETHER_CHECK(false); return; }
+    last = root->Find("option11");
+    s.viewport.SetSize({420, 180});
+    s.Layout();
+    const Rect reopened = root->Child(0)->Geometry();
+    AETHER_CHECK(fits(reopened, s.viewport.SafeRect()));
+    const Vec2 center{reopened.x + reopened.w * 0.5f, reopened.y + reopened.h * 0.5f};
+    for (int i = 0; i < 10; ++i) AETHER_CHECK(s.router.Wheel(center, -1));
+    const Rect last_row = last->Geometry();
+    AETHER_CHECK(fits(last_row, reopened));
+    s.Click({last_row.x + 8, last_row.y + 8});
+    AETHER_CHECK(picked == std::vector<i32>({11, 11}) && !s.router.PopupOpen());
+}
+
+AETHER_TEST(UI_DropdownUsesTheMirroredOwnerEdge) {
+    Screen s;
+    s.viewport.scale_settings.rule = ScaleSettings::Rule::None;
+    s.viewport.SetSize({480, 240});
+    s.viewport.SetSafeArea({30, 14, 19, 20});
+    s.viewport.direction = FlowDirection::RightToLeft;
+    auto* dd = s.Place<Dropdown>({70, 40, 122, 40});
+    dd->options = {"Long option caption", "Two"};
+    s.Layout();
+    s.router.SetFocus(dd);
+    s.router.Accept();
+    auto* popup = s.router.Popup();
+    AETHER_CHECK(popup != nullptr);
+    if (!popup) return;
+    const Rect panel = popup->Child(0)->Geometry();
+    AETHER_CHECK(Near(panel.Right(), dd->Geometry().Right()));
+    AETHER_CHECK(Near(panel.y, dd->Geometry().Bottom()));
+    auto* two = popup->Find("option1");
+    if (!two) { AETHER_CHECK(false); return; }
+    const Rect option = two->Geometry();
+    s.Click({option.x + 6, option.y + 4});
+    AETHER_CHECK(dd->selected == 1 && !s.router.PopupOpen());
 }

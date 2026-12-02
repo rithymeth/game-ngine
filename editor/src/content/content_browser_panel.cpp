@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -175,6 +176,7 @@ bool ContentBrowserPanel::OpenImportSettings(const std::string& path, std::strin
         return false;
     }
     import_path = path;
+    import_guid_ = record->guid;
     import_draft = std::move(settings);
     import_open = true;
     return true;
@@ -188,8 +190,12 @@ bool ContentBrowserPanel::ApplyImportSettings() {
         import_error = import_path.empty() ? "No asset is open in the drawer." : import_path + " is no longer an importable asset.";
         return false;
     }
+    if (record->guid != import_guid_) {
+        import_error = "The asset at " + import_path + " has changed. Reopen Import Settings before applying.";
+        return false;
+    }
     std::string error;
-    if (!assets::SetImportSettings(*database_, importers_, record->guid, import_draft, &error)) {
+    if (!assets::SetImportSettings(*database_, importers_, import_guid_, import_draft, &error)) {
         import_error = error;
         return false;
     }
@@ -1195,6 +1201,18 @@ bool ContentBrowserPanel::DuplicateSelection(std::string* error) {
 
 bool ContentBrowserPanel::DeleteSelection(std::string* error) {
     if (!database_ || selection_.empty()) return false;
+    {
+        // A filter can hide selected assets without discarding the selection.
+        // Refuse the whole batch instead of deleting anything out of sight.
+        std::unordered_set<std::string_view> visible;
+        visible.reserve(rows_.size());
+        for (const assets::ContentEntry& row : rows_) visible.insert(row.path);
+        if (std::any_of(selection_.begin(), selection_.end(), [&](const std::string& path) { return !visible.contains(path); })) {
+            operation_warning_ = "Some selected items are not visible. Clear filters or select the items again before deleting.";
+            if (error != nullptr) *error = operation_warning_;
+            return false;
+        }
+    }
     const std::vector<std::string> paths = selection_;
     std::string message;
     usize deleted = 0;
@@ -1517,6 +1535,8 @@ void ContentBrowserPanel::DrawImportSettings() {
         const assets::AssetRecord* record = ImportEditable(import_path);
         if (record == nullptr) {
             ImGui::TextDisabled("%s", import_error.empty() ? "No asset is open in the drawer." : import_error.c_str());
+        } else if (record->guid != import_guid_) {
+            ImGui::TextWrapped("The asset at %s has changed. Reopen Import Settings before applying.", import_path.c_str());
         } else {
             const assets::IAssetImporter* importer = importers_.Find(record->importer);
             ImGui::TextDisabled("%s", record->path.c_str());

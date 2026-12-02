@@ -1,5 +1,6 @@
 #include "aether/assets/asset_guid.h"
 #include "aether/blueprint/compiler.h"
+#include "aether/blueprint/system.h"
 #include "aether/blueprint/vm.h"
 #include "aether/pak/pak.h"
 #include "aether/player/game.h"
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <fstream>
 #include <filesystem>
+#include <initializer_list>
 
 // Phase 28 step 6 (§28.7): the player's user folders, its SaveSystem and
 // world context, the Player.Save stage, and applying settings.
@@ -38,7 +40,14 @@ stdfs::path TestDir(const std::string& name) {
 }
 
 // A cooked game whose scene has one saveable entity (a door's position).
-stdfs::path MakeGame(const stdfs::path& dir) {
+struct ExtraAsset {
+    const char* path;
+    const char* importer;
+    assets::AssetGuid guid;
+    std::string content;
+};
+
+stdfs::path MakeGame(const stdfs::path& dir, std::initializer_list<ExtraAsset> extras = {}) {
     SaveableEntity saveable;
     saveable.tag = "door";
     saveable.fields = {"Transform.position"};
@@ -47,7 +56,7 @@ stdfs::path MakeGame(const stdfs::path& dir) {
                         {"entities", json::array({{{"guid", ToString(EntityGuid{0xD00A, 7})},
                                                    {"components", {{"Transform", reflect::ToJson(Transform{Vec3(1, 2, 3), Quaternion::Identity()})},
                                                                    {"SaveableEntity", reflect::ToJson(saveable)}}}}})}};
-    const json manifest = {{"$type", "CookManifest"},
+    json manifest = {{"$type", "CookManifest"},
                            {"$version", 1},
                            {"project", "Demo"},
                            {"configuration", "Development"},
@@ -59,6 +68,10 @@ stdfs::path MakeGame(const stdfs::path& dir) {
                            {"assets", json::array({{{"guid", assets::ToString(assets::NewAssetGuid())}, {"path", "Scenes/start.ascene"}, {"importer", "Scene"}}})},
                            {"files", json::array()}};
     pak::PakWriter writer;
+    for (const auto& asset : extras) {
+        manifest["assets"].push_back({{"guid", assets::ToString(asset.guid)}, {"path", asset.path}, {"importer", asset.importer}});
+        writer.Add(std::string("Content/") + asset.path, asset.content);
+    }
     writer.Add("Manifest.json", manifest.dump(2));
     writer.Add("Content/Scenes/start.ascene", scene.dump(2));
     const stdfs::path file = dir / "Game.apak";
@@ -171,6 +184,97 @@ AETHER_TEST(PlayerSave_FinishedSavesReachBlueprints) {
     CHECK(printed.size() == 2 && printed[0] == "slot3" && printed[1] == "slot3");
     CHECK(vm.DispatchAll("Event.Custom:Nothing") == 0);
 }
+
+AETHER_TEST(PlayerSave_BlueprintWritesOnlyToOwningProfile) {
+    const auto id = assets::NewAssetGuid();
+    bp::Blueprint blueprint;
+    blueprint.graphs.emplace_back().name = "EventGraph";
+    bp::GraphBuilder graph(blueprint.graphs.back());
+    const auto begin = graph.Add("Event.BeginPlay");
+    const auto set = graph.Add("Call.Native:SaveGames.SetString");
+    const auto save = graph.Add("Call.Native:SaveGames.SaveToSlot");
+    graph.Connect(begin, "then", set, "exec").Connect(set, "then", save, "exec");
+    graph.Default(set, "key", "blueprint").Default(set, "value", "written");
+    graph.Default(save, "slot", "manual");
+
+    const auto dir = TestDir("two_blueprint_profiles");
+    GamePackage package;
+    std::string error;
+    const auto file = MakeGame(dir, {{"Blueprints/Save.abp", "Blueprint", id, bp::BlueprintToJson(blueprint).dump()}});
+    if (!package.Mount(file.string(), 0, &error) || !package.LoadManifest(&error)) { CHECK(false); return; }
+    Game a(package), b(package), without_paths(package);
+    a.SetUserPaths(ResolveUserPaths("Demo", dir / "a"));
+    b.SetUserPaths(ResolveUserPaths("Demo", dir / "b"));
+    a.Saves()->Bag().SetString("owner", "a");
+    b.Saves()->Bag().SetString("owner", "b");
+    CHECK(b.Saves()->Save("manual", b.Saves()->Bag()).ok);
+    for (Game* game : {&a, &without_paths}) {
+        if (!game->LoadStartupScene(&error)) { CHECK(false); return; }
+        bp::BlueprintInstance instance;
+        instance.blueprint.guid = id;
+        game->GetWorld().CreateEntity(IdComponent{NewEntityGuid()}, instance);
+        game->BeginPlay();
+        CHECK(game->BlueprintErrors().empty());
+    }
+
+    save::SaveBag disk;
+    CHECK(a.Saves()->Load("manual", disk).ok);
+    CHECK(disk.GetString("owner") == "a" && disk.GetString("blueprint") == "written");
+    CHECK(b.Saves()->Load("manual", disk).ok);
+    CHECK(disk.GetString("owner") == "b" && !disk.Has("blueprint"));
+    CHECK(!b.Saves()->Bag().Has("blueprint"));
+}
+
+#if AETHER_TEST_HAS_SCRIPTING
+AETHER_TEST(PlayerSave_LuauUsesOwningProfileAfterPathsChange) {
+    const auto id = assets::NewAssetGuid();
+    const auto dir = TestDir("two_script_profiles");
+    GamePackage package;
+    std::string error;
+    const auto file = MakeGame(dir, {{"Scripts/Save.luau", "Script", id, R"(
+local Profile = {}
+function Profile:OnStart()
+    local score = SaveGames.GetNumber("score", -1)
+    if score == -1 then
+        assert(not SaveGames.SaveToSlot("lua"))
+        assert(not SaveGames.DoesSaveExist("lua"))
+    else
+        assert(score == 12.5)
+        SaveGames.SetNumber("observed", score)
+        assert(SaveGames.SaveToSlot("lua"))
+        SaveGames.SaveToSlotAsync("background")
+    end
+end
+return Profile
+)"}});
+    if (!package.Mount(file.string(), 0, &error) || !package.LoadManifest(&error)) { CHECK(false); return; }
+    Game a(package), b(package), without_paths(package);
+    a.SetUserPaths(ResolveUserPaths("Demo", dir / "original"));
+    for (Game* game : {&a, &without_paths}) {
+        if (!game->LoadStartupScene(&error)) { CHECK(false); return; }
+        ScriptComponent script;
+        script.script.guid = id;
+        game->GetWorld().CreateEntity(IdComponent{NewEntityGuid()}, script);
+    }
+    a.SetUserPaths(ResolveUserPaths("Demo", dir / "replacement")); // the bindings already exist
+    a.Saves()->Bag().SetFloat("score", 12.5f);
+    b.SetUserPaths(ResolveUserPaths("Demo", dir / "b")); // the legacy fallback points at B
+    b.Saves()->Bag().SetInt("score", 99);
+    a.BeginPlay();
+    without_paths.BeginPlay();
+    CHECK(a.ScriptErrors().empty() && without_paths.ScriptErrors().empty());
+
+    a.Saves()->Flush();
+    b.Saves()->Flush();
+    for (const char* slot : {"lua", "background"}) {
+        save::SaveBag disk;
+        CHECK(a.Saves()->Load(slot, disk).ok && disk.GetFloat("observed") == 12.5f);
+        CHECK(!b.Saves()->Exists(slot));
+        CHECK(!stdfs::exists(dir / "original" / "Saves" / (std::string(slot) + ".asav")));
+    }
+    CHECK(!b.Saves()->Bag().Has("observed"));
+}
+#endif
 
 AETHER_TEST(PlayerSave_ApplySettingsPushesVolumesQualityAndWindow) {
     save::GameSettings s;
@@ -333,6 +437,36 @@ AETHER_TEST(PlayerSave_PlayerExecutableLeavesSettingsAloneUnlessChanged) {
     const auto written = stdfs::last_write_time(store.Path());
     CHECK(RunPlayer(pak, user) == 0);
     CHECK(stdfs::last_write_time(store.Path()) == written);
+#endif
+}
+AETHER_TEST(PlayerSave_PlayerExecutableRetriesBlockedBindingMigration) {
+#if !defined(_WIN32)
+    const stdfs::path dir = TestDir("blocked_migration");
+    const stdfs::path pak = MakeGame(dir);
+    const stdfs::path user = dir / "user";
+    save::SettingsStore<save::GameSettings> store(user / "Config");
+    const stdfs::path legacy = input::UserBindingsPath(user);
+    stdfs::path archived = legacy;
+    archived += ".migrated";
+    // Block settings writes deterministically, including when running as root.
+    stdfs::create_directories(store.Path());
+    input::UserBindings bindings;
+    bindings.Set("Gameplay", "Jump", 0, input::Key::K);
+    std::string error;
+    CHECK(input::SaveUserBindings(bindings, legacy, &error));
+    CHECK(RunPlayer(pak, user) == 0);
+    CHECK(stdfs::is_directory(store.Path()));
+    CHECK(stdfs::is_regular_file(legacy));
+    CHECK(!stdfs::exists(archived));
+
+    CHECK(stdfs::remove(store.Path()));
+    CHECK(RunPlayer(pak, user) == 0);
+    CHECK(!stdfs::exists(legacy));
+    CHECK(stdfs::is_regular_file(archived));
+    CHECK(stdfs::is_regular_file(store.Path()));
+    CHECK(store.Load().ok);
+    const auto* jump = store.Get().bindings.Find("Gameplay", "Jump", 0);
+    CHECK(jump != nullptr && jump->key == input::Key::K);
 #endif
 }
 #endif

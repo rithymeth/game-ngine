@@ -39,6 +39,7 @@
 #include "sprite2d/tilemap_panel.h"
 #include "sprite2d/sprite_atlas_panel.h"
 #include "ui/code_editor.h"
+#include "ui/staged_asset_write.h"
 #include "uidesign/ui_designer.h"
 #include "vfx/vfx_editor.h"
 #include "world/procedural_panel.h"
@@ -354,6 +355,7 @@ struct EditorWorkspace::Impl {
     MenuChip avatar;                          // the menu bar's avatar, as last drawn
     std::string user_initials;                // empty until asked for, so the environment is read once
     bool palette_focus = false;               // the palette's own box has not taken the keyboard yet this open
+    bool palette_submit = false;              // Enter in the menu bar search, consumed by the palette
 
     // Scripting.
     std::unique_ptr<BlueprintDocument> blueprint_doc;
@@ -411,6 +413,8 @@ struct EditorWorkspace::Impl {
     gas::AbilityLibrary gameplay_abilities;
     std::unique_ptr<GameplayDebuggerDocument> gameplay_doc;
     std::unique_ptr<GameplayDebuggerPanel> gameplay_panel;
+    EditorWorkspace::GameplaySource gameplay_source;
+    std::function<EditorWorkspace::GameplaySource()> gameplay_source_provider;
     // World.
     terrain::TerrainData terrain_data;
     terrain::TerrainSettings terrain_settings;
@@ -474,6 +478,18 @@ struct EditorWorkspace::Impl {
     bool HasUnsavedTilemap() const {
         return tilemap_doc && !tilemap_doc->TilemapFile().empty() && tilemap_doc->dirty();
     }
+    // One row of the quit prompt. `commit` writes that document; false leaves it dirty and fills `error`.
+    struct QuitChoice {
+        std::string kind;
+        std::string label;
+        bool save = true;
+        std::function<bool(std::string*)> commit;
+    };
+    std::vector<QuitChoice> FindUnsaved() const;
+    std::vector<QuitChoice> quit_choices;
+    std::filesystem::path script_file; // the .luau open in the script editor; empty for the sample
+    std::filesystem::path script_project;
+    std::string script_save_error;
     std::string quit_error;
     bool quit_prompt = false;
     bool quit_prompt_opened = false; // OpenPopup once, not every frame while the modal is up
@@ -534,7 +550,7 @@ struct EditorWorkspace::Impl {
             {"Blueprint - BP_Door", "Scripting", "Graph the door's events, variables and functions; play and debug it.",
              [this] { blueprint_editor->Draw(); }},
             {"Luau Script - door.luau", "Scripting", "Write door.luau with syntax highlighting and diagnostics.",
-             [this] { DrawCodeEditor("##luau", *script_doc, script_state); }},
+             [this] { DrawScript(); }},
             {"Material - M_Lit", "Rendering", "Build M_Lit from nodes: textures, maths and the material's output.",
              [this] { material_editor->Draw(); }},
             {"Particle System - PS_Sparks", "Rendering", "Tune the sparks emitter's spawn, life and rendering modules.",
@@ -582,8 +598,23 @@ struct EditorWorkspace::Impl {
              [this] { save_panel->Draw(); }},
             {"Localization", "Data", "Manage translatable text and the strings for each language.",
              [this] { loc_panel->Draw(); }},
-            {"Gameplay Debugger", "Debug", "Watch the running game's AI, physics and gameplay state.",
-             [this] { gameplay_panel->Draw(); }},
+            {"Gameplay Debugger", "Debug", "Inspect gameplay attributes, effects, abilities and tags.",
+             [this] {
+                 const auto source = gameplay_source_provider ? gameplay_source_provider() : gameplay_source;
+                 gameplay_doc->SetWorld(source.world ? source.world : &gameplay_sample);
+                 gameplay_doc->Select(source.world ? source.selected : kNullEntity);
+                 gameplay_doc->SetSystems(source.world ? source.attributes : nullptr, source.world ? source.effects : nullptr,
+                                          source.world ? source.abilities : nullptr);
+                 gameplay_doc->SetLibraries(source.world ? source.effect_library : &gameplay_effects,
+                                            source.world ? source.ability_library : &gameplay_abilities);
+                 ImGui::TextDisabled("%s", source.world ? "Attached gameplay world." : "Sample data only. No project gameplay world is attached.");
+                 gameplay_panel->Draw(source.world_generation);
+                 // The provider may replace its world on the next game tick. Do not retain borrowed pointers.
+                 gameplay_doc->SetWorld(nullptr);
+                 gameplay_doc->Select(kNullEntity);
+                 gameplay_doc->SetSystems(nullptr, nullptr, nullptr);
+                 gameplay_doc->SetLibraries(nullptr, nullptr);
+             }},
             {"Net Play", "Networking", "Host or join a session and watch network traffic.",
              [this] { net_panel->Draw(); }},
             {"Net Profiler", "Networking", "Profile replication bandwidth and RPC timing.",
@@ -661,6 +692,33 @@ struct EditorWorkspace::Impl {
     }
 
     void BuildScript() { script_doc = std::make_unique<CodeDocument>(kLuauSample); }
+
+    bool HasUnsavedScript() const { return script_doc && !script_file.empty() && script_doc->Dirty(); }
+
+    bool SaveScript(std::string* error) {
+        if (!HasUnsavedScript()) return true;
+        if (!WriteStagedAsset(script_file, script_doc->Text())) {
+            if (error) *error = "Can't write " + script_file.string() + ".";
+            return false;
+        }
+        script_doc->MarkSaved();
+        return true;
+    }
+
+    void DrawScript() {
+        if (!script_file.empty()) {
+            ImGui::BeginDisabled(!HasUnsavedScript());
+            if (ImGui::Button("Save Script")) {
+                script_save_error.clear();
+                SaveScript(&script_save_error);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextUnformatted(script_file.filename().string().c_str());
+            if (!script_save_error.empty() && HasUnsavedScript()) ImGui::TextWrapped("%s", script_save_error.c_str());
+        }
+        DrawCodeEditor("##luau", *script_doc, script_state);
+    }
 
     void BuildMaterial() {
         using mat::PinType;
@@ -934,8 +992,7 @@ struct EditorWorkspace::Impl {
         type.name = "String Table";
         type.extension = ".astrings";
         type.open = [this](const std::filesystem::path& file) {
-            loc_doc->Open(file);
-            loc_panel->SetContentDirectory(file.parent_path().parent_path());
+            if (loc_doc->Open(file)) loc_panel->SetContentDirectory(file.parent_path().parent_path());
         };
         type.owner = "editor.loc";
         extensions.AddAssetType(std::move(type));
@@ -978,7 +1035,7 @@ struct EditorWorkspace::Impl {
         AttributeSystem gameplay_attributes_sys(gameplay_sample);
         EffectSystem gameplay_effects_sys(gameplay_sample, gameplay_attributes_sys, gameplay_effects);
         AbilitySystem gameplay_abilities_sys(gameplay_sample, gameplay_attributes_sys, gameplay_effects_sys, gameplay_abilities, gameplay_effects);
-        const Entity hero = gameplay_sample.CreateEntity(Transform{Vec3(), Quaternion::Identity()});
+        const Entity hero = gameplay_sample.CreateEntity(EntityName{"Sample Hero"}, Transform{Vec3(), Quaternion::Identity()});
         gameplay_attributes_sys.Define(hero, "Health", 100, 0, 100);
         gameplay_attributes_sys.Define(hero, "Mana", 50, 0, 100);
         gameplay_attributes_sys.Define(hero, "Speed", 6);
@@ -1178,6 +1235,8 @@ struct EditorWorkspace::Impl {
             if (project_settings && project_settings->Dirty()) return "Save or revert Project Settings before building.";
             if (tilemap_doc && tilemap_project == project_file && tilemap_doc->dirty())
                 return "Save " + tilemap_doc->TilemapFile().filename().string() + " in the Tilemap tool before building.";
+            if (script_project == project_file && HasUnsavedScript())
+                return "Save " + script_file.filename().string() + " in the Luau Script tool before building.";
             for (std::size_t i = 0; i < document_tabs.Count(); ++i) {
                 const EditorDocument& document = document_tabs.At(i);
                 if (document.IsDirty())
@@ -1346,10 +1405,26 @@ struct EditorWorkspace::Impl {
         if (ext == ".abp") return load(blueprint_doc, "Blueprint", "blueprint");
         if (ext == ".amat") return load(material_doc, "Material", "material");
         if (ext == ".aanim") return load(anim_doc, "Animation", "animation graph");
-        if (ext == ".ablend") return load(blend_doc, "Animation", "blend space");
-        if (ext == ".acue") return load(cue_doc, "Sound Cue", "sound cue");
-        if (ext == ".aui") return load(ui_doc, "UI Designer", "UI layout");
-        if (ext == ".abt") return load(bt_doc, "Behavior Tree", "behavior tree");
+        if (ext == ".ablend") {
+            if (!load(blend_doc, "Animation", "blend space")) return false;
+            blend_editor->ResetForLoadedSpace();
+            return true;
+        }
+        if (ext == ".acue") {
+            if (!load(cue_doc, "Sound Cue", "sound cue")) return false;
+            cue_editor->ResetForLoadedCue();
+            return true;
+        }
+        if (ext == ".aui") {
+            if (!load(ui_doc, "UI Designer", "UI layout")) return false;
+            ui_designer->ResetForLoadedLayout();
+            return true;
+        }
+        if (ext == ".abt") {
+            if (!load(bt_doc, "Behavior Tree", "behavior tree")) return false;
+            bt_editor->ResetForLoadedTree();
+            return true;
+        }
         if (ext == ".avfx") return load(particle_doc, "Particle System", "particle system");
         if (ext == ".aterrain") return load(terrain_doc, "Terrain", "terrain");
         if (ext == ".afoliage") return load(foliage_doc, "Foliage", "foliage");
@@ -1366,6 +1441,13 @@ struct EditorWorkspace::Impl {
             if (ext == ".atileset") {
                 // A tileset has no window of its own: it is edited with a map, so open one that uses it.
                 const assets::AssetRecord* tileset = database->FindByPath(relative);
+                if (tileset && tilemap_doc && tilemap_doc->dirty() &&
+                    tilemap_doc->TilesetFile() == file && tilemap_doc->Map().tileset == tileset->guid) {
+                    // This shared tileset is already being edited. Focus the
+                    // live document rather than trying to replace its map.
+                    ShowTool("Tilemap");
+                    return true;
+                }
                 const assets::AssetRecord* map = nullptr;
                 for (const assets::AssetRecord* user : tileset != nullptr ? database->Referencers(tileset->guid) : std::vector<const assets::AssetRecord*>{}) {
                     if (user->importer == "Tilemap") {
@@ -1387,8 +1469,12 @@ struct EditorWorkspace::Impl {
             const assets::AssetRecord* tileset = database->Find(map.tileset);
             if (tileset == nullptr || tileset->missing) return fail(relative + " names a tileset that isn't in the project.");
             const std::filesystem::path tileset_file = ProjectPaths::ForFile(project_file).content / tileset->path;
-            if (!tilemap_doc->Load(file, tileset_file, &why)) return fail(why.empty() ? "Couldn't open " + relative + "." : why);
-            if (tilemap_panel) tilemap_panel->LoadTexturePreview(*database);
+            const bool different_map = tilemap_doc->TilemapFile() != file;
+            if (!tilemap_doc->LoadDecodedMap(std::move(map), file, tileset_file, &why)) return fail(why.empty() ? "Couldn't open " + relative + "." : why);
+            if (tilemap_panel) {
+                if (different_map) tilemap_panel->ResetForNewMap();
+                tilemap_panel->LoadTexturePreview(*database);
+            }
             tilemap_project = project_file;
             ShowTool("Tilemap");
             return true;
@@ -1398,6 +1484,8 @@ struct EditorWorkspace::Impl {
             if (sequence_doc->dirty()) return fail("The sequence has unsaved changes; save it before opening " + relative + ".");
             std::string why;
             if (!sequence_doc->Load(file, &why)) return fail(why.empty() ? "Couldn't open " + relative + "." : why);
+            // The reused panel's selected key index belongs to the prior sequence.
+            sequencer_panel->ClearSelection();
             ShowTool("Sequencer");
             return true;
         }
@@ -1410,9 +1498,16 @@ struct EditorWorkspace::Impl {
             return fail(scene_panel->Status().empty() ? "The scene could not be opened." : scene_panel->Status());
         }
         if (ext == ".luau") {
+            // The sample has no file, so it is not on the quit list and cannot be saved. Only a script that was
+            // opened from a file is kept until that file is saved, the same rule as a practice tilemap.
+            if (HasUnsavedScript())
+                return fail("The script has unsaved changes; save it before opening " + relative + ".");
             std::string text;
             if (!fs::ReadFileText(file.string(), text)) return fail("Couldn't read " + relative + ".");
             script_doc->SetText(text);
+            script_file = file;
+            script_project = project_file;
+            script_save_error.clear();
             ShowTool("Luau Script");
             return true;
         }
@@ -1684,8 +1779,11 @@ ExtensionRegistry& EditorWorkspace::Extensions() { return impl_->extensions; }
 EditorScripts& EditorWorkspace::Scripts() { return impl_->editor_scripts; }
 
 void EditorWorkspace::SetGameplayWorld(World* world, gas::AttributeSystem* attributes, gas::EffectSystem* effects, gas::AbilitySystem* abilities) {
-    impl_->gameplay_doc->SetWorld(world ? world : &impl_->gameplay_sample);
-    impl_->gameplay_doc->SetSystems(world ? attributes : nullptr, world ? effects : nullptr, world ? abilities : nullptr);
+    impl_->gameplay_source = {world, attributes, effects, abilities};
+}
+
+void EditorWorkspace::SetGameplaySourceProvider(std::function<GameplaySource()> provider) {
+    impl_->gameplay_source_provider = std::move(provider);
 }
 
 usize EditorWorkspace::ToolCount() const { return impl_->tools.size(); }
@@ -1719,6 +1817,8 @@ void EditorWorkspace::DrawTool(usize tool) {
 ScenePanel& EditorWorkspace::Scene() { return *impl_->scene_panel; }
 BuildPackageWindow* EditorWorkspace::PackageWindow() { return impl_->build_window.get(); }
 TilemapEditDocument& EditorWorkspace::Tilemap() { return *impl_->tilemap_doc; }
+
+CodeDocument& EditorWorkspace::Script() { return *impl_->script_doc; }
 SceneViewPanel& EditorWorkspace::SceneView() { return impl_->scene_view; }
 
 EditorDocument& EditorWorkspace::ActiveDocument() { return *impl_->document_tabs.Active(); }
@@ -2129,10 +2229,10 @@ void EditorWorkspace::DrawWorkspaceStrip(const char* backend) {
         const bool is_active = active == entry.label;
         const ImVec2 min = ImGui::GetItemRectMin();
         const ImVec2 max = ImGui::GetItemRectMax();
-        const ImU32 accent = IM_COL32(79, 142, 247, 255);
-        if (is_active) draw->AddRectFilled(min, max, IM_COL32(41, 47, 60, 255), 4.0f);
-        else if (hovered) draw->AddRectFilled(min, max, IM_COL32(32, 36, 45, 255), 4.0f);
-        if (is_active) draw->AddRectFilled(ImVec2(min.x + 6.0f, max.y - 2.0f), ImVec2(max.x - 6.0f, max.y), accent, 1.0f);
+        const ImU32 accent = IM_COL32(91, 156, 246, 255);
+        if (is_active) draw->AddRectFilled(min, max, IM_COL32(36, 48, 70, 255), 6.0f);
+        else if (hovered) draw->AddRectFilled(min, max, IM_COL32(32, 36, 46, 255), 6.0f);
+        if (is_active) draw->AddRectFilled(ImVec2(min.x + 8.0f, max.y - 2.0f), ImVec2(max.x - 8.0f, max.y), accent, 1.0f);
         // The icon carries the tool's category colour, faded until its workspace is active or hovered.
         ImU32 tint = CategoryColor(entry.category);
         if (!is_active && !hovered) tint = (tint & 0x00FFFFFFu) | (0x0000009Au);
@@ -2197,7 +2297,7 @@ void EditorWorkspace::DrawWorkspaceStrip(const char* backend) {
             else document.Play();
         }
         if (ImGui::IsItemHovered()) {
-            if (editing) ImGui::SetTooltip("Play in the editor; edits made while playing are discarded on Stop");
+            if (editing) ImGui::SetTooltip("Start the game. The camera becomes the game's camera. Stop throws away edits made while playing.");
             else if (state == PlaySession::State::Playing) ImGui::SetTooltip("Pause the game");
             else ImGui::SetTooltip("Resume the game");
         }
@@ -2206,7 +2306,7 @@ void EditorWorkspace::DrawWorkspaceStrip(const char* backend) {
             if (chip("Simulate", IM_COL32(41, 47, 60, 255), IM_COL32(52, 58, 72, 255), IM_COL32(212, 217, 226, 255), true,
                      laid.simulate_min_x, laid.simulate_min_y, laid.simulate_max_x, laid.simulate_max_y))
                 document.Simulate();
-            ImGui::SetItemTooltip("Simulate: run the game while the viewport camera stays yours; edits are discarded on Stop");
+            ImGui::SetItemTooltip("Start the game and leave this camera where you put it. Stop throws away edits made while playing.");
         } else {
             ImGui::SameLine(0.0f, gap);
             const bool can_step = state == PlaySession::State::Paused;
@@ -2228,6 +2328,30 @@ void EditorWorkspace::DrawWorkspaceStrip(const char* backend) {
         }
     }
 }
+
+namespace {
+
+// Cuts `text` on a code-point boundary so it fits `max_width`, ending in "..." when it had to.
+std::string Ellipsize(const char* text, float max_width) {
+    if (text == nullptr || text[0] == '\0' || max_width <= 0.0f) return {};
+    if (ImGui::CalcTextSize(text).x <= max_width) return text;
+    const char* ellipsis = "...";
+    const float ellipsis_width = ImGui::CalcTextSize(ellipsis).x;
+    std::string cut;
+    const char* cursor = text;
+    while (*cursor != '\0') {
+        const char* next = cursor + 1;
+        while ((static_cast<unsigned char>(*next) & 0xC0) == 0x80) ++next;
+        std::string trial = cut;
+        trial.append(cursor, next);
+        if (ImGui::CalcTextSize(trial.c_str()).x + ellipsis_width > max_width) break;
+        cut = std::move(trial);
+        cursor = next;
+    }
+    return cut.empty() ? std::string(ellipsis) : cut + ellipsis;
+}
+
+} // namespace
 
 void EditorWorkspace::DrawToolList(f32 width) {
     const std::string count = std::to_string(impl_->tools.size()) + " tools";
@@ -2251,11 +2375,11 @@ void EditorWorkspace::DrawToolList(f32 width) {
                 category = t.category.c_str();
                 ImGui::SeparatorText(category);
             }
-            // A row is two lines: the badge and name, then the description in the muted colour, so a tool says what
-            // it is for without being opened. The whole row is one item; the full description is also its tooltip.
+            // One line: the badge and the name. The description is the tooltip, so a narrow column does not cut a
+            // second line off mid-sentence.
             ImGui::PushID(static_cast<int>(i));
             const ImVec2 row_min = ImGui::GetCursorScreenPos();
-            const f32 row_h = ImGui::GetTextLineHeight() * 2.0f + 6.0f;
+            const f32 row_h = ImGui::GetFrameHeight();
             if (ImGui::Selectable("##row", impl_->selected == i, ImGuiSelectableFlags_None, ImVec2(0.0f, row_h))) impl_->selected = i;
             const ImVec2 row_max = ImGui::GetItemRectMax();
             if (ImGui::IsItemHovered() && !t.description.empty()) ImGui::SetTooltip("%s", t.description.c_str());
@@ -2265,18 +2389,19 @@ void EditorWorkspace::DrawToolList(f32 width) {
             }
             ImDrawList* draw = ImGui::GetWindowDrawList();
             const f32 badge = ImGui::GetFontSize();
-            const ImVec2 badge_at(row_min.x + 2.0f, row_min.y + 2.0f);
-            draw->AddRectFilled(badge_at, ImVec2(badge_at.x + badge, badge_at.y + badge), CategoryColor(t.category), badge * 0.25f);
+            const ImVec2 badge_at(row_min.x + 4.0f, row_min.y + (row_h - badge) * 0.5f);
+            draw->AddRectFilled(badge_at, ImVec2(badge_at.x + badge, badge_at.y + badge), CategoryColor(t.category), badge * 0.5f);
+            if (impl_->selected == i) {
+                draw->AddRectFilled(ImVec2(row_min.x, row_min.y + 4.0f), ImVec2(row_min.x + 2.0f, row_max.y - 4.0f), IM_COL32(91, 156, 246, 255), 1.0f);
+            }
             const char glyph[2] = {t.category.empty() ? '?' : t.category[0], '\0'};
             const ImVec2 glyph_size = ImGui::CalcTextSize(glyph);
             draw->AddText(ImVec2(badge_at.x + (badge - glyph_size.x) * 0.5f, badge_at.y + (badge - glyph_size.y) * 0.5f),
-                          IM_COL32(20, 20, 24, 255), glyph);
+                          IM_COL32(255, 255, 255, 235), glyph);
             const f32 text_x = badge_at.x + badge + 6.0f;
-            draw->AddText(ImVec2(text_x, row_min.y + 2.0f), ImGui::GetColorU32(ImGuiCol_Text), t.name.c_str());
-            draw->PushClipRect(ImVec2(text_x, row_min.y), ImVec2(row_max.x - 4.0f, row_max.y), true);
-            draw->AddText(ImVec2(text_x, row_min.y + 2.0f + ImGui::GetTextLineHeight()), ImGui::GetColorU32(ImGuiCol_TextDisabled),
-                          t.description.c_str());
-            draw->PopClipRect();
+            const float text_width = std::max(row_max.x - text_x - 8.0f, 24.0f);
+            const std::string name = Ellipsize(t.name.c_str(), text_width);
+            draw->AddText(ImVec2(text_x, row_min.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
             ImGui::PopID();
         }
         if (visible_tools == 0) ImGui::TextDisabled("No tools match this search.");
@@ -2291,16 +2416,18 @@ void EditorWorkspace::DrawSelectedTool() {
     }
     const usize sel = impl_->selected;
     if (ImGui::BeginChild("##tool", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
-        if (ImGui::SmallButton("Pop out")) impl_->tools[sel].window_open = true;
-        ImGui::SetItemTooltip("Open the tool in its own window");
+        if (ImGui::SmallButton("Own window")) impl_->tools[sel].window_open = true;
+        ImGui::SetItemTooltip("Move this tool into a window you can place where you want.");
         ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(impl_->tools[sel].name.c_str());
-        ImGui::SameLine();
-        ImGui::TextDisabled("(%s)", impl_->tools[sel].category.c_str());
-        if (!impl_->tools[sel].description.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("%s", impl_->tools[sel].description.c_str());
-            ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered() && !impl_->tools[sel].description.empty())
+            ImGui::SetTooltip("%s", impl_->tools[sel].description.c_str());
+        // "Scene" in the Scene category would otherwise read as "Scene Scene".
+        if (impl_->tools[sel].category != impl_->tools[sel].name) {
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", impl_->tools[sel].category.c_str());
         }
         ImGui::Separator();
         // A popped-out tool draws in its own window, not twice.
@@ -2374,7 +2501,7 @@ void EditorWorkspace::DrawMainToolbar() {
         if (command != nullptr) {
             const std::string chord = command->chord.ToString();
             const std::string what = impl_->commands.Label(*command);
-            ImGui::SetItemTooltip("%s%s%s", what.c_str(), chord.empty() ? "" : "  (", chord.c_str(),
+            ImGui::SetItemTooltip("%s%s%s%s", what.c_str(), chord.empty() ? "" : "  (", chord.c_str(),
                                   chord.empty() ? "" : ")");
         }
         ImGui::PopID();
@@ -2399,7 +2526,7 @@ void EditorWorkspace::DrawMainToolbar() {
     ImGui::SameLine();
     ImGui::TextDisabled("|");
     ImGui::SameLine();
-    if (command_button("project.build", "Build and Package")) impl_->commands.Run("project.build");
+    if (command_button("project.build", "Build")) impl_->commands.Run("project.build");
     ImGui::SameLine();
     if (command_button("view.preferences", "Settings")) impl_->commands.Run("view.preferences");
 
@@ -2495,9 +2622,9 @@ void EditorWorkspace::DrawStatusBar() {
     const StatusBarInfo info = StatusBar();
     impl_->status_rects = StatusBarRects{};
     const auto separator = [] {
-        ImGui::SameLine(0.0f, 10.0f);
-        ImGui::TextDisabled("|");
-        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::TextDisabled("\xC2\xB7");
+        ImGui::SameLine(0.0f, 8.0f);
     };
     // A small filled dot before a label, as the concept leads its build state and trails its session state.
     const auto dot = [](const ImVec4& color) {
@@ -2620,9 +2747,10 @@ void EditorWorkspace::DrawCommandSearch(f32 width) {
     impl_->command_search = CommandSearchBox{};
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f);
     ImGui::SetNextItemWidth(width);
-    const bool edited =
-        ImGui::InputTextWithHint("##command_search", "Search commands, assets...  Ctrl K", &impl_->palette_query);
-    if (ImGui::IsItemActivated() || edited) command_palette_open = true;
+    const bool submitted = ImGui::InputTextWithHint("##command_search", "Search commands, assets...  Ctrl K",
+                                                    &impl_->palette_query, ImGuiInputTextFlags_EnterReturnsTrue);
+    if (submitted) impl_->palette_submit = true;
+    if (ImGui::IsItemActivated() || ImGui::IsItemEdited() || submitted) command_palette_open = true;
     if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) ImGui::SetTooltip("Search the tools, commands and assets (Ctrl+K)");
     impl_->command_search.visible = true;
     impl_->command_search.min_x = ImGui::GetItemRectMin().x;
@@ -2731,43 +2859,51 @@ void EditorWorkspace::DrawUserAvatar() {
 }
 
 void EditorWorkspace::DrawCommandPalette() {
+    const bool menu_submit = impl_->palette_submit;
+    impl_->palette_submit = false;
     if (!command_palette_open) {
         impl_->palette_query.clear(); // the menu bar's box shows nothing while the palette is closed
         impl_->palette_focus = false;
         return;
     }
-    // Built per frame: it is a filter over the tool list, which is a few dozen entries, and
-    // keeping it out of Impl means the palette itself stays free of editor state.
-    // Phase 43.5: the palette searches the same assets the content browser shows, and choosing
-    // one focuses the browser at its folder. That "opening" policy lives here, in one place,
-    // rather than in the palette -- which just hands over the path. The opener is rebuilt each
-    // frame from the live panel, so it cannot outlive it.
+    bool open = command_palette_open;
+    ImGui::SetNextWindowSize(ImVec2(520, 360), ImGuiCond_FirstUseEver);
+    // NoFocusOnAppearing: the palette usually appears because the menu bar's search box was clicked or Ctrl+K was
+    // pressed, and a window taking focus as it appears would take the keyboard away from that box (ImGui clears the
+    // active input when another window is focused), so the first characters typed would go nowhere.
+    const bool visible = ImGui::Begin("Command Palette", &open, ImGuiWindowFlags_NoFocusOnAppearing);
+    if (!visible && !menu_submit) {
+        ImGui::End();
+        command_palette_open = open;
+        return;
+    }
+
+    bool submitted = menu_submit;
+    if (visible) {
+        ImGui::SetNextItemWidth(-1.0f);
+        if (impl_->palette_focus) {
+            ImGui::SetKeyboardFocusHere();
+            impl_->palette_focus = false;
+        }
+        if (ImGui::InputTextWithHint("##palette_query", "Search tools", &impl_->palette_query,
+                                     ImGuiInputTextFlags_EnterReturnsTrue)) submitted = true;
+    }
+
+    // Search only once, after any input update. The menu bar can submit even when the palette body is not visible.
     const assets::AssetDatabase* palette_assets = impl_->asset_database;
     ContentBrowserPanel* browser = impl_->content_browser.get();
     if (browser != nullptr && palette_assets == nullptr) palette_assets = browser->Database();
-    CommandPalette palette(*this, palette_assets);
+    CommandPalette palette(*this, palette_assets, impl_->palette_query);
     if (browser != nullptr) {
+        // Use the live browser to focus the chosen asset's folder.
         palette.SetAssetOpener([browser](const std::string& path) {
             browser->OpenFolder(std::filesystem::path(path).parent_path().generic_string());
         });
     } else {
         palette.SetAssetOpener(impl_->asset_opener);
     }
-    palette.SetQuery(impl_->palette_query);
-    bool open = command_palette_open;
-    ImGui::SetNextWindowSize(ImVec2(520, 360), ImGuiCond_FirstUseEver);
-    // NoFocusOnAppearing: the palette usually appears because the menu bar's search box was clicked or Ctrl+K was
-    // pressed, and a window taking focus as it appears would take the keyboard away from that box (ImGui clears the
-    // active input when another window is focused), so the first characters typed would go nowhere.
-    if (ImGui::Begin("Command Palette", &open, ImGuiWindowFlags_NoFocusOnAppearing)) {
-        ImGui::SetNextItemWidth(-1.0f);
-        if (impl_->palette_focus) {
-            ImGui::SetKeyboardFocusHere();
-            impl_->palette_focus = false;
-        }
-        if (ImGui::InputTextWithHint("##palette_query", "Search tools", &impl_->palette_query)) {
-            palette.SetQuery(impl_->palette_query);
-        }
+    if (submitted && palette.ActivateFirst(*this)) open = false;
+    if (visible) {
         for (std::size_t i = 0; i < palette.Results().size(); ++i) {
             const PaletteEntry& entry = palette.Results()[i];
             std::string label;
@@ -2785,10 +2921,7 @@ void EditorWorkspace::DrawCommandPalette() {
             }
             ImGui::PushID(static_cast<int>(i));
             ImGui::BeginDisabled(!enabled);
-            if (ImGui::Selectable(label.c_str())) {
-                palette.Activate(*this, i);
-                command_palette_open = false;
-            }
+            if (ImGui::Selectable(label.c_str()) && palette.Activate(*this, i)) open = false;
             ImGui::EndDisabled();
             if (!chord.empty()) {
                 ImGui::SameLine();
@@ -2842,9 +2975,71 @@ EditorSettings& EditorWorkspace::Settings() { return impl_->editor_settings; }
 
 bool EditorWorkspace::SaveSettings() { return impl_->editor_settings.Save(EditorSettings::DefaultFile()); }
 
-bool EditorWorkspace::HasUnsavedChanges() const {
-    return (impl_->scene_panel != nullptr && ActiveDocument().IsDirty()) || impl_->HasUnsavedTilemap();
+std::vector<EditorWorkspace::Impl::QuitChoice> EditorWorkspace::Impl::FindUnsaved() const {
+    std::vector<QuitChoice> choices;
+    Impl* self = const_cast<Impl*>(this);
+    const auto add = [&](const char* kind, std::string label, std::function<bool(std::string*)> commit) {
+        choices.push_back(QuitChoice{kind, std::move(label), true, std::move(commit)});
+    };
+    if (scene_panel != nullptr) {
+        for (std::size_t i = 0; i < document_tabs.Count(); ++i) {
+            EditorDocument* document = &document_tabs.At(i);
+            if (!document->IsDirty()) continue;
+            const std::string label = document->FilePath().empty() ? std::string("Untitled") : document->DisplayName();
+            const bool scene = document == &scene_panel->Document();
+            add(document->Kind(), label, [self, document, scene](std::string* error) {
+                if (scene) {
+                    if (self->scene_panel->SaveScene()) return true;
+                    if (error != nullptr)
+                        *error = self->scene_panel->Status().empty() ? std::string("The scene could not be saved.")
+                                                                    : self->scene_panel->Status();
+                    self->NotifySaveFailure();
+                    return false;
+                }
+                return document->Save({}, error);
+            });
+        }
+    }
+    if (HasUnsavedTilemap()) {
+        add("tilemap", tilemap_doc->TilemapFile().filename().string(), [doc = tilemap_doc.get()](std::string* error) {
+            return doc->Save(error);
+        });
+    }
+    const auto file_doc = [&](const char* kind, auto& doc) {
+        if (!doc || !doc->Dirty() || doc->Path().empty()) return;
+        add(kind, doc->Path().filename().string(), [raw = doc.get()](std::string* error) { return raw->Save(error); });
+    };
+    file_doc("blueprint", blueprint_doc);
+    file_doc("material", material_doc);
+    file_doc("particle system", particle_doc);
+    file_doc("animation", anim_doc);
+    file_doc("blend space", blend_doc);
+    file_doc("sound cue", cue_doc);
+    file_doc("UI layout", ui_doc);
+    file_doc("behavior tree", bt_doc);
+    file_doc("terrain", terrain_doc);
+    file_doc("foliage", foliage_doc);
+    file_doc("sequence", sequence_doc);
+    if (loc_doc && loc_doc->Dirty() && loc_doc->IsOpen()) {
+        add("string table", loc_doc->File().filename().string(), [doc = loc_doc.get()](std::string* error) {
+            if (doc->Save()) return true;
+            if (error != nullptr)
+                *error = doc->Errors().empty() ? std::string("The string table could not be saved.") : doc->Errors().front();
+            return false;
+        });
+    }
+    if (HasUnsavedScript()) {
+        add("script", script_file.filename().string(), [self](std::string* error) { return self->SaveScript(error); });
+    }
+    if (project_settings && project_settings->Dirty() && !project_file.empty()) {
+        add("project settings", project_file.filename().string(), [self](std::string* error) {
+            return self->project_settings->Save(error);
+        });
+    }
+    return choices;
 }
+
+bool EditorWorkspace::HasUnsavedChanges() const { return !impl_->FindUnsaved().empty(); }
 
 bool EditorWorkspace::HasRecoverableAutosave() const {
     return impl_->autosaves.Find(impl_->project_file).IsValid();
@@ -2893,7 +3088,8 @@ void EditorWorkspace::OfferRecovery() {
 }
 
 void EditorWorkspace::RequestQuit() {
-    if (!HasUnsavedChanges()) {
+    impl_->quit_choices = impl_->FindUnsaved();
+    if (impl_->quit_choices.empty()) {
         if (on_quit_confirmed) on_quit_confirmed();
         return;
     }
@@ -2903,17 +3099,31 @@ void EditorWorkspace::RequestQuit() {
 
 bool EditorWorkspace::QuitPromptOpen() const { return impl_->quit_prompt; }
 
+std::size_t EditorWorkspace::QuitUnsavedCount() const { return impl_->quit_choices.size(); }
+
+EditorWorkspace::QuitUnsavedItem EditorWorkspace::QuitUnsavedAt(std::size_t index) const {
+    const Impl::QuitChoice& choice = impl_->quit_choices.at(index);
+    return {choice.kind, choice.label, choice.save};
+}
+
+void EditorWorkspace::SetQuitUnsaved(std::size_t index, bool save) { impl_->quit_choices.at(index).save = save; }
+
 bool EditorWorkspace::SaveAndQuit() {
     impl_->quit_error.clear();
-    if (impl_->HasUnsavedTilemap() && !impl_->tilemap_doc->Save(&impl_->quit_error)) return false;
-    if (impl_->scene_panel != nullptr && ActiveDocument().IsDirty() && !impl_->scene_panel->SaveScene()) {
-        impl_->NotifySaveFailure();
-        return false;
+    if (impl_->quit_choices.empty()) impl_->quit_choices = impl_->FindUnsaved();
+    for (Impl::QuitChoice& choice : impl_->quit_choices) {
+        if (!choice.save) continue;
+        std::string error;
+        if (!choice.commit(&error)) {
+            impl_->quit_error = error.empty() ? "Couldn't save " + choice.label + "." : error;
+            return false;
+        }
     }
     impl_->autosaves.Clear(impl_->project_file); // a normal quit leaves nothing to recover
     impl_->autosave_dirty_seen = false;
     impl_->autosave_elapsed = 0.0f;
     impl_->quit_prompt = false;
+    impl_->quit_choices.clear();
     if (on_quit_confirmed) on_quit_confirmed();
     return true;
 }
@@ -2970,18 +3180,17 @@ void EditorWorkspace::DrawDataSafetyWindows() {
             impl.quit_prompt_opened = true;
         }
         if (ImGui::BeginPopupModal("Quit Aether Editor?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            if (impl.scene_panel != nullptr && ActiveDocument().IsDirty()) {
-                const EditorDocument& document = ActiveDocument();
-                ImGui::Text("The open %s has changes that are not saved.", document.Kind());
-                ImGui::TextDisabled("%s", document.FilePath().empty()
-                    ? "an untitled document"
-                    : document.DisplayName().c_str());
-                if (!impl.scene_panel->Status().empty()) ImGui::TextWrapped("%s", impl.scene_panel->Status().c_str());
+            ImGui::TextUnformatted("Checked documents are saved. The others keep their files as they are.");
+            for (std::size_t i = 0; i < impl.quit_choices.size(); ++i) {
+                Impl::QuitChoice& choice = impl.quit_choices[i];
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::Checkbox(choice.label.c_str(), &choice.save);
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", choice.kind.c_str());
+                ImGui::PopID();
             }
-            if (impl.HasUnsavedTilemap()) {
-                const auto name = impl.tilemap_doc->TilemapFile().filename().string();
-                ImGui::TextWrapped("The tilemap %s has unsaved changes.", name.c_str());
-            }
+            if (impl.scene_panel != nullptr && !impl.scene_panel->Status().empty())
+                ImGui::TextWrapped("%s", impl.scene_panel->Status().c_str());
             if (!impl.quit_error.empty()) ImGui::TextWrapped("%s", impl.quit_error.c_str());
             ImGui::Separator();
             if (ImGui::Button("Save and quit")) {

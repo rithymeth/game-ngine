@@ -1,6 +1,7 @@
 #include "tilemap_panel.h"
 
 #include "aether/assets/asset_database.h"
+#include "aether/assets/tileset_format.h"
 
 #include <imgui.h>
 #include <misc/cpp/imgui_stdlib.h>
@@ -31,22 +32,16 @@ bool IsInvalidPaint(i32 cell, u32 grid_count, usize autotile_count) {
     return cell >= 0 && grid_count != 0 && static_cast<u32>(cell) >= grid_count;
 }
 
-const char* kToolNames[] = {"Paint", "Erase", "Rectangle", "Fill", "Pick"};
-
-// Both endpoints are valid map cells. Fill the gaps between pointer samples
-// with an integer line, so one fast drag remains one undoable stroke.
-void ApplyBrushLine(TilemapEditDocument& doc, i32 x, i32 y, i32 end_x, i32 end_y) {
-    const i32 dx = std::abs(end_x - x), dy = -std::abs(end_y - y);
-    const i32 step_x = x < end_x ? 1 : -1, step_y = y < end_y ? 1 : -1;
-    i32 error = dx + dy;
-    for (;;) {
-        doc.Apply(x, y);
-        if (x == end_x && y == end_y) return;
-        const i32 twice = 2 * error;
-        if (twice >= dy) { error += dy; x += step_x; }
-        if (twice <= dx) { error += dx; y += step_y; }
-    }
+std::optional<i32> FindInvalidSolidFlag(const Tileset& tiles, u32 count) {
+    if (count == 0 || count >= tiles.solid.size()) return std::nullopt;
+    const auto first = tiles.solid.begin() + static_cast<std::ptrdiff_t>(count);
+    const auto flag = std::find_if(first, tiles.solid.end(), [](u8 value) { return value != 0; });
+    const auto index = flag - tiles.solid.begin();
+    if (flag == tiles.solid.end() || index > std::numeric_limits<i32>::max()) return std::nullopt;
+    return static_cast<i32>(index);
 }
+
+const char* kToolNames[] = {"Paint", "Erase", "Rectangle", "Fill", "Pick", "Line"};
 
 } // namespace
 
@@ -103,7 +98,8 @@ bool TilemapPanel::LoadJumpProofOverlay(const std::filesystem::path& path, std::
     }
     std::optional<GhostCell> cell;
     if (data.contains("asset") || data.contains("cell")) {
-        if (marker.is_null() || !data.contains("asset") || !data["asset"].is_string() ||
+        const bool verdict_changed = verdicts && verdicts->before_passed != verdicts->after_passed;
+        if ((marker.is_null() && !verdict_changed) || !data.contains("asset") || !data["asset"].is_string() ||
             !data.contains("cell") || !data["cell"].is_object())
             return fail("Invalid changed-cell evidence.");
         const auto name = data["asset"].get<std::string>();
@@ -218,7 +214,32 @@ bool TilemapPanel::DrawTileArt(ImDrawList* draw, ImVec2 a, ImVec2 b, i32 tile) c
     return true;
 }
 
+void TilemapPanel::ResetView() {
+    zoom = kDefaultZoom;
+    pan_x_ = pan_y_ = kDefaultPan;
+    pending_focus_.reset();
+    zoom_before_slider_.reset();
+}
+
+void TilemapPanel::ResetForNewMap() {
+    ResetView();
+    selected_autotile_ = 0;
+    scroll_to_invalid_mask_ = false;
+    FinishCanvasGesture();
+}
+
+void TilemapPanel::FinishCanvasGesture() {
+    if (dragging_) doc_.EndStroke();
+    shape_active_ = dragging_ = panning_ = false;
+    last_brush_sample_.reset();
+}
+
 void TilemapPanel::Draw() {
+    const int frame = ImGui::GetFrameCount();
+    // Don't treat a release while switching back to this pane as the end
+    // of a gesture that began before the canvas stopped being submitted.
+    if ((shape_active_ || dragging_ || panning_) && frame - last_draw_frame_ > 1) FinishCanvasGesture();
+    last_draw_frame_ = frame;
     if (!pending_sheet_.pixels.empty()) {
         show_sheet_ = sheet_.Set(pending_sheet_.width, pending_sheet_.height, pending_sheet_.pixels);
         if (!show_sheet_) sheet_status_ = "Cannot upload the tileset preview. Showing numbered swatches.";
@@ -251,17 +272,47 @@ bool TilemapPanel::FindNextInvalidPaint() {
     const u32 count = tiles.texture.IsNull() ? 0 : tiles.TileCount();
     if (invalid_search_revision_ != doc_.Revision()) invalid_paint_cell_.reset();
     invalid_search_revision_ = doc_.Revision();
+    invalid_solid_flag_ = FindInvalidSolidFlag(tiles, count);
+    invalid_autotile_mask_.reset();
+    scroll_to_invalid_mask_ = false;
+    // Strict cooking checks every variant, even in rules not painted on this map.
+    for (usize rule = 0; count != 0 && rule < tiles.autotiles.size() && !invalid_autotile_mask_; ++rule) {
+        const auto& variants = tiles.autotiles[rule].tiles;
+        for (usize mask = 0; mask < variants.size(); ++mask) {
+            const i32 tile = variants[mask];
+            if (tile >= 0 && static_cast<u32>(tile) >= count) {
+                invalid_autotile_mask_ = InvalidAutotileMask{rule, mask, tile, count};
+                break;
+            }
+        }
+    }
+    const auto focus_rule = [&] {
+        if (invalid_autotile_mask_) {
+            selected_autotile_ = static_cast<i32>(invalid_autotile_mask_->rule);
+            scroll_to_invalid_mask_ = true;
+        }
+        return false; // there is no canvas cell to focus
+    };
     const auto previous = invalid_paint_cell_;
     invalid_paint_cell_.reset();
-    if (map.width == 0 || map.height == 0) return false;
+    if (map.width == 0 || map.height == 0) return focus_rule();
+    // The valid encodings form one contiguous signed range: autotiles,
+    // empty, and concrete tiles. A single unsigned comparison tests it.
+    constexpr i32 lowest = std::numeric_limits<i32>::min();
+    const auto max_rules = static_cast<usize>(static_cast<i64>(kEmpty) - lowest);
+    const auto first_valid = static_cast<i32>(static_cast<i64>(kEmpty) - std::min(tiles.autotiles.size(), max_rules));
+    const auto last_valid = count == 0 ? std::numeric_limits<i32>::max() : static_cast<i32>(count - 1);
+    if (first_valid == lowest && last_valid == std::numeric_limits<i32>::max()) return focus_rule();
+    const u32 valid_start = static_cast<u32>(first_valid);
+    const u32 valid_span = static_cast<u32>(last_valid) - valid_start;
     const auto scan_layer = [&](usize layer, usize begin, usize end) {
         const auto& cells = map.layers[layer].cells;
-        for (usize index = begin; index < end; ++index) {
-            if (!IsInvalidPaint(cells[index], count, tiles.autotiles.size())) continue;
-            invalid_paint_cell_ = InvalidPaintCell{layer, index, cells[index]};
-            return true;
-        }
-        return false;
+        const auto stop = cells.begin() + static_cast<std::ptrdiff_t>(end);
+        const auto it = std::find_if(cells.begin() + static_cast<std::ptrdiff_t>(begin), stop,
+                                     [&](i32 tile) { return static_cast<u32>(tile) - valid_start > valid_span; });
+        if (it == stop) return false;
+        invalid_paint_cell_ = InvalidPaintCell{layer, static_cast<usize>(it - cells.begin()), *it};
+        return true;
     };
     // Resume after the last hit. Only visit the prefix when the search wraps.
     const usize start_layer = previous ? previous->layer : 0;
@@ -276,7 +327,7 @@ bool TilemapPanel::FindNextInvalidPaint() {
             if (scan_layer(layer, 0, end)) break;
         }
     }
-    if (!invalid_paint_cell_) return false;
+    if (!invalid_paint_cell_) return focus_rule();
     const auto hit = *invalid_paint_cell_;
     return FocusCell(hit.layer, static_cast<i32>(hit.index % map.width), static_cast<i32>(hit.index / map.width));
 }
@@ -290,51 +341,106 @@ bool TilemapPanel::FocusCell(usize layer, i32 x, i32 y) {
 }
 
 void TilemapPanel::DrawTools() {
+    bool save_shortcut = false;
+    const auto& io = ImGui::GetIO();
+    const bool show_command = native_command_ || io.ConfigMacOSXBehaviors;
+    if (!dragging_ && !shape_active_ && !io.WantTextInput && !ImGui::IsAnyItemActive() &&
+        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+        const auto shortcut = [&](ImGuiKeyChord chord) {
+            const bool ctrl = ImGui::Shortcut(ImGuiMod_Ctrl | chord);
+            // The shell leaves ImGui's global swap off. Bind raw Command
+            // (Super) locally on macOS, but not Windows/Linux Super.
+            const bool cmd = native_command_ && !io.ConfigMacOSXBehaviors && ImGui::Shortcut(ImGuiMod_Super | chord);
+            return ctrl || cmd;
+        };
+        const bool undo = shortcut(ImGuiKey_Z);
+        const bool redo_shift = shortcut(ImGuiMod_Shift | ImGuiKey_Z);
+        const bool redo_alt = ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Y);
+        if (undo) doc_.Undo();
+        else if (redo_shift || redo_alt) doc_.Redo();
+        save_shortcut = shortcut(ImGuiKey_S);
+    }
+    // Docking can make this pane much narrower than the main window.
+    // Keep whole controls on screen without adding rows in a wide pane.
+    const auto& style = ImGui::GetStyle();
+    const auto same_line_if_fits = [&](f32 item_width) {
+        const f32 right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + item_width <= right) ImGui::SameLine();
+    };
+    const auto button_width = [&](const char* label) {
+        return ImGui::CalcTextSize(label).x + 2.0f * style.FramePadding.x;
+    };
+    const auto checkbox_width = [&](const char* label) {
+        return ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x;
+    };
     if (!doc_.TilemapFile().empty()) {
         ImGui::BeginDisabled(!doc_.dirty());
-        if (ImGui::Button("Save tilemap and tileset")) {
+        const bool clicked = ImGui::Button("Save tilemap and tileset");
+        ImGui::SetItemTooltip("%s", show_command ? "Save (Cmd+S)" : "Save (Ctrl+S)");
+        if (clicked || (save_shortcut && doc_.dirty())) {
             save_error_.clear();
             if (!doc_.Save(&save_error_) && save_error_.empty()) save_error_ = "Could not save the tilemap and tileset.";
             save_error_revision_ = doc_.Revision();
         }
         ImGui::EndDisabled();
-        ImGui::SameLine();
+        same_line_if_fits(button_width("Resize map..."));
     }
     DrawResizeDialog();
     if (doc_.TilemapFile().empty()) {
-        ImGui::SameLine();
+        same_line_if_fits(ImGui::CalcTextSize("Practice map (not saved).").x);
         ImGui::TextDisabled("Practice map (not saved).");
         ImGui::TextWrapped("Open a project tilemap in the Content Browser to replace it.");
     } else if (!save_error_.empty() && save_error_revision_ == doc_.Revision()) {
         ImGui::TextWrapped("%s", save_error_.c_str());
     }
-    for (int t = 0; t < 5; ++t) {
-        if (t > 0) ImGui::SameLine();
+    for (int t = 0; t < static_cast<int>(std::size(kToolNames)); ++t) {
+        if (t > 0) same_line_if_fits(button_width(kToolNames[t]));
         const bool on = static_cast<int>(doc_.tool) == t;
         if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
         if (ImGui::Button(kToolNames[t])) doc_.tool = static_cast<TileTool>(t);
+        if (static_cast<TileTool>(t) == TileTool::Line)
+            ImGui::SetItemTooltip("Drag to preview a straight line. Release to paint it.");
         if (on) ImGui::PopStyleColor();
     }
-    ImGui::SameLine();
+    same_line_if_fits(button_width("Undo"));
     ImGui::BeginDisabled(!doc_.CanUndo());
     if (ImGui::Button("Undo")) doc_.Undo();
+    ImGui::SetItemTooltip("%s", show_command ? "Undo (Cmd+Z)" : "Undo (Ctrl+Z)");
     ImGui::EndDisabled();
-    ImGui::SameLine();
+    same_line_if_fits(button_width("Redo"));
     ImGui::BeginDisabled(!doc_.CanRedo());
     if (ImGui::Button("Redo")) doc_.Redo();
+    ImGui::SetItemTooltip("%s", show_command ? "Redo (Cmd+Shift+Z)" : "Redo (Ctrl+Y or Ctrl+Shift+Z)");
     ImGui::EndDisabled();
-    ImGui::SameLine();
+    same_line_if_fits(checkbox_width("Grid"));
     ImGui::Checkbox("Grid", &show_grid);
-    ImGui::SameLine();
+    same_line_if_fits(checkbox_width("Solid"));
     ImGui::Checkbox("Solid", &show_solid);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(100);
-    ImGui::SliderFloat("Zoom", &zoom, 6.0f, 64.0f, "%.0f px");
-    ImGui::SameLine();
+    constexpr f32 zoom_width = 100.0f;
+    same_line_if_fits(zoom_width + style.ItemInnerSpacing.x + ImGui::CalcTextSize("Zoom").x);
+    ImGui::SetNextItemWidth(zoom_width);
+    const f32 old_zoom = zoom;
+    if (ImGui::SliderFloat("Zoom", &zoom, 6.0f, 64.0f, "%.0f px") && !zoom_before_slider_)
+        zoom_before_slider_ = old_zoom;
+    ImGui::SetItemTooltip("Zoom around the center of the view.");
+    same_line_if_fits(button_width("Reset view"));
+    if (ImGui::SmallButton("Reset view")) ResetView();
+    ImGui::SetItemTooltip("Return to the lower-left corner at the default zoom.");
+    same_line_if_fits(button_width("Go to cell..."));
+    DrawGoToCell();
     const std::string file = doc_.TilemapFile().empty() ? std::string() : doc_.TilemapFile().filename().string() + "  ";
-    ImGui::TextDisabled("%s%ux%u%s", file.c_str(), doc_.Map().width, doc_.Map().height, doc_.dirty() ? "  (unsaved)" : "");
-    ImGui::SameLine();
+    const std::string status = file + std::to_string(doc_.Map().width) + "x" + std::to_string(doc_.Map().height) +
+                               (doc_.dirty() ? "  (unsaved)" : "");
+    same_line_if_fits(ImGui::CalcTextSize(status.c_str()).x);
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("%s", status.c_str());
+    ImGui::PopTextWrapPos();
+    same_line_if_fits(button_width("Find next invalid tile"));
     if (ImGui::SmallButton("Find next invalid tile")) FindNextInvalidPaint();
+    if (doc_.HasMissingAutotileBrush())
+        ImGui::TextWrapped("This autotile rule no longer exists. Pick another brush to paint.");
+    else if (doc_.HasOutOfGridBrush())
+        ImGui::TextWrapped("Tile %d is outside the current tileset. Pick a tile from the palette to paint.", doc_.brush);
     if (invalid_search_revision_ == doc_.Revision()) {
         if (invalid_paint_cell_) {
             const auto& hit = *invalid_paint_cell_;
@@ -345,10 +451,62 @@ void TilemapPanel::DrawTools() {
                 ImGui::Text("Invalid paint: %s (%zu, %zu), missing autotile rule %zu", name, x, y, AutotileIndex(hit.tile));
             else
                 ImGui::Text("Invalid paint: %s (%zu, %zu), tile %d", name, x, y, hit.tile);
-        } else {
-            ImGui::TextDisabled("No invalid painted tiles.");
+        } else if (!invalid_autotile_mask_ && !invalid_solid_flag_) {
+            ImGui::TextDisabled("No invalid painted tiles, autotile masks, or collision flags.");
+        }
+        if (invalid_autotile_mask_) {
+            const auto& hit = *invalid_autotile_mask_;
+            const auto& name = doc_.GetTileset().autotiles[hit.rule].name;
+            ImGui::TextWrapped("Invalid autotile: %s, mask %zu uses tile %d (grid has %u tiles).",
+                               name.c_str(), hit.mask, hit.tile, hit.grid_count);
+            if (ImGui::SmallButton("Go to invalid autotile mask")) {
+                selected_autotile_ = static_cast<i32>(hit.rule);
+                scroll_to_invalid_mask_ = true;
+            }
+            ImGui::SetItemTooltip("Show this mask in the palette without changing your brush or painted tiles.");
+        }
+        if (invalid_solid_flag_) {
+            const u32 count = doc_.GetTileset().TileCount();
+            ImGui::TextWrapped("Invalid collision flag: tile %d is outside the %u-tile grid.",
+                               *invalid_solid_flag_, count);
+            if (ImGui::SmallButton("Clear invalid collision flag")) {
+                const u64 before = doc_.Revision();
+                doc_.SetSolid(*invalid_solid_flag_, false);
+                // A flag edit alone leaves the painted-cell and mask results valid.
+                if (doc_.Revision() == before + 1) {
+                    invalid_search_revision_ = doc_.Revision();
+                    invalid_solid_flag_ = FindInvalidSolidFlag(doc_.GetTileset(), count);
+                }
+            }
+            ImGui::SetItemTooltip("Remove this flag without changing any painted cells.");
         }
     }
+}
+
+void TilemapPanel::DrawGoToCell() {
+    const auto& map = doc_.Map();
+    ImGui::BeginDisabled(map.width == 0 || map.height == 0 || doc_.active_layer >= map.layers.size());
+    if (ImGui::SmallButton("Go to cell...")) {
+        jump_x_ = jump_y_ = 0;
+        ImGui::OpenPopup("Go to tile cell");
+    }
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Center the view on exact tile coordinates without editing the map.");
+    if (!ImGui::BeginPopupModal("Go to tile cell", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::Text("Map size: %u x %u. Coordinates start at (0, 0) in the lower-left.", map.width, map.height);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    ImGui::SetNextItemWidth(120);
+    ImGui::InputInt("X", &jump_x_, 0);
+    ImGui::SetNextItemWidth(120);
+    ImGui::InputInt("Y", &jump_y_, 0);
+    const bool allowed = map.InBounds(jump_x_, jump_y_) && doc_.active_layer < map.layers.size();
+    if (!allowed) ImGui::TextWrapped("Enter coordinates inside the map.");
+    ImGui::BeginDisabled(!allowed);
+    if (ImGui::Button("Go") && FocusCell(doc_.active_layer, jump_x_, jump_y_)) ImGui::CloseCurrentPopup();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }
 
 void TilemapPanel::DrawResizeDialog() {
@@ -369,7 +527,7 @@ void TilemapPanel::DrawResizeDialog() {
     const u32 height = positive ? static_cast<u32>(resize_height_) : 0;
     const bool allowed = doc_.CanResize(width, height);
     if (!positive || ((width != map.width || height != map.height) && !allowed))
-        ImGui::TextDisabled("Enter positive dimensions totaling at most 4,194,304 cells.");
+        ImGui::TextWrapped("Enter positive dimensions. Above 4,194,304 cells, only cropping is allowed.");
     else if (width < map.width || height < map.height)
         ImGui::TextUnformatted("Cells beyond the new top and right edges will be removed. Undo restores them.");
     else
@@ -393,11 +551,16 @@ void TilemapPanel::DrawLayers() {
         if (ImGui::Checkbox("##collides", &collides)) doc_.SetLayerCollides(i, collides);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("The layer's solid tiles block");
         ImGui::SameLine();
+        const auto& name = map.layers[i].name;
         const ImVec2 name_position = ImGui::GetCursorScreenPos();
-        if (ImGui::Selectable("##layer", doc_.active_layer == i, 0, ImVec2(0, ImGui::GetTextLineHeight())))
+        const f32 line_height = ImGui::GetTextLineHeight();
+        const f32 row_height = name.find('\n') == std::string::npos
+                                   ? line_height
+                                   : std::max(line_height, ImGui::CalcTextSize(name.c_str()).y);
+        if (ImGui::Selectable("##layer", doc_.active_layer == i, 0, ImVec2(0, row_height)))
             doc_.active_layer = i;
         // Draw the label literally; a name such as "Ground ## 2" is not an ImGui ID.
-        ImGui::GetWindowDrawList()->AddText(name_position, ImGui::GetColorU32(ImGuiCol_Text), map.layers[i].name.c_str());
+        ImGui::GetWindowDrawList()->AddText(name_position, ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
         ImGui::PopID();
     }
     if (ImGui::SmallButton("Add layer")) doc_.AddLayer("Layer " + std::to_string(map.layers.size() + 1));
@@ -427,6 +590,10 @@ void TilemapPanel::DrawLayers() {
 
 void TilemapPanel::DrawPalette() {
     const Tileset& ts = doc_.GetTileset();
+    const auto pick_brush = [&](i32 tile) {
+        doc_.brush = tile;
+        if (doc_.tool == TileTool::Erase) doc_.tool = TileTool::Paint;
+    };
     ImGui::SeparatorText("Tiles");
     if (!sheet_status_.empty()) ImGui::TextWrapped("%s", sheet_status_.c_str());
     const f32 cell = 28.0f;
@@ -446,10 +613,7 @@ void TilemapPanel::DrawPalette() {
                 if (i != first) ImGui::SameLine(0.0f, 2.0f);
                 ImGui::PushID(static_cast<int>(i));
                 const ImVec2 p = ImGui::GetCursorScreenPos();
-                if (ImGui::InvisibleButton("##tile", ImVec2(cell, cell))) {
-                    doc_.brush = static_cast<i32>(i);
-                    if (doc_.tool == TileTool::Erase) doc_.tool = TileTool::Paint;
-                }
+                if (ImGui::InvisibleButton("##tile", ImVec2(cell, cell))) pick_brush(static_cast<i32>(i));
                 const ImVec2 end(p.x + cell, p.y + cell);
                 dl->AddRectFilled(p, end, IM_COL32(30, 30, 36, 255));
                 if (!DrawTileArt(dl, p, end, static_cast<i32>(i))) {
@@ -465,55 +629,124 @@ void TilemapPanel::DrawPalette() {
             }
         }
     }
+    const bool outside_grid = doc_.brush >= 0 && !ts.texture.IsNull() && count != 0 &&
+                              static_cast<u32>(doc_.brush) >= count;
     if (doc_.brush >= 0) {
         bool solid = ts.IsSolid(doc_.brush);
+        const bool outside_solid_range = doc_.brush >= assets::kTilesetSolidIdLimit;
+        ImGui::BeginDisabled((outside_grid || outside_solid_range) && !solid);
         if (ImGui::Checkbox("Tile blocks movement", &solid)) doc_.SetSolid(doc_.brush, solid);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (outside_grid)
+                ImGui::SetTooltip(solid ? "Clear this collision flag: the tile is outside the current tileset."
+                                        : "Pick a tile from the palette to set collision.");
+            else if (outside_solid_range)
+                ImGui::SetTooltip(solid ? "Clear this collision flag: the tile ID exceeds the format limit."
+                                        : "This tile can be painted, but collision flags stop at tile ID %d.",
+                                  assets::kTilesetSolidIdLimit - 1);
+        }
     }
 
     ImGui::SeparatorText("Autotiles");
-    for (usize i = 0; i < ts.autotiles.size(); ++i) {
+    const auto draw_rule = [&](usize i, bool single_line) {
         ImGui::PushID(static_cast<int>(1000 + i));
         const bool active = doc_.brush == AutotileCell(i);
-        if (ImGui::Selectable(ts.autotiles[i].name.c_str(), active)) {
-            doc_.brush = AutotileCell(i);
+        const char* name = ts.autotiles[i].name.c_str();
+        const ImVec2 name_position = ImGui::GetCursorScreenPos();
+        const f32 line_height = ImGui::GetTextLineHeight();
+        const f32 row_height = single_line ? line_height : std::max(line_height, ImGui::CalcTextSize(name).y);
+        if (ImGui::Selectable("##autotile", active, 0, ImVec2(0.0f, row_height))) {
+            pick_brush(AutotileCell(i));
             selected_autotile_ = static_cast<int>(i);
         }
+        // Authored names are display text, not ImGui labels (which interpret ##).
+        if (ImGui::IsItemVisible()) dl->AddText(name_position, ImGui::GetColorU32(ImGuiCol_Text), name);
         ImGui::PopID();
+    };
+    const usize rule_count = ts.autotiles.size();
+    constexpr usize clip_threshold = 64;
+    const bool can_clip = rule_count >= clip_threshold &&
+                          rule_count < static_cast<usize>(std::numeric_limits<int>::max());
+    if (can_clip && autotile_names_revision_ != doc_.Revision()) {
+        autotile_names_revision_ = doc_.Revision();
+        autotile_names_single_line_ = std::none_of(ts.autotiles.begin(), ts.autotiles.end(), [](const Autotile& rule) {
+            return rule.name.find('\n') != std::string::npos;
+        });
+    }
+    // ImGui's clipper assumes equal item heights. Keep the existing row
+    // sizing for imported lists with multiline names.
+    if (can_clip && autotile_names_single_line_) {
+        ImGuiListClipper rules;
+        rules.Begin(static_cast<int>(rule_count));
+        while (rules.Step()) {
+            for (int i = rules.DisplayStart; i < rules.DisplayEnd; ++i) draw_rule(static_cast<usize>(i), true);
+        }
+    } else {
+        for (usize i = 0; i < rule_count; ++i) draw_rule(i, false);
     }
     if (ImGui::SmallButton("Add autotile")) {
         const usize n = doc_.AddAutotile("Autotile " + std::to_string(ts.autotiles.size() + 1));
         selected_autotile_ = static_cast<int>(n);
-        doc_.brush = AutotileCell(n);
+        pick_brush(AutotileCell(n));
     }
-    if (selected_autotile_ >= 0 && static_cast<usize>(selected_autotile_) < ts.autotiles.size() && doc_.brush >= 0) {
-        // Assigns the brush tile to a neighbour mask of the selected autotile.
-        const Autotile& at = ts.autotiles[static_cast<usize>(selected_autotile_)];
+    const bool has_selected_rule = selected_autotile_ >= 0 && static_cast<usize>(selected_autotile_) < ts.autotiles.size();
+    if (has_selected_rule) {
+        const auto index = static_cast<usize>(selected_autotile_);
+        ImGui::PushID("autotile-name");
+        ImGui::PushID(selected_autotile_);
+        std::string name = ts.autotiles[index].name;
+        ImGui::SetNextItemWidth(122.0f);
+        if (ImGui::InputText("Rule name", &name, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll))
+            doc_.RenameAutotile(index, name);
+        ImGui::SetItemTooltip("Enter saves a nonblank name. Escape cancels.");
+        ImGui::PopID();
+        ImGui::PopID();
+    }
+    const auto* scroll_mask = scroll_to_invalid_mask_ && invalid_autotile_mask_ &&
+                              invalid_search_revision_ == doc_.Revision() ? &*invalid_autotile_mask_ : nullptr;
+    scroll_to_invalid_mask_ = false;
+    if (has_selected_rule) {
+        const auto rule = static_cast<usize>(selected_autotile_);
+        const Autotile& at = ts.autotiles[rule];
         ImGui::TextWrapped("Editing masks: %s", at.name.c_str());
-        const bool can_fill = static_cast<u32>(doc_.brush) < count &&
+        const bool can_assign = doc_.brush >= 0 && !outside_grid;
+        const bool can_fill = can_assign && static_cast<u32>(doc_.brush) < count &&
                               std::find(at.tiles.begin(), at.tiles.end(), kEmpty) != at.tiles.end();
         ImGui::BeginDisabled(!can_fill);
-        if (ImGui::SmallButton("Fill empty masks"))
-            doc_.FillEmptyAutotileMasks(static_cast<usize>(selected_autotile_), doc_.brush);
+        if (ImGui::SmallButton("Fill empty masks")) doc_.FillEmptyAutotileMasks(rule, doc_.brush);
         ImGui::EndDisabled();
-        ImGui::SetItemTooltip("Use tile %d for every empty mask. Assigned tiles stay as they are.", doc_.brush);
-        ImGui::TextDisabled("Or click one mask to assign it:");
+        if (can_assign)
+            ImGui::SetItemTooltip("Use tile %d for every empty mask. Assigned tiles stay as they are.", doc_.brush);
+        ImGui::TextWrapped("%s", can_assign ? "Click to assign. Right-click to clear."
+                                          : "Pick a palette tile to assign. Right-click to clear.");
         for (int m = 0; m < 16; ++m) {
             ImGui::PushID(2000 + m);
             if (m % 4 != 0) ImGui::SameLine();
+            const i32 tile = at.tiles[static_cast<usize>(m)];
             char label[24];
             std::snprintf(label, sizeof(label), "%c%c%c%c %d", (m & kNorth) ? 'N' : '-', (m & kEast) ? 'E' : '-',
-                          (m & kSouth) ? 'S' : '-', (m & kWest) ? 'W' : '-', at.tiles[static_cast<usize>(m)]);
-            if (ImGui::SmallButton(label)) {
-                doc_.SetAutotileTile(static_cast<usize>(selected_autotile_), static_cast<u8>(m), doc_.brush);
+                          (m & kSouth) ? 'S' : '-', (m & kWest) ? 'W' : '-', tile);
+            ImGui::BeginDisabled(!can_assign);
+            if (ImGui::SmallButton(label)) doc_.SetAutotileTile(rule, static_cast<u8>(m), doc_.brush);
+            ImGui::EndDisabled();
+            if (scroll_mask && scroll_mask->rule == rule && scroll_mask->mask == static_cast<usize>(m))
+                ImGui::SetScrollHereY(0.5f);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", tile == kEmpty ? "This mask is empty." : "Right-click to clear this mask.");
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) doc_.SetAutotileTile(rule, static_cast<u8>(m), kEmpty);
             }
             ImGui::PopID();
         }
+        if (outside_grid)
+            ImGui::TextWrapped("Tile %d is outside this tileset. Pick a tile from the palette to assign a mask.", doc_.brush);
     }
 }
 
 void TilemapPanel::DrawCanvas() {
     if (!ImGui::BeginChild("##canvas", ImVec2(0, 0), ImGuiChildFlags_Borders,
                            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        FinishCanvasGesture();
         ImGui::EndChild();
         return;
     }
@@ -526,45 +759,83 @@ void TilemapPanel::DrawCanvas() {
     ImGui::InvisibleButton("##paint", ImVec2(std::max(size.x, 1.0f), std::max(size.y, 1.0f)),
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
     const bool hovered = ImGui::IsItemHovered();
+    const bool canvas_activated = ImGui::IsItemActivated();
+    const bool canvas_active = ImGui::IsItemActive();
+    const bool canvas_deactivated = (dragging_ || shape_active_ || panning_) && ImGui::IsItemDeactivated();
     ImGuiIO& io = ImGui::GetIO();
-    if (hovered && io.MouseWheel != 0.0f) zoom = std::clamp(zoom * (io.MouseWheel > 0 ? 1.15f : 1.0f / 1.15f), 6.0f, 64.0f);
-    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f)) {
-        pan_x_ += io.MouseDelta.x;
-        pan_y_ += io.MouseDelta.y;
+    // Pan is measured from the canvas's bottom-left, with y pointing up.
+    const auto reanchor_zoom = [&](f32 from, f32 to, f64 x, f64 y) {
+        if (!std::isfinite(from) || !std::isfinite(to) || from <= 0.0f || from == to) return;
+        const f64 correction = 1.0 - static_cast<f64>(to) / from;
+        pan_x_ += (x - pan_x_) * correction;
+        pan_y_ += (y - pan_y_) * correction;
+    };
+    if (zoom_before_slider_) {
+        reanchor_zoom(*zoom_before_slider_, zoom, size.x * 0.5, size.y * 0.5);
+        zoom_before_slider_.reset();
+    }
+    if (hovered && std::isfinite(io.MouseWheel) && io.MouseWheel != 0.0f) {
+        const f32 next = std::clamp(zoom * std::pow(1.15f, io.MouseWheel), 6.0f, 64.0f);
+        reanchor_zoom(zoom, next, static_cast<f64>(io.MousePos.x) - origin.x,
+                      static_cast<f64>(origin.y) + size.y - io.MousePos.y);
+        zoom = next;
+    }
+    if (canvas_activated) {
+        // ImGui gives left and right clicks priority over a simultaneous middle click.
+        panning_ = ImGui::IsMouseClicked(ImGuiMouseButton_Middle) &&
+                   !ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+                   !ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    } else if (panning_) {
+        const bool pointer_valid = !io.AppFocusLost && ImGui::IsMousePosValid() &&
+                                   std::isfinite(io.MouseDelta.x) && std::isfinite(io.MouseDelta.y);
+        const bool moved_while_held = canvas_active && ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+        const bool released = canvas_deactivated && ImGui::IsMouseReleased(ImGuiMouseButton_Middle);
+        if (pointer_valid && (moved_while_held || released)) {
+            // The release frame can contain a final queued motion.
+            pan_x_ += io.MouseDelta.x;
+            pan_y_ += io.MouseDelta.y;
+        }
+        if (!pointer_valid || !canvas_active) panning_ = false;
     }
 
     if (pending_focus_) {
         const auto focus = *pending_focus_;
         pending_focus_.reset();
         if (focus.revision == doc_.Revision()) {
-            pan_x_ = size.x * .5f - (static_cast<f32>(focus.x) + .5f) * zoom;
-            pan_y_ = size.y * .5f - (static_cast<f32>(focus.y) + .5f) * zoom;
+            pan_x_ = size.x * 0.5 - (static_cast<f64>(focus.x) + 0.5) * zoom;
+            pan_y_ = size.y * 0.5 - (static_cast<f64>(focus.y) + 0.5) * zoom;
         }
     }
 
-    // The map's bottom-left is at the canvas's (pan_x, height - pan_y), y up.
-    const f32 base_x = origin.x + pan_x_;
-    const f32 base_y = origin.y + size.y - pan_y_;
-    const auto to_screen_x = [&](i32 x) { return base_x + static_cast<f32>(x) * zoom; };
-    const auto to_screen_y = [&](i32 y) { return base_y - static_cast<f32>(y + 1) * zoom; }; // a cell's top edge
+    // Use double until the last screen-space conversion: on very long maps
+    // the map origin and cell offset can be hundreds of millions of pixels
+    // apart even when the resulting point is inside the canvas.
+    const f64 base_x = origin.x + pan_x_;
+    const f64 base_y = static_cast<f64>(origin.y) + size.y - pan_y_;
+    const auto edge_x = [&](i32 x) { return base_x + static_cast<f64>(x) * zoom; };
+    const auto edge_y = [&](i32 y) { return base_y - static_cast<f64>(y) * zoom; };
+    const auto to_screen_x = [&](i32 x) { return static_cast<f32>(edge_x(x)); };
+    const auto to_screen_y = [&](i32 y) { return static_cast<f32>(edge_y(y + 1)); }; // top edge
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
     // Intersect in screen space first so even an enormous map only visits
     // the cells under the visible part of the canvas (including partial cells).
     const ImVec2 clip_min = dl->GetClipRectMin(), clip_max = dl->GetClipRectMax();
-    const ImVec2 visible_min(std::max(clip_min.x, base_x),
-                             std::max(clip_min.y, to_screen_y(static_cast<i32>(map.height) - 1)));
-    const ImVec2 visible_max(std::min(clip_max.x, to_screen_x(static_cast<i32>(map.width))),
-                             std::min(clip_max.y, base_y));
-    if (visible_min.x < visible_max.x && visible_min.y < visible_max.y) {
+    const f64 x0 = std::max(static_cast<f64>(clip_min.x), base_x);
+    const f64 y0 = std::max(static_cast<f64>(clip_min.y), edge_y(static_cast<i32>(map.height)));
+    const f64 x1 = std::min(static_cast<f64>(clip_max.x), edge_x(static_cast<i32>(map.width)));
+    const f64 y1 = std::min(static_cast<f64>(clip_max.y), base_y);
+    if (x0 < x1 && y0 < y1) {
         const auto index = [](f64 value, u32 count) {
             return static_cast<i32>(std::clamp(value, 0.0, static_cast<f64>(count)));
         };
-        const i32 left = index(std::floor((static_cast<f64>(visible_min.x) - base_x) / zoom), map.width);
-        const i32 right = index(std::ceil((static_cast<f64>(visible_max.x) - base_x) / zoom), map.width);
-        const i32 bottom = index(std::floor((static_cast<f64>(base_y) - visible_max.y) / zoom), map.height);
-        const i32 top = index(std::ceil((static_cast<f64>(base_y) - visible_min.y) / zoom), map.height);
+        const i32 left = index(std::floor((x0 - base_x) / zoom), map.width);
+        const i32 right = index(std::ceil((x1 - base_x) / zoom), map.width);
+        const i32 bottom = index(std::floor((base_y - y1) / zoom), map.height);
+        const i32 top = index(std::ceil((base_y - y0) / zoom), map.height);
+        const ImVec2 visible_min(static_cast<f32>(x0), static_cast<f32>(y0));
+        const ImVec2 visible_max(static_cast<f32>(x1), static_cast<f32>(y1));
         dl->AddRectFilled(visible_min, visible_max, IM_COL32(30, 30, 36, 255));
         const auto columns = static_cast<usize>(right - left);
         const auto visible_cell = [&](i32 x, i32 y) {
@@ -573,15 +844,24 @@ void TilemapPanel::DrawCanvas() {
         constexpr u8 kBlocked = 1, kInvalidPaint = 2;
         const usize visible_count = columns * static_cast<usize>(top - bottom);
         std::vector<u8> marks(show_solid || grid_tiles != 0 ? visible_count : 0);
+        bool has_marks = false;
         for (usize layer = 0; layer < map.layers.size(); ++layer) {
             const bool draw_art = !solo_layer_art || layer == doc_.active_layer;
             const bool mark_solid = show_solid && map.layers[layer].collides;
+            const auto& stored = map.layers[layer].cells;
             for (i32 y = bottom; y < top; ++y) {
-                for (i32 x = left; x < right; ++x) {
-                    const i32 raw = map.Get(layer, x, y);
+                const u64 start = static_cast<u64>(y) * map.width + static_cast<u32>(left);
+                if (start >= stored.size()) break;
+                const usize count = std::min(columns, stored.size() - static_cast<usize>(start));
+                const i32* row = stored.data() + static_cast<usize>(start);
+                for (usize offset = 0; offset < count; ++offset) {
+                    const i32 x = left + static_cast<i32>(offset);
+                    const i32 raw = row[offset];
+                    if (raw == kEmpty) continue;
                     if (invalid_paint(raw)) {
                         if (marks.empty()) marks.resize(visible_count);
                         marks[visible_cell(x, y)] |= kInvalidPaint;
+                        has_marks = true;
                     }
                     if (!draw_art && !mark_solid) continue;
                     const i32 tile = raw >= kEmpty ? raw : ResolveTile(map, ts, layer, x, y);
@@ -591,16 +871,23 @@ void TilemapPanel::DrawCanvas() {
                         const ImVec2 b(a.x + zoom, a.y + zoom);
                         if (!DrawTileArt(dl, a, b, tile)) dl->AddRectFilled(a, b, TileColor(tile));
                     }
-                    if (mark_solid && ts.IsSolid(tile)) marks[visible_cell(x, y)] |= kBlocked;
+                    if (mark_solid && ts.IsSolid(tile)) {
+                        marks[visible_cell(x, y)] |= kBlocked;
+                        has_marks = true;
+                    }
                 }
             }
         }
-        // Draw map diagnostics once per visible cell, after all tile art.
-        if (!marks.empty()) {
+        // Draw map diagnostics after all tile art, but skip the pass when
+        // no visible cell actually has a marker.
+        if (has_marks) {
+            const auto marked = [](u8 flags) { return flags != 0; };
             for (i32 y = bottom; y < top; ++y) {
-                for (i32 x = left; x < right; ++x) {
-                    const u8 flags = marks[visible_cell(x, y)];
-                    if (flags == 0) continue;
+                const u8* const first = marks.data() + visible_cell(left, y);
+                const u8* const end = first + columns;
+                for (const u8* hit = std::find_if(first, end, marked); hit != end; hit = std::find_if(hit + 1, end, marked)) {
+                    const i32 x = left + static_cast<i32>(hit - first);
+                    const u8 flags = *hit;
                     const ImVec2 a(to_screen_x(x), to_screen_y(y));
                     const ImVec2 b(a.x + zoom, a.y + zoom);
                     if (flags & kBlocked) dl->AddRect(a, b, IM_COL32(220, 40, 40, 255), 0, 0, 1.5f);
@@ -620,7 +907,7 @@ void TilemapPanel::DrawCanvas() {
                 dl->AddLine(ImVec2(sx, visible_min.y), ImVec2(sx, visible_max.y), grid_color);
             }
             for (i32 y = bottom; y <= top; ++y) {
-                const f32 sy = base_y - static_cast<f32>(y) * zoom;
+                const f32 sy = static_cast<f32>(edge_y(y));
                 dl->AddLine(ImVec2(visible_min.x, sy), ImVec2(visible_max.x, sy), grid_color);
             }
         }
@@ -628,8 +915,9 @@ void TilemapPanel::DrawCanvas() {
 
     if (!ghost_before_.empty()) {
         const auto screen = [&](const GhostPoint& p) {
-            return ImVec2(base_x + p.x * (zoom * ghost_pixels_per_unit_ / static_cast<f32>(std::max(ts.tile_width, 1u))),
-                          base_y - p.y * (zoom * ghost_pixels_per_unit_ / static_cast<f32>(std::max(ts.tile_height, 1u))));
+            const f64 scale = static_cast<f64>(zoom) * ghost_pixels_per_unit_;
+            return ImVec2(static_cast<f32>(base_x + p.x * scale / std::max(ts.tile_width, 1u)),
+                          static_cast<f32>(base_y - p.y * scale / std::max(ts.tile_height, 1u)));
         };
         const auto path = [&](const std::vector<GhostPoint>& points, ImU32 color) {
             const usize stride = std::max<usize>(1, (points.size() + 2047) / 2048);
@@ -657,38 +945,70 @@ void TilemapPanel::DrawCanvas() {
     }
 
     // No mouse position is reported when the host loses focus.
-    const bool mouse_valid = !io.AppFocusLost && ImGui::IsMousePosValid();
-    i32 cx = 0, cy = 0;
-    if (mouse_valid) LocalToCell(io.MousePos.x - base_x, base_y - io.MousePos.y, zoom, cx, cy);
+    const bool mouse_valid = !io.AppFocusLost && ImGui::IsMousePosValid() &&
+                             std::isfinite(base_x) && std::isfinite(base_y) && std::isfinite(zoom) && zoom > 0.0f;
+    const auto to_cell = [&](f64 local) {
+        return static_cast<i32>(std::clamp(std::floor(local / zoom),
+                                          static_cast<f64>(std::numeric_limits<i32>::min()),
+                                          static_cast<f64>(std::numeric_limits<i32>::max())));
+    };
+    const i32 cx = mouse_valid ? to_cell(io.MousePos.x - base_x) : 0;
+    const i32 cy = mouse_valid ? to_cell(base_y - io.MousePos.y) : 0;
     const bool on_map = mouse_valid && hovered && map.InBounds(cx, cy);
-    const bool left = ImGui::IsMouseDown(ImGuiMouseButton_Left) && ImGui::IsItemActive();
-    const bool right = ImGui::IsMouseDown(ImGuiMouseButton_Right) && ImGui::IsItemActive();
+    const bool left = ImGui::IsMouseDown(ImGuiMouseButton_Left) && canvas_active;
+    const bool right = ImGui::IsMouseDown(ImGuiMouseButton_Right) && canvas_active;
+    // Only the click that captures the canvas can start a gesture. If both
+    // clicks arrive together, ImGui gives the left button priority.
+    const bool start_left = on_map && canvas_activated && left && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const bool start_right = on_map && canvas_activated && !start_left && right &&
+                             ImGui::IsMouseClicked(ImGuiMouseButton_Right);
     const TileTool selected = doc_.tool;
-    if (selected == TileTool::Rectangle) {
-        if (left && !right && !dragging_ && on_map && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            rect_active_ = true;
-            rect_x_ = cx;
-            rect_y_ = cy;
+    const bool line_tool = selected == TileTool::Line;
+    const bool shape_tool = selected == TileTool::Rectangle || line_tool;
+    if (shape_tool) {
+        if (start_left && !dragging_) {
+            shape_active_ = true;
+            shape_x_ = cx;
+            shape_y_ = cy;
         }
-        const bool cancel = !mouse_valid || ImGui::IsKeyPressed(ImGuiKey_Escape) ||
-                            !map.InBounds(rect_x_, rect_y_);
-        if (rect_active_ && (cancel || !left)) {
-            if (!cancel && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) doc_.Rectangle(rect_x_, rect_y_, cx, cy);
-            rect_active_ = false;
+        const bool cancel = !mouse_valid || io.AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape) ||
+                            !map.InBounds(shape_x_, shape_y_);
+        if (shape_active_ && (cancel || !left)) {
+            if (!cancel && canvas_deactivated && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                if (line_tool) doc_.Line(shape_x_, shape_y_, cx, cy);
+                else doc_.Rectangle(shape_x_, shape_y_, cx, cy);
+            }
+            shape_active_ = false;
         }
-        if (rect_active_) {
-            const i32 x = std::clamp(cx, 0, static_cast<i32>(map.width) - 1);
-            const i32 y = std::clamp(cy, 0, static_cast<i32>(map.height) - 1);
-            const ImVec2 a(to_screen_x(std::min(x, rect_x_)), to_screen_y(std::max(y, rect_y_)));
-            const ImVec2 b(to_screen_x(std::max(x, rect_x_) + 1), to_screen_y(std::min(y, rect_y_)) + zoom);
-            dl->AddRectFilled(a, b, IM_COL32(130, 214, 255, 48));
-            dl->AddRect(a, b, IM_COL32(130, 214, 255, 255), 0.0f, 0, 2.0f);
-            if (hovered) ImGui::SetTooltip("Release to fill the rectangle. Escape cancels.");
+        if (shape_active_) {
+            if (line_tool) {
+                // Clip a ray between cell centers to the map's outer edges.
+                // Clamping X and Y separately would change the drag direction.
+                const f64 dx = static_cast<f64>(cx) - shape_x_;
+                const f64 dy = static_cast<f64>(cy) - shape_y_;
+                f64 t = 1.0;
+                if (dx != 0.0) t = std::min(t, ((dx < 0.0 ? -0.5 : map.width - 0.5) - shape_x_) / dx);
+                if (dy != 0.0) t = std::min(t, ((dy < 0.0 ? -0.5 : map.height - 0.5) - shape_y_) / dy);
+                const f64 sx = edge_x(shape_x_) + zoom * 0.5;
+                const f64 sy = edge_y(shape_y_) - zoom * 0.5;
+                dl->AddLine(ImVec2(static_cast<f32>(sx), static_cast<f32>(sy)),
+                            ImVec2(static_cast<f32>(sx + dx * t * zoom), static_cast<f32>(sy - dy * t * zoom)),
+                            IM_COL32(130, 214, 255, 255), 2.0f);
+                if (hovered) ImGui::SetTooltip("Release to paint the line. Escape cancels.");
+            } else {
+                const i32 x = std::clamp(cx, 0, static_cast<i32>(map.width) - 1);
+                const i32 y = std::clamp(cy, 0, static_cast<i32>(map.height) - 1);
+                const ImVec2 a(to_screen_x(std::min(x, shape_x_)), to_screen_y(std::max(y, shape_y_)));
+                const ImVec2 b(to_screen_x(std::max(x, shape_x_) + 1), to_screen_y(std::min(y, shape_y_)) + zoom);
+                dl->AddRectFilled(a, b, IM_COL32(130, 214, 255, 48));
+                dl->AddRect(a, b, IM_COL32(130, 214, 255, 255), 0.0f, 0, 2.0f);
+                if (hovered) ImGui::SetTooltip("Release to fill the rectangle. Escape cancels.");
+            }
         }
     } else {
-        rect_active_ = false;
+        shape_active_ = false;
     }
-    if (on_map && !rect_active_) {
+    if (on_map && !shape_active_) {
         const ImVec2 a(to_screen_x(cx), to_screen_y(cy));
         dl->AddRect(a, ImVec2(a.x + zoom, a.y + zoom), IM_COL32(255, 255, 255, 200), 0.0f, 0, 2.0f);
         if (!left && !right && ImGui::BeginTooltip()) {
@@ -731,43 +1051,48 @@ void TilemapPanel::DrawCanvas() {
     }
     dl->PopClipRect();
 
-    // In Rectangle mode a fresh right press starts a freehand eraser, but
-    // never takes over a left drag or starts late after its release.
-    const bool rectangle_erase_drag = right && !rect_active_ &&
-        (dragging_ || (!left && ImGui::IsMouseClicked(ImGuiMouseButton_Right)));
-    // A press on blank canvas must not start painting when the pointer later enters the map.
-    const bool brush_start = on_map && ImGui::IsMouseClicked(right ? ImGuiMouseButton_Right : ImGuiMouseButton_Left);
-    const bool brush_drag = mouse_valid && (dragging_ || brush_start) &&
-        (selected == TileTool::Rectangle ? rectangle_erase_drag :
-         right || (left && (selected == TileTool::Paint || selected == TileTool::Erase)));
+    // Keep the initiating button for the entire freehand stroke. A second
+    // held button cannot erase a paint stroke or take over at release.
+    const bool brush_right = dragging_ ? brush_uses_right_ : start_right;
+    const bool left_freehand = selected == TileTool::Paint || selected == TileTool::Erase;
+    const bool brush_drag = mouse_valid && (dragging_ || start_left || start_right) &&
+        (brush_right ? right && !shape_active_ : left && left_freehand);
+    const auto sample_brush = [&](TileTool tool) {
+        doc_.tool = tool;
+        if (last_brush_sample_ && last_brush_sample_->tool == tool)
+            doc_.Line(last_brush_sample_->x, last_brush_sample_->y, cx, cy);
+        else
+            doc_.Apply(cx, cy);
+        last_brush_sample_ = BrushSample{cx, cy, tool};
+        doc_.tool = selected;
+    };
     if (brush_drag) {
-        if (right) doc_.tool = TileTool::Erase;
         if (!dragging_) {
             doc_.BeginStroke();
             dragging_ = true;
+            brush_uses_right_ = brush_right;
         }
         if (on_map) {
-            if (last_brush_sample_ && last_brush_sample_->tool == doc_.tool) {
-                ApplyBrushLine(doc_, last_brush_sample_->x, last_brush_sample_->y, cx, cy);
-            } else {
-                doc_.Apply(cx, cy);
-            }
-            last_brush_sample_ = BrushSample{cx, cy, doc_.tool};
+            sample_brush(brush_right ? TileTool::Erase : selected);
         } else {
             // Do not connect across another panel or a trip outside the map.
             last_brush_sample_.reset();
         }
-        doc_.tool = selected;
     } else {
         if (dragging_) {
+            // The pointer can move and release between frames. Sample that
+            // final position before ending the stroke, but not on focus loss.
+            const ImGuiMouseButton brush_button = brush_uses_right_ ? ImGuiMouseButton_Right : ImGuiMouseButton_Left;
+            if (on_map && canvas_deactivated && !io.AppFocusLost && ImGui::IsMouseReleased(brush_button) &&
+                (brush_uses_right_ || left_freehand))
+                sample_brush(brush_uses_right_ ? TileTool::Erase : selected);
             doc_.EndStroke();
             last_brush_sample_.reset();
             dragging_ = false;
         }
         // Fill and Pick are one-shot tools. Crossing into the map or another
         // region after a press must not choose a new tile.
-        if (on_map && left && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-            (selected == TileTool::Fill || selected == TileTool::Pick))
+        if (start_left && (selected == TileTool::Fill || selected == TileTool::Pick))
             doc_.Apply(cx, cy);
     }
     ImGui::EndChild();

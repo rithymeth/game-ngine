@@ -1,6 +1,7 @@
 #pragma once
 
 #include "aether/core/base.h"
+#include "aether/ecs/entity.h"
 
 #include <filesystem>
 #include <functional>
@@ -28,6 +29,8 @@ namespace gas {
 class AttributeSystem;
 class EffectSystem;
 class AbilitySystem;
+class EffectLibrary;
+class AbilityLibrary;
 } // namespace gas
 } // namespace aether
 
@@ -46,6 +49,7 @@ class EditorDocument;
 class NotificationService;
 class FileDialog;
 class SceneViewPanel;
+class CodeDocument;
 class TilemapEditDocument;
 struct EditorSettings;
 
@@ -99,6 +103,19 @@ public:
     // systems its actions go through (any may be null).
     void SetGameplayWorld(World* world, gas::AttributeSystem* attributes = nullptr, gas::EffectSystem* effects = nullptr, gas::AbilitySystem* abilities = nullptr);
 
+    struct GameplaySource {
+        World* world = nullptr;
+        gas::AttributeSystem* attributes = nullptr;
+        gas::EffectSystem* effects = nullptr;
+        gas::AbilitySystem* abilities = nullptr;
+        const gas::EffectLibrary* effect_library = nullptr;
+        const gas::AbilityLibrary* ability_library = nullptr;
+        Entity selected = kNullEntity; // a handle in world, never the authoring scene's handle
+        u64 world_generation = 0; // providers may distinguish different lifetimes at the same address
+    };
+    // Queried immediately before each debug draw. A missing world shows the sample instead.
+    void SetGameplaySourceProvider(std::function<GameplaySource()> provider);
+
     usize ToolCount() const;
     const char* ToolName(usize tool) const;
     const char* ToolCategory(usize tool) const;
@@ -123,6 +140,8 @@ public:
     BuildPackageWindow* PackageWindow();
     // The Tilemap tool's document, for a host's file actions and for tests.
     TilemapEditDocument& Tilemap();
+    // The Luau editor's text. A sample until a script is opened, so it has no file to save.
+    CodeDocument& Script();
     // The Scene View's camera, tools and view mode, for a host that gives it a rendered picture (the shell's Vulkan shading).
     SceneViewPanel& SceneView();
     // The document the shell's quit prompt asks about (Stage 0 of docs/design/EDITOR_PARITY_AUDIT.md): name, dirty
@@ -301,10 +320,20 @@ public:
 
     // Quitting. File > Quit and the title-bar X go through RequestQuit(); with unsaved changes it shows the prompt
     // DrawWindows draws, and on_quit_confirmed runs once the user has saved (or chosen to quit anyway). With nothing
-    // unsaved it runs at once, before RequestQuit returns. The prompt's answers are public so a headless host can
-    // make them too; SaveAndQuit is false (and the prompt stays) when the save itself fails.
+    // unsaved it runs at once, before RequestQuit returns. The prompt lists every unsaved document that has a file
+    // (and the scene, which can still be untitled) with a checkbox; SaveAndQuit writes the checked ones and leaves
+    // the rest. The prompt's answers are public so a headless host can make them too; SaveAndQuit is false (and the
+    // prompt stays) when a checked save fails.
     void RequestQuit();
     bool QuitPromptOpen() const;
+    struct QuitUnsavedItem {
+        std::string kind;
+        std::string label;
+        bool save = true;
+    };
+    std::size_t QuitUnsavedCount() const;
+    QuitUnsavedItem QuitUnsavedAt(std::size_t index) const;
+    void SetQuitUnsaved(std::size_t index, bool save);
     bool SaveAndQuit();
     void QuitWithoutSaving();
     void CancelQuit();

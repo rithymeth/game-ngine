@@ -109,6 +109,8 @@ std::unique_ptr<ParticleSystemInstance> ParticleWorld::Acquire(const std::string
     if (!pool.empty()) {
         inst = std::move(pool.back());
         pool.pop_back();
+        // A new owner starts with the asset defaults, including the bound emitter fields.
+        for (const ParticleParameter& p : data.parameters) (void)inst->SetParameter(p.name, p.value);
         inst->Restart();
         ++stats_.reused;
     } else {
@@ -206,7 +208,15 @@ void ParticleWorld::Update(f32 dt, const ParticleCamera* camera) {
             t->rotation = target.rotation;
         } else if (!att.detached) {
             att.detached = true;
-            if (ParticleSystem* ps = world_.GetComponent<ParticleSystem>(e)) ps->Deactivate();
+            if (ParticleSystem* ps = world_.GetComponent<ParticleSystem>(e)) {
+                if (ps->destroy_when_finished && InstanceOf(e) == nullptr) {
+                    // The target disappeared before this effect had anything to drain.
+                    world_.DestroyEntity(e);
+                    it = attachments_.erase(it);
+                    continue;
+                }
+                ps->Deactivate();
+            }
         }
         ++it;
     }
@@ -229,6 +239,9 @@ void ParticleWorld::Update(f32 dt, const ParticleCamera* camera) {
         }
         bool restart = false;
         if (!live.instance) {
+            // Activation and completion belong to an actual instance.
+            live.started = false;
+            ps.active = false;
             const ParticleSystemAsset* data = assets_ ? assets_(ps.asset) : nullptr;
             live.entity = e;
             live.asset = ps.asset;
@@ -241,7 +254,6 @@ void ParticleWorld::Update(f32 dt, const ParticleCamera* camera) {
             live.instance = Acquire(ps.asset, *data, e);
             EmitterPose pose;
             if (WorldPose(e, pose)) live.instance->Teleport(pose);
-            ps.active = false;
             restart = ps.auto_activate;
             // Everything spawned so far was for the old instance; it starts clean.
             for (usize i = 0; i < live.instance->EmitterCount(); ++i) live.instance->Emitter(i).Stop();

@@ -269,6 +269,11 @@ if(AETHER_BUILD_PHYSICS)
     # Vulkan SDK half-installed (loader and headers but no glslc/dxc, as on
     # Linux CI) it would still try to compile its shaders.
     set(JPH_USE_VK OFF CACHE BOOL "" FORCE)
+    # Keep Aether's own warning policy, but do not let Jolt turn compiler
+    # diagnostics into errors. GCC 14 diagnoses Float3's pointer-indexing
+    # implementation as an out-of-bounds access while compiling Jolt 5.6.0
+    # at -O3, which otherwise blocks every physics-enabled Release build.
+    set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
     # Jolt builds without C++ RTTI by default, but JoltJobSystemAdapter derives
     # from JPH::JobSystemWithBarrier in our own (RTTI-enabled) code, so its
     # vtable references Jolt's typeinfo. MSVC tolerates the mismatch; GCC and
@@ -757,7 +762,7 @@ if(AETHER_BUILD_TESTS AND Python3_Interpreter_FOUND AND NOT ANDROID AND NOT IOS)
     set_tests_properties(jump_proof_tools PROPERTIES TIMEOUT 30)
     add_test(NAME jump_envelope_tools
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tools/ci/test_jump_envelope.py)
-    set_tests_properties(jump_envelope_tools PROPERTIES TIMEOUT 90)
+    set_tests_properties(jump_envelope_tools PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
     add_test(NAME jump_envelope_map_tools
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tools/ci/test_jump_envelope_map.py)
     set_tests_properties(jump_envelope_map_tools PROPERTIES TIMEOUT 30)
@@ -778,13 +783,16 @@ if(AETHER_BUILD_TESTS AND Python3_Interpreter_FOUND AND NOT WIN32 AND NOT ANDROI
     endif()
     foreach(template IN LISTS headless_templates)
         set(test_name "packaged_project_headless_${template}")
-        set(editor_smoke_args)
+        set(smoke_args)
         if(template STREQUAL "blank" AND TARGET aether_package_runner_smoke)
-            set(editor_smoke_args --editor-runner $<TARGET_FILE:aether_package_runner_smoke>)
+            list(APPEND smoke_args --editor-runner $<TARGET_FILE:aether_package_runner_smoke>)
+        elseif(template STREQUAL "platformer_2d")
+            # Exercise the timing gate against real Shipping players, not just the stand-in CLI tests.
+            list(APPEND smoke_args --jump-envelope)
         endif()
         add_test(NAME ${test_name}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/ci/test_packaged_project.py
-            --template ${template} ${editor_smoke_args}
+            --template ${template} ${smoke_args}
             --headless-build-tools $<TARGET_FILE:aether_new> $<TARGET_FILE:aether_loc_tool>
             $<TARGET_FILE:aether_package> $<TARGET_FILE:aether_cook> $<TARGET_FILE:aether_pak> $<TARGET_FILE:aether_player>)
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 180)

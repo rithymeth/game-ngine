@@ -9,7 +9,14 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
+
+#if defined(__linux__)
+#include <signal.h>
+#include <sys/resource.h>
+#endif
 
 // Phase 20 step 6: the AI editors - navigation and AI debug drawing, the
 // Behavior Tree document (nodes, decorators, services, keys that every
@@ -180,6 +187,56 @@ AETHER_TEST(AIEditor_AIDebugDraw) {
     CHECK(count(ai_colors::kSight) == 32 && count(ai_colors::kHearing) == 32 && count(ai_colors::kCorners) == 0);
 }
 
+#if defined(__linux__)
+AETHER_TEST(AIEditor_FailedBehaviorTreeSavePreservesAssets) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "aether_bt_write_failure";
+    fs::create_directories(dir);
+    const auto original = dir / "Patrol.abt";
+    const auto other = dir / "Backup.abt";
+    const auto read = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+
+    BehaviorTreeDocument doc;
+    CHECK(doc.SaveAs(other) && doc.SaveAs(original));
+    const auto original_before = read(original);
+    const auto other_before = read(other);
+    CHECK(!original_before.empty() && !other_before.empty());
+    CHECK(doc.AddNode({}, BtNodeType::Log));
+    const auto pending = doc.Text();
+
+    struct rlimit previous_limit{};
+    struct sigaction previous_signal{}, ignore{};
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    const bool read_limit = getrlimit(RLIMIT_FSIZE, &previous_limit) == 0;
+    CHECK(read_limit);
+    if (!read_limit) return;
+    const bool changed_signal = sigaction(SIGXFSZ, &ignore, &previous_signal) == 0;
+    CHECK(changed_signal);
+    if (!changed_signal) return;
+    const struct rlimit blocked{0, previous_limit.rlim_max};
+    const bool limited = setrlimit(RLIMIT_FSIZE, &blocked) == 0;
+    std::string save_error, copy_error;
+    const bool saved = limited && doc.Save(&save_error);
+    const bool copied = limited && doc.SaveAs(other, &copy_error);
+    const bool restored = !limited || setrlimit(RLIMIT_FSIZE, &previous_limit) == 0;
+    const bool signal_restored = sigaction(SIGXFSZ, &previous_signal, nullptr) == 0;
+    CHECK(limited && restored && signal_restored);
+
+    CHECK(!saved && !save_error.empty() && !copied && !copy_error.empty());
+    CHECK(read(original) == original_before && read(other) == other_before);
+    CHECK(doc.Path() == original && doc.Dirty() && doc.CanUndo() && doc.Text() == pending);
+    CHECK(doc.Save() && !doc.Dirty());
+    BehaviorTreeDocument reloaded;
+    CHECK(reloaded.Load(original) && reloaded.Text() == pending && read(other) == other_before);
+    CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator{}) == 2);
+    fs::remove_all(dir);
+}
+#endif
+
 AETHER_TEST(AIEditor_Document) {
     std::fprintf(stderr, "[trace] test body: before GuardDoc call\n"); std::fflush(stderr);
     BehaviorTreeDocument doc = GuardDoc();
@@ -277,6 +334,43 @@ AETHER_TEST(AIEditor_Document) {
     CHECK(loaded.Load(dir / "Guard.abt", &error));
     CHECK(loaded.Text() == doc.Text());
     std::filesystem::remove_all(dir);
+}
+
+AETHER_TEST(AIEditor_BehaviorTreeLoadRejectsWrongFieldTypes) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "aether_bt_invalid_fields";
+    fs::create_directories(dir);
+    const auto original = dir / "Original.abt";
+    const auto invalid = dir / "Invalid.abt";
+    BehaviorTreeDocument doc;
+    CHECK(doc.SaveAs(original));
+    const auto saved_text = doc.Text();
+    CHECK(doc.AddNode({}, BtNodeType::Log));
+    const auto pending = doc.Text();
+    const auto revision = doc.Revision();
+
+    for (const char* contents : {
+             R"({"version":"one","root":{"type":"Wait"}})",
+             R"({"root":{"type":"Wait"},"blackboard":[{"name":42,"type":"Bool"}]})",
+             R"({"root":{"type":"Sequence","children":[{"type":42}]}})",
+         }) {
+        {
+            std::ofstream out(invalid);
+            out << contents;
+        }
+        std::string error;
+        bool loaded = false, threw = false;
+        try {
+            loaded = doc.Load(invalid, &error);
+        } catch (const nlohmann::json::exception&) {
+            threw = true;
+        }
+        CHECK(!threw && !loaded && !error.empty());
+        CHECK(doc.Path() == original && doc.Dirty() && doc.CanUndo());
+        CHECK(doc.Revision() == revision && doc.Text() == pending);
+    }
+    CHECK(doc.Undo() && doc.Text() == saved_text);
+    fs::remove_all(dir);
 }
 
 AETHER_TEST(AIEditor_LayoutAndView) {
@@ -400,6 +494,101 @@ AETHER_TEST(AIEditor_PanelHeadless) {
     CHECK(doc.Get().root.children[0].children.size() == count);
     // Saving without a file says why.
     CHECK(!editor.SaveNow() && !editor.Status().empty());
+}
+
+AETHER_TEST(AIEditor_BehaviorTreeHistoryClearsStaleSelection) {
+    HeadlessImGui ui;
+    BehaviorTreeDocument doc;
+    BehaviorTreeEditor editor(doc);
+    CHECK(doc.AddNode({}, BtNodeType::Log, 0));
+    ui.Frame([&] { editor.Draw(); });
+
+    const auto shortcut = [&](ImGuiKey key) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        io.AddKeyEvent(key, true);
+        ui.Frame([&] { editor.Draw(); });
+        io.AddKeyEvent(key, false);
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        ui.Frame([&] { editor.Draw(); });
+    };
+
+    // Path [0] survives both operations, but it points at a different node.
+    editor.Select({0});
+    CHECK(editor.Selected() && editor.View().selection.size() == 1);
+    shortcut(ImGuiKey_Z);
+    CHECK(doc.Node({0}) != nullptr && doc.Node({0})->type == BtNodeType::Wait);
+    CHECK(!editor.Selected() && editor.View().selection.empty());
+
+    editor.Select({0});
+    shortcut(ImGuiKey_Y);
+    CHECK(doc.Node({0}) != nullptr && doc.Node({0})->type == BtNodeType::Log);
+    CHECK(!editor.Selected() && editor.View().selection.empty());
+
+    // A shortcut with no corresponding history entry should not deselect.
+    editor.Select({0});
+    shortcut(ImGuiKey_Y);
+    CHECK(editor.Selected() && editor.View().selection.size() == 1);
+}
+
+AETHER_TEST(AIEditor_BehaviorTreeDeleteClearsStaleInspectorSelection) {
+    HeadlessImGui ui;
+    BehaviorTreeDocument doc;
+    BehaviorTreeEditor editor(doc);
+    CHECK(doc.AddNode({}, BtNodeType::Log, 0));
+    const auto draw = [&] { ui.Frame([&] { editor.Draw(); }); };
+    draw();
+    draw();
+    editor.Select({0});
+    CHECK(editor.Selected() && editor.View().selection.size() == 1);
+
+    ImGuiIO& io = ImGui::GetIO();
+    const GraphViewState& view = editor.View();
+    io.AddMousePosEvent(view.origin_x + view.width * 0.5f, view.origin_y + view.height * 0.5f);
+    draw();
+    io.AddKeyEvent(ImGuiKey_Delete, true);
+    draw();
+    io.AddKeyEvent(ImGuiKey_Delete, false);
+    draw();
+
+    // The same path is still valid, but now belongs to the old second child.
+    CHECK(doc.Get().root.children.size() == 1);
+    CHECK(doc.Node({0}) != nullptr && doc.Node({0})->type == BtNodeType::Wait);
+    CHECK(!editor.Selected() && editor.View().selection.empty());
+}
+
+AETHER_TEST(AIEditor_BehaviorTreeDragFollowsMovedNode) {
+    HeadlessImGui ui;
+    BehaviorTreeDocument doc;
+    BehaviorTreeEditor editor(doc);
+    CHECK(doc.AddNode({}, BtNodeType::Log, 0));
+    const auto draw = [&] { ui.Frame([&] { editor.Draw(); }); };
+    draw();
+    draw();
+
+    ImGuiIO& io = ImGui::GetIO();
+    const GraphViewState& view = editor.View();
+    const auto& layout = editor.Layout();
+    if (layout.size() != 3) {
+        CHECK(layout.size() == 3);
+        return;
+    }
+    const f32 x = view.CanvasToScreenX(layout[1].x + 40.0f);
+    const f32 y = view.CanvasToScreenY(layout[1].y + 8.0f);
+    const f32 target = view.CanvasToScreenX(layout[2].x + 60.0f);
+    io.AddMousePosEvent(x, y);
+    draw();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    draw();
+    CHECK(editor.Selected() && *editor.Selected() == BtPath{0});
+    io.AddMousePosEvent(target, y);
+    draw();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    draw();
+
+    CHECK(doc.Node({1}) != nullptr && doc.Node({1})->type == BtNodeType::Log);
+    CHECK(editor.Selected() && *editor.Selected() == BtPath{1});
+    CHECK(editor.View().selection.size() == 1 && editor.View().selection.count(3) == 1);
 }
 
 AETHER_TEST(AIEditor_NavigationPanel) {

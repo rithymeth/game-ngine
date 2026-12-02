@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace aether::sprite2d {
 
@@ -116,18 +117,21 @@ void UpdateCameraFollow2D(World& world, f32 dt) {
         if (follow.use_bounds &&
             (!std::isfinite(follow.min_bounds.x) || !std::isfinite(follow.min_bounds.y) ||
              !std::isfinite(follow.max_bounds.x) || !std::isfinite(follow.max_bounds.y))) continue;
-        f32 goal_x = at.x + follow.offset.x, goal_y = at.y + follow.offset.y;
-        if (follow.use_bounds) {
-            goal_x = std::clamp(goal_x, follow.min_bounds.x, std::max(follow.min_bounds.x, follow.max_bounds.x));
-            goal_y = std::clamp(goal_y, follow.min_bounds.y, std::max(follow.min_bounds.y, follow.max_bounds.y));
-        }
-        const f32 k = follow.smoothing > 0.0f ? 1.0f - std::exp(-follow.smoothing * dt) : 1.0f;
-        t.position.x += (goal_x - t.position.x) * k;
-        t.position.y += (goal_y - t.position.y) * k;
-        if (follow.use_bounds) {
-            t.position.x = std::clamp(t.position.x, follow.min_bounds.x, std::max(follow.min_bounds.x, follow.max_bounds.x));
-            t.position.y = std::clamp(t.position.y, follow.min_bounds.y, std::max(follow.min_bounds.y, follow.max_bounds.y));
-        }
+        // expm1 retains small time steps that 1 - exp(...) would round away.
+        const f64 k = follow.smoothing > 0.0f
+                          ? -std::expm1(-static_cast<f64>(follow.smoothing) * dt)
+                          : 1.0;
+        const auto approach = [&](f32 current, f32 target, f32 offset, f32 min_bound, f32 max_bound) {
+            // Do the addition and interpolation in double so finite scene values cannot overflow.
+            constexpr f64 limit = std::numeric_limits<f32>::max();
+            const f64 lo = follow.use_bounds ? min_bound : -limit;
+            const f64 hi = follow.use_bounds ? std::max(min_bound, max_bound) : limit;
+            f64 goal = static_cast<f64>(target) + offset;
+            if (follow.use_bounds) goal = std::clamp(goal, lo, hi);
+            return static_cast<f32>(std::clamp(std::lerp(static_cast<f64>(current), goal, k), lo, hi));
+        };
+        t.position.x = approach(t.position.x, at.x, follow.offset.x, follow.min_bounds.x, follow.max_bounds.x);
+        t.position.y = approach(t.position.y, at.y, follow.offset.y, follow.min_bounds.y, follow.max_bounds.y);
     }
 }
 

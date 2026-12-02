@@ -132,12 +132,13 @@ void SequencerPanel::Draw() {
 }
 
 void SequencerPanel::DrawToolbar() {
+    // A restored snapshot can put a different key at the same selected index.
     ImGui::BeginDisabled(!doc_.CanUndo());
-    if (ImGui::Button("Undo")) doc_.Undo();
+    if (ImGui::Button("Undo") && doc_.Undo()) ClearSelection();
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!doc_.CanRedo());
-    if (ImGui::Button("Redo")) doc_.Redo();
+    if (ImGui::Button("Redo") && doc_.Redo()) ClearSelection();
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (ImGui::Button("Add Track")) ImGui::OpenPopup("##addtrack");
@@ -210,6 +211,8 @@ void SequencerPanel::DrawTimeline() {
     // Rows.
     f32 y = origin.y + kRulerHeight + 4.0f;
     bool key_clicked = false;
+    // Only start edits inside the hovered timeline. An existing drag may leave it.
+    const bool key_press = ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     for (usize ti = 0; ti < s.tracks.size(); ++ti) {
         const Track& t = s.tracks[ti];
@@ -240,7 +243,8 @@ void SequencerPanel::DrawTimeline() {
                 const bool is_selected = selected_ && *selected_ == ref;
                 const ImU32 color = is_selected ? IM_COL32(255, 200, 60, 255) : (t.locked ? IM_COL32(120, 120, 120, 255) : IM_COL32(120, 190, 255, 255));
                 draw->AddQuadFilled(ImVec2(x, cy - 6), ImVec2(x + 6, cy), ImVec2(x, cy + 6), ImVec2(x - 6, cy), color);
-                if (!key_clicked && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && std::fabs(mouse.x - x) <= 7.0f && std::fabs(mouse.y - cy) <= 8.0f) {
+                if (key_press && !key_clicked && ImGui::IsMouseHoveringRect(ImVec2(x - 7.0f, cy - 8.0f),
+                                                                          ImVec2(x + 7.0f, cy + 8.0f))) {
                     selected_ = ref;
                     dragging_key_ = true;
                     key_clicked = true;
@@ -252,16 +256,17 @@ void SequencerPanel::DrawTimeline() {
         y += 4.0f;
     }
     // Dragging the selected key moves it (one undo step).
-    if (dragging_key_ && selected_) {
-        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+    if (dragging_key_) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            dragging_key_ = false;
+            doc_.EndEdit();
+        } else if (selected_ && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+            // Pressing a diamond selects it. Only a drag should snap its time.
             const f32 t = std::max(0.0f, std::round(((mouse.x - x0) / pixels_per_second) * s.fps) / s.fps);
             if (std::fabs(t - doc_.KeyTime(*selected_)) > 1e-4f) {
                 const i32 moved = doc_.MoveKey(*selected_, t);
                 if (moved >= 0) selected_->index = static_cast<usize>(moved);
             }
-        } else {
-            dragging_key_ = false;
-            doc_.EndEdit();
         }
     }
     // The playhead.

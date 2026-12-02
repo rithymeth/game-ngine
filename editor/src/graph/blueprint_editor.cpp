@@ -122,7 +122,11 @@ bool ValueEditor(const char* id, const bp::PinType& type, bp::Value& value) {
 
 } // namespace
 
-BlueprintEditor::BlueprintEditor(BlueprintDocument& document) : doc_(document) {
+BlueprintEditor::BlueprintEditor(BlueprintDocument& document) : doc_(document), seen_load_generation_(document.LoadGeneration()) {
+    OpenDefaultGraph();
+}
+
+void BlueprintEditor::OpenDefaultGraph() {
     for (const Graph& g : doc_.Get().graphs) {
         if (g.kind == GraphKind::EventGraph) {
             OpenGraph(g.name);
@@ -302,7 +306,8 @@ void BlueprintEditor::DrawPalette() {
     if (palette_.needs_popup) {
         const GraphViewState& view = views_[palette_.graph];
         ImGui::SetNextWindowPos(ImVec2(view.CanvasToScreenX(palette_.x), view.CanvasToScreenY(palette_.y)), ImGuiCond_Always);
-        ImGui::OpenPopup("##palette");
+        palette_popup_id_ = ImGui::GetID("##palette");
+        ImGui::OpenPopup(palette_popup_id_);
         palette_.needs_popup = false;
     }
     ImGui::SetNextWindowSize(ImVec2(320, 380), ImGuiCond_Appearing);
@@ -349,6 +354,25 @@ void BlueprintEditor::DrawPalette() {
 
 void BlueprintEditor::Draw() {
     ImGui::PushID(this);
+    if (seen_load_generation_ != doc_.LoadGeneration()) {
+        seen_load_generation_ = doc_.LoadGeneration();
+        Select({});
+        tabs_.clear();
+        active_.clear();
+        select_tab_.clear();
+        views_.clear();
+        palette_ = {};
+        status_.clear();
+        debug = {};
+        ImGuiContext& ui = *ImGui::GetCurrentContext();
+        for (int i = 0; palette_popup_id_ != 0 && i < ui.OpenPopupStack.Size; ++i) {
+            if (ui.OpenPopupStack[i].PopupId != palette_popup_id_) continue;
+            ImGui::ClosePopupToLevel(i, false);
+            break;
+        }
+        palette_popup_id_ = 0;
+        OpenDefaultGraph();
+    }
     HandleKeys();
     DrawToolbar();
     const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -565,15 +589,22 @@ void BlueprintEditor::HandleGraphResult(const std::string& name, const GraphView
         std::vector<std::string> errors;
         const bool only_moves = r.moved.size() + r.comments_changed.size() > 0 && !r.connect && !r.disconnect &&
                                 r.deleted.empty() && r.deleted_comment < 0;
-        doc_.Edit(only_moves ? "Move" : r.connect ? "Connect" : r.disconnect ? "Break link" : "Delete",
-                  [&](bp::Blueprint& b) { if (bp::Graph* g = b.FindGraph(name)) errors = ApplyGraphEdits(b, *g, r); });
-        if (!errors.empty()) {
-            status_ = errors.front();
-            if (r.connect && !r.disconnect && r.moved.empty() && r.deleted.empty() && r.comments_changed.empty() &&
-                r.deleted_comment < 0) {
-                doc_.CancelEdit(); // a refused link changed nothing: drop its undo step
+        const bool only_connect = r.connect && !r.disconnect && r.moved.empty() && r.deleted.empty() &&
+                                  r.comments_changed.empty() && r.deleted_comment < 0;
+        const auto apply = [&](bp::Blueprint& b) {
+            if (bp::Graph* g = b.FindGraph(name)) {
+                errors = ApplyGraphEdits(b, *g, r);
+                return errors.empty();
             }
+            return false;
+        };
+        if (only_connect) {
+            doc_.TryEdit("Connect", apply);
+        } else {
+            doc_.Edit(only_moves ? "Move" : r.connect ? "Connect" : r.disconnect ? "Break link" : "Delete",
+                      [&](bp::Blueprint& b) { apply(b); });
         }
+        if (!errors.empty()) status_ = errors.front();
         ForgetMissing();
     }
     if (r.open_palette) OpenPalette(r.palette_x, r.palette_y, r.palette_from_pin ? &r.palette_from : nullptr);

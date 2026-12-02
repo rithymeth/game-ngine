@@ -574,6 +574,7 @@
   void LocalToModel(const Skeleton&skeleton,const Pose&pose,std::vector<Mat4>&model)
   void SkinMatrices(const Skeleton&skeleton,const std::vector<Mat4>&model,std::vector<Mat4>&out)
 [audio/include/aether/audio/audio_system.h] experimental
+  type class AudioLibraryScope
   type class AudioSystem
   type enum class Kind
   type struct Attached
@@ -604,6 +605,8 @@
   ),AETHER_METHOD(SpawnSoundAttached,Fn_BlueprintCallable,
   ),AETHER_METHOD(StopAllSounds,Fn_BlueprintCallable))
   AETHER_REFLECT(aether::AudioSource,1,AETHER_FIELD(cue,Field_EditAnywhere,
+  AudioLibraryScope&operator=(const AudioLibraryScope&)=delete
+  AudioLibraryScope(const AudioLibraryScope&)=delete
   AudioSystem&operator=(const AudioSystem&)=delete
   AudioSystem(const AudioSystem&)=delete
   CueHandle HandleOf(Entity source)const
@@ -626,7 +629,9 @@
   f32 ReverbStrength()const
   f32 ReverbWet()const
   public:AudioSystem(World&world,Mixer&mixer,const SoundBank&bank,std::function<const SoundCue*(const std::string&)>cues,const GuidIndex*guids=nullptr)
+  public:explicit AudioLibraryScope(AudioSystem*system)
   static AudioSystem*Active()
+  static AudioSystem*Current()
   static void PlaySound2D(const std::string&cue,f32 volume_db,f32 pitch)
   static void PlaySoundAtLocation(const std::string&cue,const Vec3&location,f32 volume_db,f32 pitch)
   static void SetBusVolume(const std::string&bus,f32 volume_db,f32 fade_seconds)
@@ -646,6 +651,7 @@
   void UpdateListener(f32 dt)
   void UpdateReverb()
   void UpdateSources(f32 dt)
+  ~AudioLibraryScope()
   ~AudioSystem()
 [audio/include/aether/audio/backend.h] experimental
   type class AudioBackend
@@ -669,6 +675,7 @@
   public:explicit NullBackend(bool realtime=true,bool capture=false):realtime_(realtime),capture_(capture)
   public:virtual ~AudioBackend()=default
   std::unique_ptr<AudioBackend>CreateDefaultBackend(u32 sample_rate=48000)
+  std::unique_ptr<AudioBackend>ReleaseBackend()
   std::vector<f32>Captured()const
   u32 SampleRate()const
   u64 FramesPulled()const
@@ -1109,6 +1116,7 @@
   std::vector<VmValue>GetArray(Entity entity,std::string_view name)const
   u64 InstructionsRun()const
   using SpawnHandler=std::function<Entity(const assets::AssetGuid&blueprint,const Transform&transform,const nlohmann::json&exposed)>
+  using StaticNativeInvoker=std::function<bool(const reflect::FunctionInfo&,std::span<reflect::Any>,reflect::Any*)>
   usize DebugStops()const
   usize DispatchAll(std::string_view event,std::span<const VmValue>args=
   usize InstanceCount()const
@@ -1133,6 +1141,7 @@
   void SetPhysicsQueries(PhysicsQueries queries)
   void SetPrintHandler(std::function<void(Entity,const std::string&)>handler)
   void SetSpawnHandler(SpawnHandler handler)
+  void SetStaticNativeInvoker(StaticNativeInvoker invoker)
   void SetTraceEnabled(bool enabled,usize capacity=4096)
   void StartLatent(Instance&instance,u32 function,const Instr&in,Frame&frame)
   void Tick(f32 delta_seconds)
@@ -1448,6 +1457,8 @@
   void Note(const std::string&path,FileChange::Kind kind,Clock::time_point now)
   void Refresh(const std::string&path)
   ~FileWatcher()
+[engine/include/aether/assets/glb_view.h] experimental
+  [[nodiscard]]bool ViewGlbChunks(std::span<const u8>bytes,std::string&json,std::span<const u8>&bin)
 [engine/include/aether/assets/gltf_loader.h] experimental
   type enum class GltfAnimationInterpolation
   type enum class GltfAnimationPath
@@ -1613,6 +1624,7 @@
   u32 MipHeight(usize level)const
   u32 MipWidth(usize level)const
   u32 Version()const override
+[engine/include/aether/assets/tileset_format.h] experimental
 [engine/include/aether/assets/vcs.h] experimental
   type enum class VcsState
   type struct VcsStatus
@@ -1639,6 +1651,9 @@
   type struct ClusterSelection
   type struct ClusterView
   bool BuildClusterHierarchy(std::span<const Vec3>positions,std::span<const u32>indices,const ClusterParams&params,ClusterHierarchy&out,std::string*error=nullptr)
+  bool BuildWeldedClusterHierarchy(const assets::GltfPrimitive&primitive,const ClusterParams&params,ClusterHierarchy&out,std::string*error=nullptr)
+  bool BuildWeldedClusterHierarchy(const assets::MeshPrimitiveData&primitive,const ClusterParams&params,ClusterHierarchy&out,std::string*error=nullptr)
+  bool ClusterLeavesMatch(const ClusterHierarchy&hierarchy,std::span<const u32>source_indices)
   bool SelectClusters(const ClusterHierarchy&hierarchy,const ClusterView&view,f32 threshold_pixels,ClusterSelection&out)
   f32 ProjectedError(const Vec3&center,f32 radius,f32 error,const ClusterView&view)
   usize leaf_triangles()const
@@ -2890,8 +2905,11 @@
   type class InputState
   type enum class Key
   type struct Pointer
+  type struct PointerSample
+  type struct TextSample
   type struct TouchId
-  AETHER_ENUM(aether::input::Key,1,AETHER_ENUM_VALUE(None),AETHER_ENUM_VALUE(A),AETHER_ENUM_VALUE(B),AETHER_ENUM_VALUE(C),AETHER_ENUM_VALUE(D),AETHER_ENUM_VALUE(E),AETHER_ENUM_VALUE(F),AETHER_ENUM_VALUE(G),AETHER_ENUM_VALUE(H),AETHER_ENUM_VALUE(I),AETHER_ENUM_VALUE(J),AETHER_ENUM_VALUE(K),AETHER_ENUM_VALUE(L),AETHER_ENUM_VALUE(M),AETHER_ENUM_VALUE(N),AETHER_ENUM_VALUE(O),AETHER_ENUM_VALUE(P),AETHER_ENUM_VALUE(Q),AETHER_ENUM_VALUE(R),AETHER_ENUM_VALUE(S),AETHER_ENUM_VALUE(T),AETHER_ENUM_VALUE(U),AETHER_ENUM_VALUE(V),AETHER_ENUM_VALUE(W),AETHER_ENUM_VALUE(X),AETHER_ENUM_VALUE(Y),AETHER_ENUM_VALUE(Z),AETHER_ENUM_VALUE(Num0),AETHER_ENUM_VALUE(Num1),AETHER_ENUM_VALUE(Num2),AETHER_ENUM_VALUE(Num3),AETHER_ENUM_VALUE(Num4),AETHER_ENUM_VALUE(Num5),AETHER_ENUM_VALUE(Num6),AETHER_ENUM_VALUE(Num7),AETHER_ENUM_VALUE(Num8),AETHER_ENUM_VALUE(Num9),AETHER_ENUM_VALUE(Space),AETHER_ENUM_VALUE(Enter),AETHER_ENUM_VALUE(Escape),AETHER_ENUM_VALUE(Tab),AETHER_ENUM_VALUE(Backspace),AETHER_ENUM_VALUE(Delete),AETHER_ENUM_VALUE(Insert),AETHER_ENUM_VALUE(Home),AETHER_ENUM_VALUE(End),AETHER_ENUM_VALUE(PageUp),AETHER_ENUM_VALUE(PageDown),AETHER_ENUM_VALUE(LeftShift),AETHER_ENUM_VALUE(RightShift),AETHER_ENUM_VALUE(LeftCtrl),AETHER_ENUM_VALUE(RightCtrl),AETHER_ENUM_VALUE(LeftAlt),AETHER_ENUM_VALUE(RightAlt),AETHER_ENUM_VALUE(Up),AETHER_ENUM_VALUE(Down),AETHER_ENUM_VALUE(Left),AETHER_ENUM_VALUE(Right),AETHER_ENUM_VALUE(Minus),AETHER_ENUM_VALUE(Equals),AETHER_ENUM_VALUE(LeftBracket),AETHER_ENUM_VALUE(RightBracket),AETHER_ENUM_VALUE(Semicolon),AETHER_ENUM_VALUE(Apostrophe),AETHER_ENUM_VALUE(Comma),AETHER_ENUM_VALUE(Period),AETHER_ENUM_VALUE(Slash),AETHER_ENUM_VALUE(Backslash),AETHER_ENUM_VALUE(Grave),AETHER_ENUM_VALUE(F1),AETHER_ENUM_VALUE(F2),AETHER_ENUM_VALUE(F3),AETHER_ENUM_VALUE(F4),AETHER_ENUM_VALUE(F5),AETHER_ENUM_VALUE(F6),AETHER_ENUM_VALUE(F7),AETHER_ENUM_VALUE(F8),AETHER_ENUM_VALUE(F9),AETHER_ENUM_VALUE(F10),AETHER_ENUM_VALUE(F11),AETHER_ENUM_VALUE(F12),AETHER_ENUM_VALUE(MouseLeft),AETHER_ENUM_VALUE(MouseRight),AETHER_ENUM_VALUE(MouseMiddle),AETHER_ENUM_VALUE(MouseButton4),AETHER_ENUM_VALUE(MouseButton5),AETHER_ENUM_VALUE(MouseX),AETHER_ENUM_VALUE(MouseY),AETHER_ENUM_VALUE(MouseWheel),AETHER_ENUM_VALUE(GamepadA),AETHER_ENUM_VALUE(GamepadB),AETHER_ENUM_VALUE(GamepadX),AETHER_ENUM_VALUE(GamepadY),AETHER_ENUM_VALUE(GamepadLeftShoulder),AETHER_ENUM_VALUE(GamepadRightShoulder),AETHER_ENUM_VALUE(GamepadBack),AETHER_ENUM_VALUE(GamepadStart),AETHER_ENUM_VALUE(GamepadLeftThumb),AETHER_ENUM_VALUE(GamepadRightThumb),AETHER_ENUM_VALUE(GamepadDPadUp),AETHER_ENUM_VALUE(GamepadDPadDown),AETHER_ENUM_VALUE(GamepadDPadLeft),AETHER_ENUM_VALUE(GamepadDPadRight),AETHER_ENUM_VALUE(GamepadLeftStickX),AETHER_ENUM_VALUE(GamepadLeftStickY),AETHER_ENUM_VALUE(GamepadRightStickX),AETHER_ENUM_VALUE(GamepadRightStickY),AETHER_ENUM_VALUE(GamepadLeftTrigger),AETHER_ENUM_VALUE(GamepadRightTrigger))
+  type struct WheelSample
+  AETHER_ENUM(aether::input::Key,1,AETHER_ENUM_VALUE(None),AETHER_ENUM_VALUE(A),AETHER_ENUM_VALUE(B),AETHER_ENUM_VALUE(C),AETHER_ENUM_VALUE(D),AETHER_ENUM_VALUE(E),AETHER_ENUM_VALUE(F),AETHER_ENUM_VALUE(G),AETHER_ENUM_VALUE(H),AETHER_ENUM_VALUE(I),AETHER_ENUM_VALUE(J),AETHER_ENUM_VALUE(K),AETHER_ENUM_VALUE(L),AETHER_ENUM_VALUE(M),AETHER_ENUM_VALUE(N),AETHER_ENUM_VALUE(O),AETHER_ENUM_VALUE(P),AETHER_ENUM_VALUE(Q),AETHER_ENUM_VALUE(R),AETHER_ENUM_VALUE(S),AETHER_ENUM_VALUE(T),AETHER_ENUM_VALUE(U),AETHER_ENUM_VALUE(V),AETHER_ENUM_VALUE(W),AETHER_ENUM_VALUE(X),AETHER_ENUM_VALUE(Y),AETHER_ENUM_VALUE(Z),AETHER_ENUM_VALUE(Num0),AETHER_ENUM_VALUE(Num1),AETHER_ENUM_VALUE(Num2),AETHER_ENUM_VALUE(Num3),AETHER_ENUM_VALUE(Num4),AETHER_ENUM_VALUE(Num5),AETHER_ENUM_VALUE(Num6),AETHER_ENUM_VALUE(Num7),AETHER_ENUM_VALUE(Num8),AETHER_ENUM_VALUE(Num9),AETHER_ENUM_VALUE(Space),AETHER_ENUM_VALUE(Enter),AETHER_ENUM_VALUE(Escape),AETHER_ENUM_VALUE(Tab),AETHER_ENUM_VALUE(Backspace),AETHER_ENUM_VALUE(Delete),AETHER_ENUM_VALUE(Insert),AETHER_ENUM_VALUE(Home),AETHER_ENUM_VALUE(End),AETHER_ENUM_VALUE(PageUp),AETHER_ENUM_VALUE(PageDown),AETHER_ENUM_VALUE(LeftShift),AETHER_ENUM_VALUE(RightShift),AETHER_ENUM_VALUE(LeftCtrl),AETHER_ENUM_VALUE(RightCtrl),AETHER_ENUM_VALUE(LeftAlt),AETHER_ENUM_VALUE(RightAlt),AETHER_ENUM_VALUE(Up),AETHER_ENUM_VALUE(Down),AETHER_ENUM_VALUE(Left),AETHER_ENUM_VALUE(Right),AETHER_ENUM_VALUE(Minus),AETHER_ENUM_VALUE(Equals),AETHER_ENUM_VALUE(LeftBracket),AETHER_ENUM_VALUE(RightBracket),AETHER_ENUM_VALUE(Semicolon),AETHER_ENUM_VALUE(Apostrophe),AETHER_ENUM_VALUE(Comma),AETHER_ENUM_VALUE(Period),AETHER_ENUM_VALUE(Slash),AETHER_ENUM_VALUE(Backslash),AETHER_ENUM_VALUE(Grave),AETHER_ENUM_VALUE(F1),AETHER_ENUM_VALUE(F2),AETHER_ENUM_VALUE(F3),AETHER_ENUM_VALUE(F4),AETHER_ENUM_VALUE(F5),AETHER_ENUM_VALUE(F6),AETHER_ENUM_VALUE(F7),AETHER_ENUM_VALUE(F8),AETHER_ENUM_VALUE(F9),AETHER_ENUM_VALUE(F10),AETHER_ENUM_VALUE(F11),AETHER_ENUM_VALUE(F12),AETHER_ENUM_VALUE(MouseLeft),AETHER_ENUM_VALUE(MouseRight),AETHER_ENUM_VALUE(MouseMiddle),AETHER_ENUM_VALUE(MouseButton4),AETHER_ENUM_VALUE(MouseButton5),AETHER_ENUM_VALUE(MouseX),AETHER_ENUM_VALUE(MouseY),AETHER_ENUM_VALUE(MouseWheel),AETHER_ENUM_VALUE(GamepadA),AETHER_ENUM_VALUE(GamepadB),AETHER_ENUM_VALUE(GamepadX),AETHER_ENUM_VALUE(GamepadY),AETHER_ENUM_VALUE(GamepadLeftShoulder),AETHER_ENUM_VALUE(GamepadRightShoulder),AETHER_ENUM_VALUE(GamepadBack),AETHER_ENUM_VALUE(GamepadStart),AETHER_ENUM_VALUE(GamepadLeftThumb),AETHER_ENUM_VALUE(GamepadRightThumb),AETHER_ENUM_VALUE(GamepadDPadUp),AETHER_ENUM_VALUE(GamepadDPadDown),AETHER_ENUM_VALUE(GamepadDPadLeft),AETHER_ENUM_VALUE(GamepadDPadRight),AETHER_ENUM_VALUE(GamepadLeftStickX),AETHER_ENUM_VALUE(GamepadLeftStickY),AETHER_ENUM_VALUE(GamepadRightStickX),AETHER_ENUM_VALUE(GamepadRightStickY),AETHER_ENUM_VALUE(GamepadLeftTrigger),AETHER_ENUM_VALUE(GamepadRightTrigger),AETHER_ENUM_VALUE(LeftSuper),AETHER_ENUM_VALUE(RightSuper))
   Key KeyFromName(std::string_view name)
   bool IsDown(Key key)const
   const Pointer&GetPointer(usize index)const
@@ -2899,10 +2917,18 @@
   constexpr bool IsAxis(Key key)
   constexpr bool IsDelta(Key key)
   f32 Value(Key key)const
+  f32 WheelWithoutPosition()const
   i32 TouchSlot(u32 touch_id,bool create)
   public:void SetButton(Key key,bool down)
   static usize Index(Key key)
+  std::span<const PointerSample>PointerSamples()const
+  std::span<const TextSample>TextSamples()const
+  std::span<const WheelSample>WheelSamples()const
+  u64 ClearGeneration()const
   void AddMouseDelta(f32 dx,f32 dy)
+  void AddPointerSample(usize index,f32 x,f32 y,bool down,bool active)
+  void AddTextKeyTransition(Key key,bool down)
+  void AddTextSample(u32 codepoint)
   void AddWheel(f32 delta)
   void Clear()
   void EndFrame()
@@ -3290,6 +3316,7 @@
   void NotifyClosed()
   void NotifyResized(u32 width,u32 height)
   void PushEvent(const WindowEvent&event)
+  void PushUtf16Character(u16 unit)
   void RequestClose()
   void SetCursorMode(CursorMode mode)
   void SetTitle(const std::string&title)
@@ -4120,13 +4147,21 @@
   usize Size()const
   void Clear()
 [gameplay/include/aether/gameplay/gameplay_kit.h] experimental
+  type class GameplayLibraryScope
   type struct GameplayAssetDiagnostic
+  GameplayLibraryScope&operator=(const GameplayLibraryScope&)=delete
+  GameplayLibraryScope(const GameplayLibraryScope&)=delete
   SystemDesc MakeAbilitySystem(AbilitySystem*system,std::function<void(const AbilityEvent&)>on_event)
   SystemDesc MakeAttributeSystem(AttributeSystem*system,std::function<void(const AttributeEvent&)>on_event)
   SystemDesc MakeEffectSystem(EffectSystem*system,std::function<void(const EffectEvent&)>on_event)
+  public:GameplayLibraryScope(AttributeSystem&attributes,EffectSystem&effects,AbilitySystem&abilities)
+  static AbilitySystem*Abilities()
+  static AttributeSystem*Attributes()
+  static EffectSystem*Effects()
   std::unique_ptr<kit::IKit>MakeGameplayKit(EffectLibrary*effects=nullptr,AbilityLibrary*abilities=nullptr)
   std::vector<GameplayAssetDiagnostic>LoadAbilityAssets(const std::vector<std::string>&paths,std::function<bool(const std::string&,std::vector<u8>&,std::string*)>read_content,const EffectLibrary&effects,AbilityLibrary&abilities)
   std::vector<GameplayAssetDiagnostic>LoadEffectAssets(const std::vector<std::string>&paths,std::function<bool(const std::string&,std::vector<u8>&,std::string*)>read_content,EffectLibrary&effects)
+  ~GameplayLibraryScope()
 [gameplay/include/aether/gameplay/gameplay_tag.h] experimental
   type struct GameplayTag
   AETHER_REFLECT(aether::gas::GameplayTag,1,AETHER_FIELD(name,Field_EditAnywhere,
@@ -4250,6 +4285,7 @@
   std::unique_ptr<kit::IKit>MakeInventoryKit(ItemLibrary*items=nullptr,const gas::EffectLibrary*effects=nullptr)
   std::vector<ItemAssetDiagnostic>LoadItemAssets(const std::vector<std::string>&paths,std::function<bool(const std::string&,std::vector<u8>&,std::string*)>read_content,const gas::EffectLibrary&effects,ItemLibrary&items)
 [inventory/include/aether/inventory/inventory_library.h] experimental
+  type class InventoryLibraryScope
   type struct Items
   ),AETHER_METHOD(AddItem,Fn_BlueprintCallable,
   ),AETHER_METHOD(EquipItem,Fn_BlueprintCallable,
@@ -4265,6 +4301,10 @@
   ),AETHER_METHOD(UnequipItem,Fn_BlueprintCallable,
   ),AETHER_METHOD(UseItem,Fn_BlueprintCallable,
   AETHER_REFLECT(aether::inv::Items,1,AETHER_METHOD(ConfigureInventory,Fn_BlueprintCallable,
+  InventoryLibraryScope&operator=(const InventoryLibraryScope&)=delete
+  InventoryLibraryScope(const InventoryLibraryScope&)=delete
+  public:explicit InventoryLibraryScope(InventorySystem*system)
+  static InventorySystem*Current()
   static bool ConfigureInventory(const Entity&owner,i32 capacity,f32 max_weight)
   static bool EquipItem(const Entity&owner,i32 slot)
   static bool HasItem(const Entity&owner,const std::string&item,i32 count)
@@ -4279,6 +4319,7 @@
   static i32 GetSlotCount(const Entity&owner,i32 slot)
   static std::string GetEquippedItem(const Entity&owner,const std::string&equip_slot)
   static std::string GetSlotItem(const Entity&owner,i32 slot)
+  ~InventoryLibraryScope()
 [inventory/include/aether/inventory/inventory_system.h] experimental
   type class InventorySystem
   type enum class Kind
@@ -4360,6 +4401,7 @@
   void SetDefaultLanguage(std::string language)
   ~Localization()
 [loc/include/aether/loc/localize.h] experimental
+  type class LocalizationScope
   type struct Localize
   ),AETHER_METHOD(FormatInt,Fn_BlueprintCallable | Fn_Pure,
   ),AETHER_METHOD(FormatString,Fn_BlueprintCallable | Fn_Pure,
@@ -4367,12 +4409,17 @@
   ),AETHER_METHOD(HasText,Fn_BlueprintCallable | Fn_Pure,
   ),AETHER_METHOD(SetLanguage,Fn_BlueprintCallable,
   AETHER_REFLECT(aether::loc::Localize,1,AETHER_METHOD(GetText,Fn_BlueprintCallable | Fn_Pure,
+  LocalizationScope&operator=(const LocalizationScope&)=delete
+  LocalizationScope(const LocalizationScope&)=delete
+  public:explicit LocalizationScope(Localization*localization)
+  static Localization*Current()
   static bool HasText(const std::string&key)
   static std::string FormatInt(const std::string&key,const std::string&fallback,const std::string&name,i32 value)
   static std::string FormatString(const std::string&key,const std::string&fallback,const std::string&name,const std::string&value)
   static std::string GetLanguage()
   static std::string GetText(const std::string&key,const std::string&fallback)
   static void SetLanguage(const std::string&language)
+  ~LocalizationScope()
 [loc/include/aether/loc/localized_path.h] experimental
   bool SplitVariant(std::string_view path,std::string*base=nullptr,std::string*language=nullptr)
   std::vector<std::string>LocalizedCandidates(std::string_view path,std::string_view language,std::string_view default_language="")
@@ -5333,6 +5380,7 @@
   type struct Asset
   type struct GameManifest
   type struct GameStats
+  type struct GameplayDebugContext
   type struct HeldControl
   type struct RebindableInput
   type struct RenderSize
@@ -5344,6 +5392,7 @@
   Game&operator=(const Game&)=delete
   Game(const Game&)=delete
   GameStats Stats()const
+  GameplayDebugContext GameplayForDebugging()const
   GuidIndex&Guids()
   Lifecycle&GetLifecycle()
   PhysicsScene*PhysicsQueries()
@@ -5365,6 +5414,7 @@
   bool ReadContentLocalized(const std::string&path,const std::string&language,std::vector<u8>&out,std::string*error=nullptr)const
   bool RequestScene(const std::string&path,const std::string&spawn=
   bool StartAudioOutput(std::string*error=nullptr)
+  bool StartAudioOutputWithBackend(std::unique_ptr<audio::AudioBackend>backend,std::string*error=nullptr)
   bool Suspended()const
   const GameManifest&Manifest()const
   const GameManifest::Asset*FindAsset(std::string_view path)const
@@ -5506,6 +5556,7 @@
   usize Size()const
   void Clear()
 [quests/include/aether/quests/quest_library.h] experimental
+  type class QuestLibraryScope
   type struct Quests
   ),AETHER_METHOD(AbandonQuest,Fn_BlueprintCallable,
   ),AETHER_METHOD(FailQuest,Fn_BlueprintCallable,
@@ -5517,6 +5568,10 @@
   ),AETHER_METHOD(NotifyQuests,Fn_BlueprintCallable,
   ),AETHER_METHOD(ProgressQuest,Fn_BlueprintCallable,
   AETHER_REFLECT(aether::quest::Quests,1,AETHER_METHOD(StartQuest,Fn_BlueprintCallable,
+  QuestLibraryScope&operator=(const QuestLibraryScope&)=delete
+  QuestLibraryScope(const QuestLibraryScope&)=delete
+  public:explicit QuestLibraryScope(QuestSystem*system)
+  static QuestSystem*Current()
   static bool AbandonQuest(const Entity&owner,const std::string&quest)
   static bool FailQuest(const Entity&owner,const std::string&quest)
   static bool IsQuestActive(const Entity&owner,const std::string&quest)
@@ -5527,6 +5582,7 @@
   static i32 NotifyQuests(const Entity&owner,const std::string&kind,const std::string&target,i32 amount)
   static std::string GetQuestState(const Entity&owner,const std::string&quest)
   static std::string GetQuestTitle(const std::string&quest)
+  ~QuestLibraryScope()
 [quests/include/aether/quests/quest_log.h] experimental
   type enum QuestStatus
   type struct ObjectiveState
@@ -5560,6 +5616,7 @@
   static QuestSystem*Active()
   std::string ObjectiveText(const std::string&quest,const std::string&objective)const
   std::string Title(const std::string&quest)const
+  void BindLocalization(const loc::Localization*localization)
   void CheckCompletion(Entity entity,const QuestDef&def)
   void ClearEvents()
   void MakeActive()
@@ -5939,6 +5996,7 @@
   void SetString(const std::string&key,const std::string&value)
   void SetVector(const std::string&key,const Vec3&value)
 [save/include/aether/save/save_games.h] experimental
+  type class SaveGamesScope
   type struct SaveGames
   ),AETHER_METHOD(DeleteSave,Fn_BlueprintCallable,
   ),AETHER_METHOD(DoesSaveExist,Fn_BlueprintCallable | Fn_Pure,
@@ -5959,6 +6017,10 @@
   ),AETHER_METHOD(SetString,Fn_BlueprintCallable,
   ),AETHER_METHOD(SetVector,Fn_BlueprintCallable,
   AETHER_REFLECT(aether::save::SaveGames,1,AETHER_METHOD(CreateSaveObject,Fn_BlueprintCallable),AETHER_METHOD(SetBool,Fn_BlueprintCallable,
+  SaveGamesScope&operator=(const SaveGamesScope&)=delete
+  SaveGamesScope(const SaveGamesScope&)=delete
+  public:explicit SaveGamesScope(SaveSystem*system)
+  static SaveSystem*Current()
   static Vec3 GetVector(const std::string&key,const Vec3&fallback)
   static bool CaptureWorld()
   static bool DeleteSave(const std::string&slot)
@@ -5982,6 +6044,7 @@
   static void SetInt(const std::string&key,i32 value)
   static void SetString(const std::string&key,const std::string&value)
   static void SetVector(const std::string&key,const Vec3&value)
+  ~SaveGamesScope()
 [save/include/aether/save/save_result.h] experimental
   type enum class SaveError
 [save/include/aether/save/save_system.h] experimental
@@ -6166,13 +6229,19 @@
 [scripting/include/aether/script/forces_api.h] experimental
   void InstallForcesApi(LuauHost&host)
 [scripting/include/aether/script/gameplay_api.h] experimental
+  type struct GameplayApiSystems
   void InstallGameplayApi(LuauHost&host)
+  void InstallGameplayApi(LuauHost&host,GameplayApiSystems systems)
+  void InstallGameplayApi(LuauHost&host,gas::AttributeSystem*attributes)
+  void InstallGameplayApi(LuauHost&host,gas::AttributeSystem*attributes,gas::EffectSystem*effects)
 [scripting/include/aether/script/interaction_api.h] experimental
   void InstallInteractionApi(LuauHost&host)
 [scripting/include/aether/script/inventory_api.h] experimental
   void InstallInventoryApi(LuauHost&host)
+  void InstallInventoryApi(LuauHost&host,inv::InventorySystem*system)
 [scripting/include/aether/script/loc_api.h] experimental
   void InstallLocApi(LuauHost&host)
+  void InstallLocApi(LuauHost&host,loc::Localization*localization)
 [scripting/include/aether/script/loot_api.h] experimental
   void InstallLootApi(LuauHost&host)
 [scripting/include/aether/script/luau_host.h] experimental
@@ -6238,10 +6307,12 @@
   ~LuauHost()
 [scripting/include/aether/script/quests_api.h] experimental
   void InstallQuestsApi(LuauHost&host)
+  void InstallQuestsApi(LuauHost&host,quest::QuestSystem*system)
 [scripting/include/aether/script/ropes_api.h] experimental
   void InstallRopesApi(LuauHost&host)
 [scripting/include/aether/script/save_api.h] experimental
   void InstallSaveApi(LuauHost&host)
+  void InstallSaveApi(LuauHost&host,std::function<save::SaveSystem*()>resolve_system)
 [scripting/include/aether/script/script_system.h] experimental
   type class ScriptSystem
   type struct Class
@@ -6296,6 +6367,7 @@
   usize InstanceCount()const
   usize ReloadChanged(const std::vector<assets::AssetChange>&changes)
   usize TimerCount()const
+  void BindAudioSystem(audio::AudioSystem*system)
   void BindCameraShake(std::function<void(f32)>add_trauma)
   void BindInput(input::InputSystem*input)
   void BindInputState(const input::InputState*state)
@@ -6319,6 +6391,7 @@
   void InstallTimeOfDayApi(LuauHost&host)
 [scripting/include/aether/script/ui_api.h] experimental
   void InstallUiApi(LuauHost&host)
+  void InstallUiApi(LuauHost&host,ui::UISystem&system)
 [scripting/include/aether/script/vehicles_api.h] experimental
   void InstallVehiclesApi(LuauHost&host)
 [scripting/include/aether/script/water_api.h] experimental
@@ -6734,6 +6807,7 @@
   private:bool LoadCell(const CellCoord&cell)
   public:using CellLoader=std::function<bool(const CellCoord&cell,std::vector<u8>&bytes)>
   static CellLoader FileLoader(std::filesystem::path dir)
+  std::optional<Vec3>SourceLocalPosition(Entity source)const
   std::vector<CellCoord>LoadedCells()const
   using CellHook=std::function<void(const CellCoord&cell,bool loaded)>
   using Executor=std::function<void(std::function<void()>)>
@@ -7085,6 +7159,7 @@
   void Click()
   void DeleteSelection()
   void OnHover(bool hovered)override
+  void OnPointerCaptureLost()override
   void OnPointerMove(const PointerEvent&e,UIInputRouter&)override
   void OnPointerUp(const PointerEvent&,bool inside,UIInputRouter&)override
   void OnPointerUp(const PointerEvent&,bool inside,UIInputRouter&router)override
@@ -7229,6 +7304,7 @@
   type class UIInputBridge
   type class UIInputRouter
   type enum Pad
+  type struct Capture
   Viewport&GetViewport()
   Widget*Captured(u32 pointer=0)const
   Widget*Focused()const
@@ -7256,18 +7332,23 @@
   public:explicit UIInputBridge(UIInputRouter&router):router_(router)
   static Widget*InteractiveOf(Widget*w)
   static bool Within(const Widget*w,const Widget*root)
+  static u64 InputBinding(const Widget*w)
   static void SetModal(input::InputSystem&system,bool modal,i32 priority=1000)
   std::vector<Widget*>Candidates()const
+  void CancelOrderedKeys()
+  void CancelPointer(Vec2 pixel,u32 pointer=0)
   void ClearFocus()
   void ClosePopup()
   void Finish()
   void HideTooltip()
   void Relayout()
+  void ReplayOrderedKey(input::Key key,bool down,bool shift=false)
   void Sanitize()
   void SetFocus(Widget*widget)
   void SetHovered(Widget*w)
   void Tick(f32 dt)
   void Update(const input::InputState&state,f32 dt)
+  void Update(const input::InputState&state,f32 dt,bool key_edges_replayed)
 [ui/include/aether/ui/layout_file.h] experimental
   type struct LayoutDocument
   type struct WidgetType
@@ -7301,6 +7382,7 @@
   const std::vector<f32>&RowHeights()const
   f32 MaxOffset()const
   f32 Offset()const
+  f32 OffsetToReveal(const Rect&r)const
   i32 MaxChildren()const override
   private:void Sizes(std::vector<f32>&widths,std::vector<f32>&heights)const
   protected:Vec2 ComputeDesired(const LayoutContext&)override
@@ -7354,6 +7436,8 @@
   std::unique_ptr<Widget>Remove(Widget*root)
   usize LayerCount()const
   void Layout(const Font&font)
+  void LayoutForDisplay(std::shared_ptr<const Font>font)
+  void LayoutForInput(const Font&fallback)
   void SetFonts(const FontLibrary*fonts)
   void SetSafeArea(const Margin&pixels)
   void SetSize(Vec2 pixels)
@@ -7404,6 +7488,7 @@
   virtual void ArrangeChildren(const LayoutContext&ctx)
   virtual void OnFocus(bool)
   virtual void OnHover(bool)
+  virtual void OnPointerCaptureLost()
   virtual void OnPointerMove(const PointerEvent&,UIInputRouter&)
   virtual void OnPointerUp(const PointerEvent&,bool,UIInputRouter&)
   virtual void PaintOver(DrawList&,const PaintContext&)const
@@ -7412,6 +7497,7 @@
   void MirrorX(f32 axis_sum)
   void Paint(DrawList&list,const PaintContext&ctx)const
 [ui/include/aether/ui/widget_system.h] experimental
+  type class ScreenUILibraryScope
   type class UISystem
   type enum class Kind
   type struct Instance
@@ -7437,6 +7523,8 @@
   Entity EntityShowing(const std::string&widget)const
   Instance*Ensure(Entity e,const WidgetComponent&wc)
   Instance*Find(Entity e)
+  ScreenUILibraryScope&operator=(const ScreenUILibraryScope&)=delete
+  ScreenUILibraryScope(const ScreenUILibraryScope&)=delete
   UIAnimator*AnimatorOf(Entity entity)const
   UISystem&operator=(const UISystem&)=delete
   UISystem(World&world,Viewport&viewport,UIInputRouter&router,LayoutLoader loader,const Theme*theme=nullptr)
@@ -7448,9 +7536,12 @@
   const Instance*Find(Entity e)const
   const std::vector<WidgetEvent>&Events()const
   const std::vector<std::string>&Problems()const
+  public:explicit ScreenUILibraryScope(UISystem&system)
   public:using LayoutLoader=std::function<bool(const std::string&layout,LayoutDocument&out,std::string*error)>
   static Entity CreateWidget(const std::string&layout,i32 z)
   static UISystem*Active()
+  static UISystem*Current()
+  static bool IsScoped()
   static const char*BlueprintEventName(WidgetEvent::Kind kind)
   static f32 GetValue(const Entity&target,const std::string&widget)
   static std::string GetText(const Entity&target,const std::string&widget)
@@ -7473,6 +7564,7 @@
   void RegisterWidgetComponents()
   void RemoveWidget(Entity entity)
   void Update(f32 dt)
+  ~ScreenUILibraryScope()
   ~UISystem()
 [ui/include/aether/ui/world_ui.h] experimental
   type class WorldUISystem
@@ -8064,6 +8156,7 @@
 [editor/src/ui/reflected_inspector.h] internal-tooling
 [editor/src/ui/script_inspector.h] internal-tooling
 [editor/src/ui/shell_layout.h] internal-tooling
+[editor/src/ui/staged_asset_write.h] internal-tooling
 [editor/src/uidesign/ui_designer.h] internal-tooling
 [editor/src/uidesign/ui_layout_document.h] internal-tooling
 [editor/src/vfx/vfx_document.h] internal-tooling

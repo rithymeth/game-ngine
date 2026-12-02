@@ -64,6 +64,39 @@ std::string PlaceTilemap(SceneDocument& document, const std::filesystem::path& c
     const auto* tileset = database.Find(map.tileset);
     if (!tileset || tileset->missing || tileset->importer != "Tileset")
         return "Could not place " + path + ": its tileset is missing.";
+    sprite2d::Tileset tileset_data;
+    if (!sprite2d::LoadTileset(database.SourcePath(tileset->guid), tileset_data, &error))
+        return "Could not place " + path + ": " + tileset->path + ": " + error;
+    const bool textured = !tileset_data.texture.IsNull();
+    if (textured) {
+        const auto* texture = database.Find(tileset_data.texture);
+        const auto dependency = "Could not place " + path + ": " + tileset->path + " references ";
+        if (!texture)
+            return dependency + "a missing texture (" + assets::ToString(tileset_data.texture) + ").";
+        if (texture->missing)
+            return dependency + "a missing texture: " + texture->path + ".";
+        if (texture->importer != "Texture")
+            return dependency + texture->path + ", which is not a texture.";
+    }
+    if (map.width != 0) {
+        // Only texture-backed concrete IDs must fit a UV grid. Autotile
+        // references need a rule even when painted for collision alone.
+        const u32 count = tileset_data.TileCount();
+        for (usize layer = 0; layer < map.layers.size(); ++layer) {
+            const auto& cells = map.layers[layer].cells;
+            const auto bad = std::find_if(cells.begin(), cells.end(), [&](i32 tile) {
+                if (tile >= 0) return textured && static_cast<u32>(tile) >= count;
+                return sprite2d::IsAutotileCell(tile) && sprite2d::AutotileIndex(tile) >= tileset_data.autotiles.size();
+            });
+            if (bad == cells.end()) continue;
+            const usize index = static_cast<usize>(bad - cells.begin());
+            const std::string cell = "Could not place " + path + ": layer " + std::to_string(layer) + " cell (" +
+                std::to_string(index % map.width) + ", " + std::to_string(index / map.width) + ")";
+            if (sprite2d::IsAutotileCell(*bad))
+                return cell + " uses missing autotile rule " + std::to_string(sprite2d::AutotileIndex(*bad)) + " in " + tileset->path;
+            return cell + " uses tile index " + std::to_string(*bad) + " outside the " + std::to_string(count) + "-tile grid in " + tileset->path;
+        }
+    }
     sprite2d::TilemapRenderer renderer;
     renderer.tilemap.guid = record->guid;
     return Create2DEntity(document, path, at, renderer, placed, parent);

@@ -3,6 +3,7 @@
 #include "core/json_edit.h"
 
 #include <imgui.h>
+#include <imgui_internal.h> // Track and dismiss only popups opened by this tool
 #include <misc/cpp/imgui_stdlib.h>
 
 #include <algorithm>
@@ -168,7 +169,7 @@ bool GradientEditor(const char* id, ColorGradient& g, bool& dragging) {
 
 } // namespace
 
-ParticleEditor::ParticleEditor(ParticleSystemDocument& document) : doc_(document) {}
+ParticleEditor::ParticleEditor(ParticleSystemDocument& document) : doc_(document), seen_load_revision_(document.LastLoadRevision()) {}
 
 void ParticleEditor::SelectEmitter(usize i) {
     emitter_ = static_cast<i64>(i);
@@ -196,7 +197,24 @@ bool ParticleEditor::SaveNow() {
 }
 
 void ParticleEditor::Sync() {
-    // Selections that went away (undo, removal).
+    if (seen_load_revision_ != doc_.LastLoadRevision()) {
+        // A new asset owns these indices and starts its own preview timeline.
+        seen_load_revision_ = doc_.LastLoadRevision();
+        ImGuiContext& ui = *ImGui::GetCurrentContext();
+        for (int i = 0; asset_popup_id_ != 0 && i < ui.OpenPopupStack.Size; ++i) {
+            if (ui.OpenPopupStack[i].PopupId != asset_popup_id_) continue;
+            ImGui::ClosePopupToLevel(i, true);
+            break;
+        }
+        asset_popup_id_ = 0;
+        emitter_ = -1;
+        module_.reset();
+        name_edit_.clear();
+        status_.clear();
+        preview_.Reset(doc_.Get());
+        preview_revision_ = doc_.Revision();
+    }
+    // Drop selections that no longer exist.
     const i64 n = static_cast<i64>(doc_.Get().emitters.size());
     if (emitter_ >= n) emitter_ = n - 1;
     if (module_ && (module_->emitter >= static_cast<usize>(std::max<i64>(n, 0)) || module_->index >= doc_.ModuleCount(module_->emitter, module_->stage))) module_.reset();
@@ -209,6 +227,12 @@ void ParticleEditor::Sync() {
 
 void ParticleEditor::Draw() {
     Sync();
+    ImGuiContext& ui = *ImGui::GetCurrentContext();
+    const int popup_level = ui.BeginPopupStack.Size;
+    const auto popup_at_level = [&]() -> ImGuiID {
+        return ui.OpenPopupStack.Size > popup_level ? ui.OpenPopupStack[popup_level].PopupId : 0;
+    };
+    const ImGuiID popup_before = popup_at_level();
     if (playing_) {
         preview_.Advance(ImGui::GetIO().DeltaTime * std::max(speed, 0.0f));
         if (loop && loop_length > 0.0f && preview_.Time() >= loop_length) preview_.Reset(doc_.Get());
@@ -250,17 +274,28 @@ void ParticleEditor::Draw() {
     }
     ImGui::EndChild();
     HandleKeys();
+    // A popup opened in this draw belongs to these asset controls. An unrelated
+    // workspace popup already present before Draw must not be dismissed.
+    const ImGuiID popup_after = popup_at_level();
+    if (popup_after != popup_before) asset_popup_id_ = popup_after;
+}
+
+void ParticleEditor::RestoreHistory(bool redo) {
+    if (!(redo ? doc_.Redo() : doc_.Undo())) return;
+    // Restored emitter and module indices may now belong to different items.
+    emitter_ = -1;
+    module_.reset();
 }
 
 void ParticleEditor::DrawToolbar() {
     if (ImGui::Button("Save")) SaveNow();
     ImGui::SameLine();
     ImGui::BeginDisabled(!doc_.CanUndo());
-    if (ImGui::Button("Undo")) doc_.Undo();
+    if (ImGui::Button("Undo")) RestoreHistory(false);
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!doc_.CanRedo());
-    if (ImGui::Button("Redo")) doc_.Redo();
+    if (ImGui::Button("Redo")) RestoreHistory(true);
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (ImGui::Button(playing_ ? "Pause" : "Play")) playing_ = !playing_;
@@ -302,9 +337,14 @@ void ParticleEditor::DrawEmitters() {
         doc_.RemoveEmitter(static_cast<usize>(emitter_));
         module_.reset();
     }
-    if (ImGui::ArrowButton("up", ImGuiDir_Up) && emitter_ > 0 && doc_.MoveEmitter(static_cast<usize>(emitter_), static_cast<usize>(emitter_ - 1))) --emitter_;
+    const auto move_selected = [&](i64 next) {
+        if (next < 0 || !doc_.MoveEmitter(static_cast<usize>(emitter_), static_cast<usize>(next))) return;
+        emitter_ = next;
+        if (module_) module_->emitter = static_cast<usize>(next);
+    };
+    if (ImGui::ArrowButton("up", ImGuiDir_Up)) move_selected(emitter_ - 1);
     ImGui::SameLine();
-    if (ImGui::ArrowButton("down", ImGuiDir_Down) && doc_.MoveEmitter(static_cast<usize>(emitter_), static_cast<usize>(emitter_ + 1))) ++emitter_;
+    if (ImGui::ArrowButton("down", ImGuiDir_Down)) move_selected(emitter_ + 1);
     ImGui::EndDisabled();
 }
 
@@ -616,8 +656,8 @@ void ParticleEditor::DrawDiagnostics() {
 void ParticleEditor::HandleKeys() {
     ImGuiIO& io = ImGui::GetIO();
     if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) || io.WantTextInput) return;
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) io.KeyShift ? (void)doc_.Redo() : (void)doc_.Undo();
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) doc_.Redo();
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) RestoreHistory(io.KeyShift);
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) RestoreHistory(true);
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) SaveNow();
     if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Space, false)) playing_ = !playing_;
     if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) && module_) {

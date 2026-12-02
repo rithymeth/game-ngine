@@ -3,6 +3,7 @@
 #include "workspace/editor_workspace.h"
 #if defined(AETHER_HAS_EDITOR_VULKAN)
 #include "host/live_game_view.h"
+#include "gameplay/gameplay_debugger_document.h"
 #include "host/live_viewport_panel.h"
 #include "host/scene_shading.h"
 #endif
@@ -620,24 +621,423 @@ AETHER_TEST(GameView_PlaysTheSessionFromItsOwnCamera) {
     draw();
     AETHER_CHECK(live.Viewport().FrameCount() == frames + 1); // Step: exactly one frame of the game
     document.Play(); // Paused -> Playing again, for Stop
-    document.Stop();
-    draw();
-    AETHER_CHECK(!panel.Running() && !live.Viewport().Loaded() && panel.LastState().note.find("not running") != std::string::npos);
+    document.Stop(); // Game View is hidden and does not observe the Editing frame.
 
-    // The next session shows the document as it is now: the camera moved down to an eye-level look at the floor.
+    // The next session has a different camera, but is paused before the Game View becomes visible.
     const Entity camera_now = document.Guids().Find(document.GetWorld(), camera_guid); // handles do not survive Stop
     AETHER_CHECK(!camera_now.IsNull());
     if (camera_now.IsNull()) return;
     AETHER_CHECK(document.SetPosition(camera_now, Vec3(0.0f, 2.0f, 7.0f), true));
     AETHER_CHECK(document.SetRotation(camera_now, Quaternion::FromAxisAngle(Vec3(1.0f, 0.0f, 0.0f), -0.25f), true));
     document.Play();
+    document.Pause();
     draw();
-    AETHER_CHECK(panel.Running() && panel.LastState().has_picture);
+    AETHER_CHECK(panel.Running() && panel.LastState().paused && panel.LastState().has_picture);
+    AETHER_CHECK(live.Viewport().FrameCount() == 1); // a paused new session still needs its own first picture
     Vec3 game_camera2;
     const bool found2 = live.Viewport().PositionOf(camera_guid, game_camera2);
     const usize differing = DifferingPixels(top_down, live.Viewport().Pixels());
     AETHER_CHECK(found2 && (game_camera2 - Vec3(0.0f, 2.0f, 7.0f)).Length() < 0.5f); // the session runs the document's camera
     AETHER_CHECK(differing > 160u * 90u / 20); // a different game camera, a different picture
+    draw();
+    AETHER_CHECK(live.Viewport().FrameCount() == 1 && panel.LastState().has_picture); // keep this session's paused frame
+
+    document.Stop();
+    draw();
+    AETHER_CHECK(!panel.Running() && !live.Viewport().Loaded() && panel.LastState().note.find("not running") != std::string::npos);
+    AETHER_CHECK(!live.Picture().Valid());
+
+    // Force a real first-frame upload failure without changing the Vulkan device.
+    // There is still an ImageTexture allocation from earlier sessions, but no
+    // current ImGui context to accept the new pixels.
+    AETHER_CHECK(live.Start(document, 160, 90));
+    AETHER_CHECK(!live.Picture().Valid());
+    ImGuiContext* context = ImGui::GetCurrentContext();
+    ImGui::SetCurrentContext(nullptr);
+    const bool failed = !live.Frame(0.0f);
+    ImGui::SetCurrentContext(context);
+    AETHER_CHECK(failed && live.Viewport().FrameCount() == 1 && !live.Picture().Valid());
+    AETHER_CHECK(live.Frame(0.0f) && live.Viewport().FrameCount() == 2 && live.Picture().Valid());
+    AETHER_CHECK(!live.Frame(0.0f) && live.Viewport().FrameCount() == 2 && live.Picture().Valid());
+}
+
+AETHER_TEST(GameView_LivePlayRunsOnStartInThePreviewWorld) {
+    std::unique_ptr<gfx::rhi::IDevice> device = TryDevice();
+    if (!device) {
+        std::printf("    (no Vulkan device: install a driver, or Mesa's lavapipe, to run this)\n");
+        return;
+    }
+    if (!player::Game::HasScripting()) {
+        std::printf("    (no scripting in this build)\n");
+        return;
+    }
+    const stdfs::path project = MakeProject("GameViewOnStart", "blank");
+    const stdfs::path content = project.parent_path() / "Content";
+    stdfs::create_directories(content / "Scripts");
+    const char* script_path = "Scripts/PreviewStart.luau";
+    std::ofstream(content / script_path) << R"(
+local PreviewStart = {}
+function PreviewStart:OnStart()
+    local transform = self.entity:Get("Transform")
+    transform.position = transform.position + vector.create(7, 0, 0)
+end
+return PreviewStart
+)";
+    assets::AssetDatabase database(content);
+    database.Scan();
+    const assets::AssetRecord* script = database.FindByPath(script_path);
+    AETHER_CHECK(script != nullptr);
+    if (!script) return;
+
+    ScenePanel scene(content);
+    if (!scene.OpenScene("Scenes/Main.ascene", true)) { AETHER_CHECK(false); return; }
+    SceneDocument& document = scene.Document();
+    const Entity actor = document.CreateEntity("Start probe");
+    const EntityGuid guid = document.GetWorld().GetComponent<IdComponent>(actor)->guid;
+    ScriptComponent component;
+    component.script.guid = script->guid;
+    document.GetWorld().AddComponent(actor, component);
+    std::string error;
+    if (!document.Save({}, &error)) { AETHER_CHECK(false); return; }
+
+    LiveGameView live(*device, scene, [&] { return project; });
+    for (int session = 0; session < 2; ++session) {
+        document.Play();
+        const bool started = live.Start(document, 128, 72);
+        AETHER_CHECK(started);
+        if (!started) return;
+        Vec3 position;
+        AETHER_CHECK(live.Viewport().PositionOf(guid, position));
+        AETHER_CHECK(std::abs(position.x - 7.0f) < 1e-3f);
+        AETHER_CHECK(live.Viewport().RuntimeErrors().empty());
+
+        // The start callback ran in the preview copy, not in the author's scene.
+        const Entity authored = document.Guids().Find(document.GetWorld(), guid);
+        const Transform* transform = document.GetWorld().GetComponent<Transform>(authored);
+        AETHER_CHECK(transform != nullptr && std::abs(transform->position.x) < 1e-3f);
+        live.Stop();
+        document.Stop();
+    }
+}
+
+AETHER_TEST(GameView_LiveGameplaySourceTracksTheCurrentSession) {
+    std::unique_ptr<gfx::rhi::IDevice> device = TryDevice();
+    if (!device) {
+        std::printf("    (no Vulkan device: install a driver, or Mesa's lavapipe, to run this)\n");
+        return;
+    }
+    const stdfs::path project = MakeProject("GameViewDebugger", "blank");
+    const stdfs::path content = project.parent_path() / "Content";
+    ScenePanel scene(content);
+    if (!scene.OpenScene("Scenes/Main.ascene", true)) { AETHER_CHECK(false); return; }
+    SceneDocument& document = scene.Document();
+    const Entity gap = document.CreateEntity("Authoring slot to remove");
+    const Entity actor = document.CreateEntity("Gameplay probe");
+    AETHER_CHECK(document.DestroyEntity(gap));
+    document.SetSelection({actor});
+    gas::AttributeSet attrs;
+    AETHER_CHECK(attrs.Define("LiveProbeCharge", 42));
+    document.GetWorld().AddComponent(actor, attrs);
+
+    LiveGameView live(*device, scene, [&] { return project; });
+    AETHER_CHECK(live.GameplaySource(document).world == nullptr);
+    document.Play();
+    if (!live.Start(document, 128, 72)) { AETHER_CHECK(false); return; }
+
+    // A second preview can be the process's active system, but it must not receive debugger edits.
+    World unrelated;
+    gas::AttributeSystem unrelated_attributes(unrelated);
+    document.Pause();
+    const auto current = live.GameplaySource(document);
+    AETHER_CHECK(current.world != nullptr && current.world != &document.GetWorld());
+    AETHER_CHECK(current.attributes != nullptr && current.attributes != &unrelated_attributes &&
+                 current.effects != nullptr && current.abilities != nullptr && current.effect_library != nullptr &&
+                 current.ability_library != nullptr);
+    AETHER_CHECK(current.world_generation != 0 && live.GameplaySource(document).world_generation == current.world_generation);
+    if (!current.world || !current.attributes) return;
+    GameplayDebuggerDocument debugger;
+    debugger.SetWorld(current.world);
+    debugger.SetSystems(current.attributes, current.effects, current.abilities);
+    debugger.Rebuild();
+    AETHER_CHECK(debugger.Entities().size() == 1);
+    if (debugger.Entities().size() != 1) return;
+    const Entity running_actor = debugger.Entities().front().entity;
+    AETHER_CHECK(running_actor != actor); // authoring has a gap; the serialized preview does not
+    AETHER_CHECK(current.selected == running_actor);
+    document.SetSelection({actor, document.Entities().front()});
+    AETHER_CHECK(live.GameplaySource(document).selected.IsNull()); // pick one entity at a time
+    AETHER_CHECK(current.attributes->GetBase(running_actor, "LiveProbeCharge") == 42);
+    debugger.SetBase(running_actor, "LiveProbeCharge", 17);
+    AETHER_CHECK(current.attributes->GetBase(running_actor, "LiveProbeCharge") == 17);
+    AETHER_CHECK(!current.attributes->Events().empty() && current.attributes->Events().back().new_value == 17);
+    AETHER_CHECK(document.GetWorld().GetComponent<gas::AttributeSet>(actor)->Get("LiveProbeCharge") == 42);
+    debugger.SetWorld(nullptr);
+    debugger.SetSystems(nullptr, nullptr, nullptr);
+
+    // Replace the scene within the same play session; the debugger must get a
+    // new interaction identity without needing the Game View to restart.
+    const auto play_session_id = document.PlaySessionId();
+    const auto scene_bytes = SaveSceneToMemory(document.GetWorld());
+    if (!live.Viewport().SetScene(scene_bytes)) { AETHER_CHECK(false); return; }
+    live.Viewport().BeginPlay(); // the new scene lifecycle, within the same editor session
+    const auto replaced = live.GameplaySource(document);
+    AETHER_CHECK(document.PlaySessionId() == play_session_id && replaced.world != nullptr);
+    AETHER_CHECK(replaced.world_generation != 0 && replaced.world_generation != current.world_generation);
+    AETHER_CHECK(live.GameplaySource(document).world_generation == replaced.world_generation);
+
+    document.Stop();
+    AETHER_CHECK(live.GameplaySource(document).world == nullptr); // before hidden Game View has serviced teardown
+    document.Play();
+    AETHER_CHECK(live.GameplaySource(document).world == nullptr); // never attach to the prior preview
+    live.Stop();
+    AETHER_CHECK(live.GameplaySource(document).world == nullptr);
+    document.Stop();
+}
+
+AETHER_TEST(PreviewPause_SceneViewTicksIndependentlyOfPictureThrottle) {
+    auto device = TryDevice();
+    if (!device || !player::Game::HasScripting()) {
+        std::printf("    (requires Vulkan and Luau)\n");
+        return;
+    }
+    Context imgui;
+    const auto project = MakeProject("SceneViewThrottleClock", "blank");
+    const auto content = project.parent_path() / "Content";
+    const char* script_path = "Scripts/IntegrateTime.luau";
+    stdfs::create_directories(content / "Scripts");
+    std::ofstream(content / script_path) << R"(
+local Clock = {}
+function Clock:OnUpdate(dt)
+    local transform = self.entity:Get("Transform")
+    transform.position = transform.position + vector.create(dt, 0, 0)
+end
+return Clock
+)";
+    assets::AssetDatabase database(content);
+    database.Scan();
+    const auto* script = database.FindByPath(script_path);
+    if (!script) { AETHER_CHECK(false); return; }
+    ScenePanel scene(content);
+    if (!scene.OpenScene("Scenes/Main.ascene", true)) { AETHER_CHECK(false); return; }
+    auto& document = scene.Document();
+    const Entity actor = document.CreateEntity("Simulation clock");
+    const EntityGuid guid = document.GetWorld().GetComponent<IdComponent>(actor)->guid;
+    ScriptComponent component;
+    component.script.guid = script->guid;
+    document.GetWorld().AddComponent(actor, component);
+    if (!document.Save()) { AETHER_CHECK(false); return; }
+
+    LiveSceneShading shading(*device, scene, [&] { return project; });
+    SceneViewCamera camera;
+    constexpr f32 dt = 1.0f / 60.0f;
+    const auto draw = [&] { return shading.Advance(document, camera, 96, 64, SceneViewMode::Lit, dt); };
+    const auto position_is = [&](f32 expected) {
+        Vec3 position;
+        return shading.Viewport().PositionOf(guid, position) && std::abs(position.x - expected) < 1e-3f;
+    };
+    document.Play();
+    for (int frame = 0; frame < 120; ++frame) {
+        if (!draw()) { AETHER_CHECK(false); return; }
+    }
+    AETHER_CHECK(shading.Viewport().FrameCount() == 60);
+    AETHER_CHECK(position_is(2.0f)); // 120 simulation ticks at 60 Hz, but only 60 pictures
+
+    document.Pause();
+    AETHER_CHECK(draw() && position_is(2.0f));
+    const u64 paused_picture = shading.Viewport().FrameCount();
+    document.Step();
+    AETHER_CHECK(draw() && shading.Viewport().FrameCount() == paused_picture); // picture deferred
+    AETHER_CHECK(position_is(2.0f + dt)); // Step is not deferred
+    AETHER_CHECK(draw() && shading.Viewport().FrameCount() == paused_picture + 1);
+    AETHER_CHECK(position_is(2.0f + dt)); // a new picture, but no second Step
+    document.Stop();
+}
+
+AETHER_TEST(PreviewPause_RedrawsWithoutRunningUpdateAndStepsOnce) {
+    std::unique_ptr<gfx::rhi::IDevice> device = TryDevice();
+    if (!device) {
+        std::printf("    (no Vulkan device: install a driver, or Mesa's lavapipe, to run this)\n");
+        return;
+    }
+    if (!player::Game::HasScripting()) {
+        std::printf("    (no scripting in this build)\n");
+        return;
+    }
+    Context imgui;
+    const stdfs::path project = MakeProject("PausePreviewUpdates", "blank");
+    const stdfs::path content = project.parent_path() / "Content";
+    stdfs::create_directories(content / "Scripts");
+    const char* script_path = "Scripts/CountUpdates.luau";
+    std::ofstream(content / script_path) << R"(
+local CountUpdates = {}
+function CountUpdates:OnUpdate(_dt)
+    local transform = self.entity:Get("Transform")
+    transform.position = transform.position + vector.create(1, 0, 0)
+end
+return CountUpdates
+)";
+    assets::AssetDatabase database(content);
+    database.Scan();
+    const assets::AssetRecord* script = database.FindByPath(script_path);
+    AETHER_CHECK(script != nullptr);
+    if (!script) return;
+
+    ScenePanel scene(content);
+    if (!scene.OpenScene("Scenes/Main.ascene", true)) { AETHER_CHECK(false); return; }
+    SceneDocument& document = scene.Document();
+    const Entity actor = document.CreateEntity("Update counter");
+    const EntityGuid guid = document.GetWorld().GetComponent<IdComponent>(actor)->guid;
+    ScriptComponent component;
+    component.script.guid = script->guid;
+    document.GetWorld().AddComponent(actor, component);
+    std::string error;
+    if (!document.Save({}, &error)) { AETHER_CHECK(false); return; }
+
+    const auto position_is = [&](const LiveViewport& viewport, f32 expected) {
+        Vec3 position;
+        return viewport.PositionOf(guid, position) && std::abs(position.x - expected) < 1e-3f;
+    };
+    constexpr f32 dt = 0.1f;
+    {
+        LiveSceneShading shading(*device, scene, [&] { return project; });
+        shading.reload_interval = 0.0f;
+        SceneViewCamera camera;
+        const auto draw = [&] { return shading.Advance(document, camera, 128, 72, SceneViewMode::Lit, dt); };
+        AETHER_CHECK(draw() && position_is(shading.Viewport(), 0));
+        AETHER_CHECK(shading.Viewport().ScriptInstanceCount() == 1);
+        const u64 frame = shading.Viewport().FrameCount();
+        camera.yaw += 0.2f;
+        AETHER_CHECK(draw() && shading.Viewport().FrameCount() == frame + 1);
+        AETHER_CHECK(position_is(shading.Viewport(), 0));
+
+        AETHER_CHECK(document.SetPosition(actor, Vec3(4.0f, 0.0f, 0.0f), true));
+        AETHER_CHECK(draw() && position_is(shading.Viewport(), 4));
+        AETHER_CHECK(document.SetPosition(actor, Vec3(0.0f, 0.0f, 0.0f), true));
+        shading.Stop();
+    }
+    {
+        LiveSceneShading shading(*device, scene, [&] { return project; });
+        SceneViewCamera camera;
+        const auto draw = [&] { return shading.Advance(document, camera, 128, 72, SceneViewMode::Lit, dt); };
+        document.Play();
+        AETHER_CHECK(draw() && position_is(shading.Viewport(), 1));
+        const u64 frame = shading.Viewport().FrameCount();
+        document.Pause();
+        camera.yaw += 0.2f;
+        AETHER_CHECK(draw() && draw());
+        AETHER_CHECK(shading.Viewport().FrameCount() == frame + 2);
+        AETHER_CHECK(position_is(shading.Viewport(), 1)); // paused Scene View still redraws
+        document.Step();
+        AETHER_CHECK(draw() && position_is(shading.Viewport(), 2));
+        AETHER_CHECK(draw() && position_is(shading.Viewport(), 2));
+        shading.Stop();
+        document.Stop();
+    }
+    {
+        LiveGameView live(*device, scene, [&] { return project; });
+        document.Play();
+        document.Pause(); // first draw of a brand-new preview while paused
+        if (!live.Start(document, 128, 72)) { AETHER_CHECK(false); return; }
+        AETHER_CHECK(live.Frame(document.PlayDelta(dt)) && live.Picture().Valid());
+        AETHER_CHECK(position_is(live.Viewport(), 0));
+        document.Step();
+        AETHER_CHECK(live.Frame(document.PlayDelta(dt)) && position_is(live.Viewport(), 1));
+        AETHER_CHECK(!live.Frame(document.PlayDelta(dt)) && position_is(live.Viewport(), 1));
+        live.Stop();
+        document.Stop();
+    }
+    // Both real preview copies must receive the same Step, even if the host draws them in opposite orders.
+    for (const bool game_first : {false, true}) {
+        LiveSceneShading shading(*device, scene, [&] { return project; });
+        LiveGameView live(*device, scene, [&] { return project; });
+        GameViewPanel panel;
+        panel.surface = &live;
+        panel.width = 128;
+        panel.height = 72;
+        SceneViewCamera camera;
+        const auto draw_game = [&] {
+            imgui.Frame();
+            ImGui::Begin("game");
+            panel.Draw(document, dt);
+            ImGui::End();
+        };
+        const auto draw_scene = [&] { return shading.Advance(document, camera, 128, 72, SceneViewMode::Lit, dt); };
+        const auto draw_both = [&] {
+            if (game_first) draw_game();
+            AETHER_CHECK(draw_scene());
+            if (!game_first) draw_game();
+        };
+        document.Play();
+        draw_both();
+        AETHER_CHECK(position_is(live.Viewport(), 1));
+        AETHER_CHECK(position_is(shading.Viewport(), 1));
+        document.Pause();
+        document.Step();
+        draw_both();
+        AETHER_CHECK(position_is(live.Viewport(), 2));
+        AETHER_CHECK(position_is(shading.Viewport(), 2));
+        draw_both();
+        AETHER_CHECK(position_is(live.Viewport(), 2));
+        AETHER_CHECK(position_is(shading.Viewport(), 2));
+        document.Stop();
+        panel.SyncSession(document);
+        shading.Stop();
+    }
+    {
+        LiveViewportPanel panel(*device, scene, [&] { return project; });
+        panel.width = 128;
+        panel.height = 72;
+        AETHER_CHECK(panel.Start());
+        AETHER_CHECK(!panel.run_game);
+        AETHER_CHECK(panel.Advance(dt));
+        AETHER_CHECK(panel.Viewport().ScriptInstanceCount() == 1); // script lifecycle stays available for authoring
+        AETHER_CHECK(position_is(panel.Viewport(), 0));
+        AETHER_CHECK(panel.Advance(dt) && position_is(panel.Viewport(), 0));
+        panel.run_game = true;
+        AETHER_CHECK(panel.Advance(dt) && position_is(panel.Viewport(), 1));
+        panel.run_game = false;
+        AETHER_CHECK(panel.Advance(dt) && position_is(panel.Viewport(), 1));
+        panel.Stop();
+    }
+    {
+        LiveGameView live(*device, scene, [&] { return project; });
+        GameViewPanel panel;
+        panel.surface = &live;
+        panel.width = 128;
+        panel.height = 72;
+        const auto draw = [&] {
+            imgui.Frame();
+            ImGui::Begin("game");
+            panel.Draw(document, dt);
+            ImGui::End();
+        };
+        document.Play();
+        draw();
+        panel.EndHostFrame(document, dt);
+        AETHER_CHECK(panel.Running() && position_is(live.Viewport(), 1));
+        const u64 initial_pictures = live.Viewport().FrameCount();
+        panel.EndHostFrame(document, dt); // another tool is visible, so skip Draw
+        AETHER_CHECK(position_is(live.Viewport(), 2));
+        AETHER_CHECK(live.Viewport().FrameCount() == initial_pictures);
+
+        document.Pause();
+        panel.EndHostFrame(document, dt);
+        AETHER_CHECK(position_is(live.Viewport(), 2));
+        document.Step();
+        panel.EndHostFrame(document, dt);
+        AETHER_CHECK(position_is(live.Viewport(), 3));
+        panel.EndHostFrame(document, dt);
+        AETHER_CHECK(position_is(live.Viewport(), 3));
+        AETHER_CHECK(live.Viewport().FrameCount() == initial_pictures);
+
+        draw(); // paused on return, so refresh the picture without another tick
+        panel.EndHostFrame(document, dt);
+        AETHER_CHECK(live.Viewport().FrameCount() == initial_pictures + 1 && panel.LastState().has_picture);
+        AETHER_CHECK(position_is(live.Viewport(), 3));
+        document.Stop();
+        panel.EndHostFrame(document, dt);
+        AETHER_CHECK(!live.Viewport().Loaded());
+    }
 }
 
 #if defined(AETHER_HAS_EDITOR_VULKAN)

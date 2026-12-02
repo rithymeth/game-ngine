@@ -1514,3 +1514,21 @@ The editor's pick (`PickEntity`) now refines a bounding-box hit with a ray again
 The cost is linear in the triangles (about 6 ns each), so the 300,000-triangle cap (`ModelBoundsCache::kMaxPickTriangles`) is about 2 ms for one pick over such a model, which is the most it can cost and only when the mouse is on it. No caching of the hover pick was built: nothing here needs it. A model with more than the cap is picked by its box. Not measured: several large models stacked under the mouse (each is tested, nearest first-ish), a real display's frame budget, and a faster test (a bounding-volume tree over a big model's triangles) if the cap ever has to rise.
 
 Measured at the cap (2026-11-14, RelWithDebInfo, the test `ModelBounds_PickingAtTheTriangleCapStaysLinear`, ten picks through a 297,192-triangle grid): 1.3 ms a pick on an idle machine and 2.1 ms with the suite running four jobs, so about the 2 ms the linear fit predicts; the grid's ray reaches every triangle and the loop's memory access is contiguous. The test holds a 250 ms budget per pick (2,500 ms under a sanitizer) — 200 times the measured cost, so it passes with plenty of room on a busy runner and fails only if the triangle test stops being linear, which at this size would take minutes. A model of 300,288 triangles, just over the cap, is picked by its box and costs a fraction of a millisecond, which the same test checks by putting a hole in the mesh and finding the ray still hits.
+
+## Do rigid meshes need CPU skinning data? (2026-11-30)
+
+No. The player retains its CPU bind pose and animated vertex buffers only for skinned primitives. In a Linux software Vulkan run, a rigid
+81,920-triangle split-vertex sphere (245,760 vertices at 48 bytes each) went from retaining two 11.25 MiB renderer-side pose buffers to none.
+That removes 22.5 MiB of CPU backing storage for that loaded primitive, not its source geometry or GPU buffers. Before-and-after readbacks were
+byte-identical for ordinary and virtual-geometry rendering, and for two instances of one skinned rig showing different poses.
+
+## Copying GLB binary data in the player (2026-11-30)
+
+The synchronous in-memory glTF parser now reads the GLB BIN chunk directly from the input rather than making its own temporary copy.
+On the packaged 81,920-triangle sphere this removed a 12,779,520-byte allocation (12.2 MiB) while parsing. All four software Vulkan
+captures (ordinary, full-detail baked, coarse baked and coarse rebuilt) matched the previous build byte for byte. The parsed scene still
+owns its decoded geometry and animation data.
+
+The renderer now borrows the same input bytes for embedded textures and discards alignment padding before decoding, removing its own
+separate 12,779,520-byte temporary copy on the same fixture. All four captures again matched byte for byte. A separate packaged normal-map
+test checks that the valid embedded image matches an external PNG and that an image view extending into alignment padding falls back.

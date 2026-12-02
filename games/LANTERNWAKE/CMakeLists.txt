@@ -10,17 +10,38 @@ endif()
 
 get_filename_component(LANTERNWAKE_ENGINE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(LANTERNWAKE_DEPS_DIR "${LANTERNWAKE_ENGINE_ROOT}/build/deps" CACHE PATH "Official SDL2/stb checkout directory")
+option(LANTERNWAKE_BUILD_APP "Build the playable SDL application" ON)
 option(LANTERNWAKE_SINGLE_FILE "Embed the browser runtime and game assets in one HTML file" ON)
 
 if(TARGET Aether::Engine)
     set(LANTERNWAKE_ENGINE_TARGET Aether::Engine)
+else()
+    add_library(lanternwake_aether STATIC "${LANTERNWAKE_ENGINE_ROOT}/engine/src/ecs/archetype.cpp")
+    target_include_directories(lanternwake_aether PUBLIC "${LANTERNWAKE_ENGINE_ROOT}/engine/include")
+    target_compile_features(lanternwake_aether PUBLIC cxx_std_20)
+    set(LANTERNWAKE_ENGINE_TARGET lanternwake_aether)
+endif()
+
+# Keep the simulation tests in their own binary. No renderer or SDL dependency.
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_tests.cpp")
+    add_executable(lanternwake_tests tests/game_tests.cpp src/game.cpp)
+    target_compile_features(lanternwake_tests PRIVATE cxx_std_20)
+    target_include_directories(lanternwake_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(lanternwake_tests PRIVATE ${LANTERNWAKE_ENGINE_TARGET})
+    add_test(NAME lanternwake_gameplay COMMAND lanternwake_tests)
+endif()
+
+if(NOT LANTERNWAKE_BUILD_APP)
+    return()
+endif()
+
+if(TARGET Aether::Engine)
     set(LANTERNWAKE_PRESENTATION_TARGETS Aether::UI Aether::Audio)
 else()
     if(NOT EXISTS "${LANTERNWAKE_DEPS_DIR}/stb/stb_image.h")
         message(FATAL_ERROR "stb headers are missing. Run games/LANTERNWAKE/tools/bootstrap_deps.sh first.")
     endif()
-    add_library(lanternwake_aether STATIC
-        "${LANTERNWAKE_ENGINE_ROOT}/engine/src/ecs/archetype.cpp"
+    target_sources(lanternwake_aether PRIVATE
         "${LANTERNWAKE_ENGINE_ROOT}/engine/src/assets/image.cpp"
         "${LANTERNWAKE_ENGINE_ROOT}/engine/src/assets/png_writer.cpp"
         "${LANTERNWAKE_ENGINE_ROOT}/engine/src/assets/stb_image_impl.cpp"
@@ -31,13 +52,10 @@ else()
         "${LANTERNWAKE_ENGINE_ROOT}/ui/src/bidi.cpp"
     )
     target_include_directories(lanternwake_aether PUBLIC
-        "${LANTERNWAKE_ENGINE_ROOT}/engine/include"
         "${LANTERNWAKE_ENGINE_ROOT}/audio/include"
         "${LANTERNWAKE_ENGINE_ROOT}/ui/include"
     )
     target_include_directories(lanternwake_aether PRIVATE "${LANTERNWAKE_DEPS_DIR}/stb")
-    target_compile_features(lanternwake_aether PUBLIC cxx_std_20)
-    set(LANTERNWAKE_ENGINE_TARGET lanternwake_aether)
 endif()
 
 add_executable(lanternwake
@@ -143,13 +161,4 @@ if(MSVC)
     target_compile_options(lanternwake PRIVATE /W4 /permissive-)
 else()
     target_compile_options(lanternwake PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-
-# Keep the simulation tests in their own binary. No renderer or SDL dependency.
-if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_tests.cpp")
-    add_executable(lanternwake_tests tests/game_tests.cpp src/game.cpp)
-    target_compile_features(lanternwake_tests PRIVATE cxx_std_20)
-    target_include_directories(lanternwake_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(lanternwake_tests PRIVATE ${LANTERNWAKE_ENGINE_TARGET})
-    add_test(NAME lanternwake_gameplay COMMAND lanternwake_tests)
 endif()

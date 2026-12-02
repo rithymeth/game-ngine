@@ -3,7 +3,8 @@
 #include "cluster_cull_pass.h"
 #include "view_cull.h"
 
-#include "aether/cook/cluster_hierarchy.h"
+#include "aether/assets/gltf_loader.h"
+#include "aether/cook/mesh_cook.h"
 #include "aether/gfx/rhi/device.h"
 #include "aether/math/math.h"
 
@@ -22,10 +23,11 @@ namespace aether::player {
 // in one frame (entities sharing the model): Pass(device, slot, use) makes them when first asked for.
 class ClusterModel {
 public:
-    // False (with a reason) for a mesh the hierarchy cannot be built on, or a device that makes no index buffer. The hierarchy is built on `positions` and `indices`
-    // (which must hold no vertex that no triangle uses: the simplifier takes the unused ones at the same position for seams and locks the mesh); when `vertex_ids` is
-    // given, vertex i of that mesh is vertex vertex_ids[i] of the buffer the draw will use, and the draw's indices are written in the buffer's numbering.
-    bool Build(gfx::rhi::IDevice& device, std::span<const Vec3> positions, std::span<const u32> indices, std::span<const u32> vertex_ids = {}, std::string* error = nullptr);
+    // The same weld and hierarchy builder used by the package cooker.
+    bool Build(gfx::rhi::IDevice& device, const assets::GltfPrimitive& primitive, std::string* error = nullptr);
+    // Takes a useful baked hierarchy only if its source index and vertex
+    // streams exactly match the primitive whose GPU buffers will use it.
+    bool UseBaked(gfx::rhi::IDevice& device, cook::CookedMeshPrimitive& baked, const assets::GltfPrimitive& source);
     ~ClusterModel();
     ClusterModel() = default;
     ClusterModel(const ClusterModel&) = delete;
@@ -39,10 +41,12 @@ public:
     static constexpr u32 kMaxUsesPerFrame = 8;
 
 private:
+    bool Upload(gfx::rhi::IDevice& device, cook::ClusterHierarchy&& hierarchy, u64 full_triangles, std::string* error);
     gfx::rhi::IDevice* device_ = nullptr;
     cook::ClusterHierarchy hierarchy_;
     gfx::rhi::BufferHandle index_buffer_;
     u64 full_triangles_ = 0;
+    std::shared_ptr<const ClusterCullPass::Resources> cull_resources_; // immutable per primitive
     std::vector<std::vector<std::unique_ptr<ClusterCullPass>>> passes_; // [slot][use]
 };
 

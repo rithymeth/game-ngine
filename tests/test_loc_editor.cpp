@@ -136,6 +136,135 @@ AETHER_TEST(LocEditor_SaveReloadKeepsEverythingIncludingEmptyLanguages) {
     CHECK(!again.Open(file.parent_path() / "missing.astrings") && !again.Errors().empty());
 }
 
+AETHER_TEST(LocEditor_FailedOpenAndReloadPreserveTheCurrentTable) {
+    const stdfs::path file = MakeTable(Dir("failed_open"));
+    const stdfs::path missing = file.parent_path() / "missing.astrings";
+    LocalizationDocument doc;
+    CHECK(!doc.Open(missing) && !doc.IsOpen() && !doc.Errors().empty());
+    CHECK(doc.Open(file));
+    CHECK(doc.SetCell("de", "quit", "Beenden"));
+    const u64 revision = doc.Revision();
+    const auto preserves_edits = [&] {
+        const std::string* text = doc.Table().Find("de", "quit");
+        CHECK(doc.File() == file && doc.IsOpen() && doc.Dirty() && doc.Revision() == revision);
+        CHECK(doc.SourceLanguage() == "en" && text != nullptr && *text == "Beenden");
+        CHECK(!doc.Errors().empty());
+    };
+
+    CHECK(!doc.Open(missing));
+    preserves_edits();
+    Write(file, "wrong-header,en\r\nplay,Play\r\n");
+    CHECK(!doc.Reload());
+    preserves_edits();
+
+    CHECK(doc.Save());
+    CHECK(doc.Reload() && !doc.Dirty() && doc.Errors().empty());
+    const std::string* saved = doc.Table().Find("de", "quit");
+    CHECK(saved != nullptr && *saved == "Beenden");
+    CHECK(!stdfs::exists(missing));
+}
+
+AETHER_TEST(LocEditor_GatherDoesNotUseThePreviousTablesFallbackLanguage) {
+    const stdfs::path root = Dir("source_language_switch");
+    const stdfs::path content = root / "Content";
+    const stdfs::path french_only = root / "single.astrings";
+    const stdfs::path german_only = root / "german.astrings";
+    const stdfs::path bilingual = content / "Localization/strings.astrings";
+    Write(french_only, "key,fr\nmenu.play,Jouer\n");
+    Write(german_only, "key,de\nmenu.play,Spielen\n");
+    Write(bilingual, "key,en,fr\nmenu.play,Play,Jouer\n");
+    Write(content / "UI/menu.aui", R"({"root":{"type":"Text","text":"Start","text_key":"menu.play"}})");
+
+    LocalizationDocument doc;
+    CHECK(doc.Open(french_only) && doc.SourceLanguage() == "fr");
+    CHECK(doc.Open(bilingual) && doc.SourceLanguage() == "en");
+    CHECK(doc.Gather(content, false));
+
+    LocalizationDocument saved;
+    CHECK(saved.Open(bilingual));
+    const std::string* english = saved.Table().Find("en", "menu.play");
+    const std::string* french = saved.Table().Find("fr", "menu.play");
+    CHECK(english != nullptr && *english == "Start");
+    CHECK(french != nullptr && *french == "Jouer");
+
+    // Deliberately choosing an inferred source makes it the preference even
+    // though that choice does not change the currently displayed language.
+    CHECK(doc.Open(french_only) && doc.SourceLanguage() == "fr");
+    doc.SetSourceLanguage("FR");
+    CHECK(!doc.Open(root / "missing.astrings") && doc.SourceLanguage() == "fr");
+    CHECK(doc.Open(german_only) && doc.SourceLanguage() == "de");
+    CHECK(doc.Open(bilingual) && doc.SourceLanguage() == "fr");
+}
+
+AETHER_TEST(LocEditor_MalformedPoDoesNotApplyEarlierEntries) {
+    LocalizationDocument doc;
+    CHECK(doc.Open(MakeTable(Dir("failed_po"))));
+    const u64 revision = doc.Revision();
+    const std::string before = doc.Table().ExportCsv();
+    const std::string patch = "msgctxt \"quit\"\nmsgid \"Quit\"\nmsgstr \"Beenden\"\n";
+
+    CHECK(!doc.ImportPo("de", patch + "msgctxt not-quoted\n"));
+    CHECK(doc.Table().ExportCsv() == before && !doc.Dirty() && doc.Revision() == revision);
+    CHECK(!doc.Errors().empty() && doc.Errors().back().find("line 4") != std::string::npos);
+
+    CHECK(doc.SetCell("de", "quit", "Eigene Fassung"));
+    const u64 edited_revision = doc.Revision();
+    CHECK(!doc.ImportPo("de", patch + "msgctxt not-quoted\n"));
+    const std::string* existing = doc.Table().Find("de", "quit");
+    CHECK(existing != nullptr && *existing == "Eigene Fassung");
+    CHECK(doc.Dirty() && doc.Revision() == edited_revision);
+    const std::string edited = doc.Table().ExportCsv();
+    CHECK(!doc.ImportPo("de", patch + "\nmsgctxt \"play\"\nmsgstr \"Starten\"\n"));
+    CHECK(doc.Table().ExportCsv() == edited && doc.Dirty() && doc.Revision() == edited_revision);
+    CHECK(!doc.Errors().empty() && doc.Errors().back().find("msgid") != std::string::npos);
+
+    CHECK(doc.ImportPo("de", patch) && doc.Revision() != edited_revision);
+    const std::string* imported = doc.Table().Find("de", "quit");
+    CHECK(imported != nullptr && *imported == "Beenden");
+}
+
+AETHER_TEST(LocEditor_PoImportOnlyDirtiesTheTableWhenTranslationsChange) {
+    LocalizationDocument doc;
+    CHECK(doc.Open(MakeTable(Dir("unchanged_po"))));
+    CHECK(doc.SetCell("de", "quit", "Beenden") && doc.Save());
+    const u64 saved_revision = doc.Revision();
+    const std::string same = "msgctxt \"quit\"\nmsgid \"Quit\"\nmsgstr \"Beenden\"\n";
+    const std::string draft = "#, fuzzy\nmsgctxt \"quit\"\nmsgid \"Quit\"\nmsgstr \"Entwurf\"\n";
+    CHECK(doc.ImportPo("de", same) && !doc.Dirty() && doc.Revision() == saved_revision);
+    CHECK(doc.ImportPo("de", draft) && !doc.Dirty() && doc.Revision() == saved_revision);
+    CHECK(!doc.Errors().empty() && doc.Errors().back().find("fuzzy") != std::string::npos);
+    const std::string changed = "msgctxt \"quit\"\nmsgid \"Quit\"\nmsgstr \"Schließen\"\n";
+    CHECK(doc.ImportPo("de", changed) && doc.Dirty() && doc.Revision() != saved_revision);
+    const u64 dirty_revision = doc.Revision();
+    CHECK(doc.ImportPo("de", changed) && doc.Dirty() && doc.Revision() == dirty_revision);
+}
+
+AETHER_TEST(LocEditor_GatherReportBelongsToTheCurrentTableAndAttempt) {
+    const stdfs::path root = Dir("gather_report");
+    const stdfs::path first = MakeTable(root);
+    const stdfs::path second = root / "alternate.astrings";
+    const stdfs::path content = root / "Content";
+    Write(second, "key,en\nother,Other\n");
+    Write(content / "UI/menu.aui", R"({"root":{"type":"Text","text":"Settings","text_key":"menu.settings"}})");
+
+    LocalizationDocument doc;
+    CHECK(doc.Open(first));
+    const auto has_report = [&] {
+        return doc.LastGather().ok && doc.LastGather().merge.added == 1 && doc.LastGather().gathered.entries.size() == 1;
+    };
+    CHECK(doc.Gather(content, true) && has_report());
+    CHECK(!doc.Open(root / "missing.astrings") && doc.File() == first && has_report());
+
+    CHECK(doc.Open(second) && doc.Table().HasKey("other"));
+    CHECK(!doc.LastGather().ok && doc.LastGather().gathered.entries.empty() && doc.LastGather().messages.empty());
+    CHECK(doc.Gather(content, true) && has_report());
+    CHECK(doc.AddKey("pending") && !doc.Gather(content, false));
+    CHECK(!doc.LastGather().ok && doc.LastGather().gathered.entries.empty() && doc.Dirty());
+
+    CHECK(doc.Save());
+    CHECK(doc.Gather(content, false) && doc.Table().HasKey("menu.settings") && has_report());
+}
+
 AETHER_TEST(LocEditor_PoRoundTripAndGather) {
     const stdfs::path root = Dir("po_gather");
     const stdfs::path file = MakeTable(root);
@@ -158,6 +287,48 @@ AETHER_TEST(LocEditor_PoRoundTripAndGather) {
     CHECK(doc.Gather(root / "Content", false) && doc.Table().HasKey("menu.settings") && !doc.Dirty());
     CHECK(Slurp(file).find("menu.settings,,Settings,") != std::string::npos);
     CHECK(Slurp(file).find("quit,Beenden,Quit,Quitter") != std::string::npos);
+}
+
+AETHER_TEST(LocEditor_PanelClearsASelectionMissingFromTheOpenTable) {
+    HeadlessImGui ui;
+    const stdfs::path root = Dir("panel_language_switch");
+    const stdfs::path first = MakeTable(root);
+    const stdfs::path second = root / "alternate.astrings";
+    const stdfs::path po_dir = root / "po";
+    Write(second, "key,en,fr\nother,Other,Autre\n");
+
+    LocalizationDocument doc;
+    LocalizationPanel panel(doc);
+    panel.SetPoDirectory(po_dir);
+    const auto draw = [&] { ui.Frame([&] { panel.Draw(); }); };
+    CHECK(doc.Open(first));
+    panel.SelectLanguage("de");
+    draw();
+    CHECK(panel.SelectedLanguage() == "de");
+
+    CHECK(!doc.Open(root / "missing.astrings"));
+    draw();
+    CHECK(panel.SelectedLanguage() == "de");
+    CHECK(doc.Reload());
+    draw();
+    CHECK(panel.SelectedLanguage() == "de");
+
+    CHECK(doc.Open(second));
+    CHECK(!panel.ExportSelectedPo() && !stdfs::exists(po_dir / "de.po"));
+    draw();
+    CHECK(panel.SelectedLanguage().empty() && !doc.Dirty());
+
+    panel.SelectLanguage("fr");
+    CHECK(doc.Open(first));
+    draw();
+    CHECK(panel.SelectedLanguage() == "fr"); // a language shared by both tables stays selected
+    CHECK(doc.Open(second));
+    panel.SelectLanguage("de");
+    draw();
+    CHECK(panel.SelectedLanguage().empty()); // validate even when opening was not the last operation
+    doc.Close();
+    draw();
+    CHECK(panel.SelectedLanguage().empty());
 }
 
 AETHER_TEST(LocEditor_PanelDrawsAndPreviewsPseudoText) {

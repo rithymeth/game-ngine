@@ -120,6 +120,7 @@ ActionPhase InputSystem::EvaluateBinding(const InputBinding& binding, BindingSta
 
     bool all_triggered = !binding.triggers.empty();
     bool any_active = false;
+    bool ready_one_shot_hold = false;
     for (const InputTrigger& trigger : binding.triggers) {
         ActionPhase result = ActionPhase::None;
         switch (trigger.type) {
@@ -141,7 +142,7 @@ ActionPhase InputSystem::EvaluateBinding(const InputBinding& binding, BindingSta
                 result = ActionPhase::None; // fired once: completes while still held
             } else {
                 result = ActionPhase::Triggered;
-                state.hold_fired = true;
+                ready_one_shot_hold = ready_one_shot_hold || trigger.one_shot;
             }
             break;
         case TriggerType::Tap:
@@ -175,6 +176,11 @@ ActionPhase InputSystem::EvaluateBinding(const InputBinding& binding, BindingSta
     }
     if (!actuated_now) {
         state.hold_fired = false;
+    }
+    // Consume the one-shot only when the binding fires, not while another
+    // trigger (such as a chord) is still preventing it from firing.
+    if (all_triggered && ready_one_shot_hold) {
+        state.hold_fired = true;
     }
     state.actuated = actuated_now;
     if (binding.triggers.empty()) {

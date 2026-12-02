@@ -8,8 +8,17 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <map>
+#include <type_traits>
+
+#if defined(__linux__)
+#include <signal.h>
+#include <sys/resource.h>
+#endif
 
 using namespace aether;
 using namespace aether::editor;
@@ -213,6 +222,62 @@ AETHER_TEST(AnimEditors_ViewsAndGraphEdits) {
     AETHER_CHECK(doc.Get().machines[0].states.size() == 1 && doc.Get().machines[0].states[0].x == 5.0f && doc.Get().machines[0].transitions.empty());
 }
 
+#if defined(__linux__)
+AETHER_TEST(AnimEditors_FailedWritesPreserveGraphAndBlendSpaceFiles) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "aether_anim_asset_write_failure";
+    fs::create_directories(dir);
+    const auto bytes = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto check = [&](auto& document, const char* extension, const auto& edit, const auto& serialize) {
+        const auto original = dir / (std::string("Original") + extension);
+        const auto other = dir / (std::string("Other") + extension);
+        AETHER_CHECK(document.SaveAs(other) && document.SaveAs(original));
+        const auto before = bytes(original);
+        const auto other_before = bytes(other);
+        AETHER_CHECK(!before.empty() && !other_before.empty());
+        edit(document);
+        const auto pending = serialize(document.Get());
+        AETHER_CHECK(document.Dirty() && document.CanUndo());
+
+        struct rlimit previous_limit{};
+        struct sigaction previous_signal{}, ignore{};
+        ignore.sa_handler = SIG_IGN;
+        sigemptyset(&ignore.sa_mask);
+        const bool read_limit = getrlimit(RLIMIT_FSIZE, &previous_limit) == 0;
+        AETHER_CHECK(read_limit);
+        if (!read_limit) return;
+        const bool changed_signal = sigaction(SIGXFSZ, &ignore, &previous_signal) == 0;
+        AETHER_CHECK(changed_signal);
+        if (!changed_signal) return;
+        const struct rlimit blocked{0, previous_limit.rlim_max};
+        const bool limited = setrlimit(RLIMIT_FSIZE, &blocked) == 0;
+        std::string save_error, copy_error;
+        const bool saved = limited && document.Save(&save_error);
+        const bool copied = limited && document.SaveAs(other, &copy_error);
+        const bool restored = !limited || setrlimit(RLIMIT_FSIZE, &previous_limit) == 0;
+        const bool signal_restored = sigaction(SIGXFSZ, &previous_signal, nullptr) == 0;
+        AETHER_CHECK(limited && restored && signal_restored);
+        AETHER_CHECK(!saved && !save_error.empty() && !copied && !copy_error.empty());
+        AETHER_CHECK(bytes(original) == before && bytes(other) == other_before);
+        AETHER_CHECK(document.Path() == original && document.Dirty() && document.CanUndo());
+        AETHER_CHECK(serialize(document.Get()) == pending);
+        AETHER_CHECK(document.Save() && !document.Dirty());
+        std::remove_reference_t<decltype(document)> reloaded;
+        AETHER_CHECK(reloaded.Load(original) && serialize(reloaded.Get()) == pending && bytes(other) == other_before);
+    };
+    Built graph;
+    check(graph.doc, ".aanim", [](auto& doc) { doc.AddVariable(VarType::Bool); }, AnimGraphToJson);
+    BlendSpaceDocument space;
+    space.AddSample("Idle", 0, 0);
+    check(space, ".ablend", [](auto& doc) { doc.AddSample("Walk", 1, 0); }, BlendSpaceToJson);
+    AETHER_CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator{}) == 4);
+    fs::remove_all(dir);
+}
+#endif
+
 AETHER_TEST(AnimEditors_BlendSpaceEditing) {
     BlendSpace space;
     space.dimensions = 2;
@@ -246,6 +311,225 @@ AETHER_TEST(AnimEditors_BlendSpaceEditing) {
     editor.preview_x = 0;
     editor.preview_y = 1;
     AETHER_CHECK(editor.PreviewWeights().size() == 2);
+}
+
+AETHER_TEST(AnimEditors_BlendSpaceUnchangedSnappedMoveLeavesHistoryAlone) {
+    BlendSpace space;
+    space.dimensions = 2;
+    space.x = {"Right", -1, 1};
+    space.y = {"Forward", 0, 2};
+    BlendSpaceDocument doc(space);
+    const usize sample = doc.AddSample("Stand", 1.0f, 1.0f);
+    doc.MarkSaved();
+    for (int i = 0; i < 3; ++i) {
+        AETHER_CHECK(doc.MoveSample(sample, 1.2f, 1.1f, 4, "drag"));
+    }
+    AETHER_CHECK(!doc.Dirty() && !doc.CanUndo());
+    AETHER_CHECK(doc.Get().samples[sample].x == 1.0f && doc.Get().samples[sample].y == 1.0f);
+
+    AETHER_CHECK(doc.MoveSample(sample, 0.4f, 1.0f, 4, "drag") && doc.Dirty());
+    AETHER_CHECK(doc.Get().samples[sample].x == 0.5f);
+    AETHER_CHECK(doc.Undo() && doc.Get().samples[sample].x == 1.0f && doc.CanRedo());
+    AETHER_CHECK(doc.MoveSample(sample, 0.9f, 1.1f, 4, "drag") && doc.CanRedo());
+    AETHER_CHECK(doc.Redo() && doc.Get().samples[sample].x == 0.5f);
+}
+
+AETHER_TEST(AnimEditors_BlendSpaceRejectsMovesUntilInvalidAxesAreRepaired) {
+    BlendSpace space;
+    space.dimensions = 2;
+    space.samples = {{"Walk", 0.5f, 0.5f}};
+    const auto refuses_move = [&](BlendAxis x, BlendAxis y) {
+        auto invalid = space;
+        invalid.x = std::move(x);
+        invalid.y = std::move(y);
+        BlendSpaceDocument doc(invalid);
+        AETHER_CHECK(!doc.MoveSample(0, 0.75f, 0.75f, 4));
+        AETHER_CHECK(!doc.Dirty() && !doc.CanUndo());
+        AETHER_CHECK(doc.Get().samples[0].x == 0.5f && doc.Get().samples[0].y == 0.5f);
+        doc.Edit("Repair range", [](BlendSpace& edited) {
+            edited.x = {"X", 0.0f, 1.0f};
+            edited.y = {"Y", 0.0f, 1.0f};
+        });
+        AETHER_CHECK(doc.MoveSample(0, 0.76f, 0.76f, 4));
+        AETHER_CHECK(doc.Get().samples[0].x == 0.75f && doc.Get().samples[0].y == 0.75f);
+    };
+    const BlendAxis valid{"Axis", 0.0f, 1.0f}, inverted{"Axis", 1.0f, 0.0f};
+    refuses_move(inverted, valid);
+    refuses_move(valid, inverted);
+    refuses_move(valid, {"Y", 0.0f, 0.0f});
+    refuses_move({"X", 0.0f, std::numeric_limits<f32>::infinity()}, valid);
+
+    space.dimensions = 1;
+    space.x = valid;
+    space.y = inverted; // ignored by a one-dimensional blend space
+    BlendSpaceDocument line(space);
+    AETHER_CHECK(!line.MoveSample(0, std::numeric_limits<f32>::quiet_NaN(), 0.0f));
+    AETHER_CHECK(!line.Dirty() && !line.CanUndo());
+    AETHER_CHECK(line.MoveSample(0, 0.75f, 9.0f, 4));
+    AETHER_CHECK(line.Get().samples[0].x == 0.75f && line.Get().samples[0].y == 0.0f);
+}
+
+AETHER_TEST(AnimEditors_BlendSpacePreviewWaitsForValidAxes) {
+    HeadlessImGui imgui;
+    BlendSpace space;
+    space.dimensions = 2;
+    space.samples = {{"Idle", 0.0f, 0.0f}};
+    BlendSpaceDocument doc(space);
+    BlendSpaceEditor editor(doc);
+    editor.preview_x = editor.preview_y = 0.4f;
+    const auto frame = [&] { imgui.Frame([&] { editor.Draw(); }); };
+    frame();
+    frame();
+    ImGuiIO& io = ImGui::GetIO();
+    const BlendSpaceCanvas canvas = editor.Canvas();
+    const auto move = [&](f32 p) {
+        f32 sx, sy;
+        canvas.ParamToScreen(space, p, p, sx, sy);
+        io.AddMousePosEvent(sx, sy);
+        frame();
+    };
+    const auto drag_preview = [&] {
+        move(0.25f);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        move(0.75f);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+    };
+    for (bool invert_x : {true, false}) {
+        doc.Edit("Reverse range", [&](BlendSpace& edited) {
+            edited.x = space.x;
+            edited.y = space.y;
+            BlendAxis& axis = invert_x ? edited.x : edited.y;
+            std::swap(axis.min, axis.max);
+        });
+        doc.MarkSaved();
+        frame();
+        drag_preview();
+        AETHER_CHECK(editor.preview_x == 0.4f && editor.preview_y == 0.4f);
+        AETHER_CHECK(!doc.Dirty() && !doc.CanUndo());
+    }
+    doc.Edit("Repair range", [&](BlendSpace& edited) { edited.x = space.x; edited.y = space.y; });
+    frame();
+    drag_preview();
+    AETHER_CHECK(std::fabs(editor.preview_x - 0.75f) < 0.01f && std::fabs(editor.preview_y - 0.75f) < 0.01f);
+}
+
+AETHER_TEST(AnimEditors_BlendSpaceHistoryDoesNotSelectAnotherSample) {
+    HeadlessImGui imgui;
+    BlendSpaceDocument doc;
+    doc.AddSample("Idle", 0, 0);
+    doc.MarkSaved();
+    doc.AddSample("Walk", 1, 0);
+    BlendSpaceEditor editor(doc);
+    editor.Select(1);
+
+    ImVec2 undo{}, redo{};
+    const auto draw = [&] {
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const auto& style = ImGui::GetStyle();
+        const f32 undo_width = ImGui::CalcTextSize("Undo").x + 2 * style.FramePadding.x;
+        const f32 redo_width = ImGui::CalcTextSize("Redo").x + 2 * style.FramePadding.x;
+        const f32 y = origin.y + ImGui::GetFrameHeight() * 0.5f;
+        undo = ImVec2(origin.x + undo_width * 0.5f, y);
+        redo = ImVec2(origin.x + undo_width + style.ItemSpacing.x + redo_width * 0.5f, y);
+        editor.Draw();
+    };
+    imgui.Frame(draw);
+    imgui.Frame(draw);
+    ImGuiIO& io = ImGui::GetIO();
+    const auto click = [&](ImVec2 pos) {
+        io.AddMousePosEvent(pos.x, pos.y);
+        imgui.Frame(draw);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        imgui.Frame(draw);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        imgui.Frame(draw);
+    };
+
+    click(undo);
+    AETHER_CHECK(doc.Get().samples.size() == 1 && doc.Get().samples[0].clip == "Idle");
+    AETHER_CHECK(editor.Selected() == -1); // The selected Walk sample was removed.
+    click(redo);
+    AETHER_CHECK(doc.Get().samples.size() == 2);
+
+    AETHER_CHECK(doc.RemoveSample(0));
+    click(undo);
+    AETHER_CHECK(doc.Get().samples.size() == 2 && doc.Get().samples[0].clip == "Idle");
+    editor.Select(0);
+    click(redo);
+    AETHER_CHECK(doc.Get().samples.size() == 1 && doc.Get().samples[0].clip == "Walk");
+    AETHER_CHECK(editor.Selected() == -1); // Do not silently target Walk at the reused index.
+}
+
+AETHER_TEST(AnimEditors_BlendSpaceSeparateDragsUndoSeparately) {
+    HeadlessImGui imgui;
+    BlendSpace space;
+    space.dimensions = 1;
+    space.x = {"Speed", 0, 4};
+    BlendSpaceDocument doc(space);
+    doc.AddSample("Walk", 1.0f, 0.0f);
+    doc.MarkSaved();
+    BlendSpaceEditor editor(doc);
+    editor.grid_divisions = 8;
+    const auto frame = [&] { imgui.Frame([&] { editor.Draw(); }); };
+    frame();
+    frame();
+    ImGuiIO& io = ImGui::GetIO();
+    const auto queue_pos = [&](f32 x, f32 offset = 0.0f) {
+        f32 sx, sy;
+        editor.Canvas().ParamToScreen(doc.Get(), x, 0.0f, sx, sy);
+        io.AddMousePosEvent(sx + offset, sy);
+    };
+    const auto press = [&](f32 start, f32 offset = 0.0f) {
+        queue_pos(start, offset);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+    };
+    const auto release_at = [&](f32 end) {
+        queue_pos(end);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame(); // Final motion and release arrive in the same input batch.
+    };
+    editor.grid_divisions = 0; // Snapping must not hide a mistaken edit during a click.
+    press(1.0f, 3.0f);
+    queue_pos(1.0f, 5.0f); // Small pointer motion inside a normal click.
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    frame();
+    AETHER_CHECK(editor.Selected() == 0 && doc.Get().samples[0].x == 1.0f && !doc.CanUndo() && !doc.Dirty());
+    editor.grid_divisions = 8;
+
+    press(1.0f);
+    queue_pos(1.5f);
+    frame();
+    AETHER_CHECK(doc.Get().samples[0].x == 1.5f);
+    release_at(2.0f);
+    const bool landed = doc.Get().samples[0].x == 2.0f;
+    AETHER_CHECK(landed);
+    if (!landed) return;
+    press(2.0f);
+    release_at(3.0f); // Entire movement first appears on release.
+    AETHER_CHECK(doc.Get().samples[0].x == 3.0f);
+    AETHER_CHECK(doc.Undo() && doc.Get().samples[0].x == 2.0f);
+    AETHER_CHECK(doc.Undo() && doc.Get().samples[0].x == 1.0f && !doc.CanUndo());
+    AETHER_CHECK(doc.Redo() && doc.Get().samples[0].x == 2.0f);
+    AETHER_CHECK(doc.Redo() && doc.Get().samples[0].x == 3.0f && !doc.CanRedo());
+
+    press(0.0f); // An empty part of the grid moves only the preview dot.
+    release_at(0.75f);
+    AETHER_CHECK(std::fabs(editor.preview_x - 0.75f) < 0.01f && doc.Get().samples[0].x == 3.0f);
+
+    press(3.0f);
+    queue_pos(3.5f);
+    frame();
+    AETHER_CHECK(doc.Get().samples[0].x == 3.5f);
+    queue_pos(4.0f);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    io.AddFocusEvent(false);
+    frame();
+    AETHER_CHECK(doc.Get().samples[0].x == 3.5f); // A focus-loss release is not a final edit.
+    AETHER_CHECK(doc.Undo() && doc.Get().samples[0].x == 3.0f);
 }
 
 AETHER_TEST(AnimEditors_ClipViewerPlaybackAndNotifies) {

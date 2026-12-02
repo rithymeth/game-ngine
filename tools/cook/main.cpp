@@ -4,13 +4,15 @@
 //   aether_cook <project.aproject> --out <dir> [--config debug|development|shipping]
 //               [--always <path-or-folder/>]... [--compression auto|lz4|zstd|none]
 //               [--no-imported] [--pak-name Game] [--strict] [--verbose]
-//               [--key <64 hex digits>] [--patch-of <base.apak>]
+//               [--hlod] [--clusters] [--key <64 hex digits>] [--patch-of <base.apak>]
 //               [--dlc <Name> [--dlc-base <base.apak>]]
 //
 // Phase 25 step 6 (§25.6): --key encrypts the archive; --patch-of writes
 // only what changed since an earlier archive (name the patch so it sorts
 // after the base, e.g. --pak-name Game_p1); --dlc cooks the --always roots
 // as a DLC, leaving out what --dlc-base already has.
+#include "../pak_compression_cli.h"
+
 #include "aether/cook/cooker.h"
 
 #include <cstdio>
@@ -26,7 +28,7 @@ int Usage() {
                  "usage: aether_cook <project.aproject> --out <dir> [--config debug|development|shipping]\n"
                  "                   [--always <path-or-folder/>]... [--compression auto|lz4|zstd|none]\n"
                  "                   [--no-imported] [--pak-name Game] [--strict] [--verbose]\n"
-                 "                   [--hlod] [--key <64 hex digits>] [--patch-of <base.apak>]\n"
+                 "                   [--hlod] [--clusters] [--key <64 hex digits>] [--patch-of <base.apak>]\n"
                  "                   [--dlc <Name> [--dlc-base <base.apak>]]\n");
     return 2;
 }
@@ -48,13 +50,11 @@ int main(int argc, char** argv) {
         } else if (arg == "--always" && has_value) {
             options.always_cook.push_back(argv[++i]);
         } else if (arg == "--compression" && has_value) {
-            const std::string c = argv[++i];
-            options.compression = c == "lz4"    ? pak::CompressionPolicy::LZ4
-                                  : c == "zstd" ? pak::CompressionPolicy::Zstd
-                                  : c == "none" ? pak::CompressionPolicy::None
-                                                : pak::CompressionPolicy::Auto;
+            if (!tools::ParsePakCompression("aether_cook", argv[++i], options.compression)) return 2;
         } else if (arg == "--no-imported") {
             options.include_imported = false;
+        } else if (arg == "--clusters") {
+            options.cook_clusters = true;
         } else if (arg == "--strict") {
             options.strict_validation = true;
         } else if (arg == "--hlod") {

@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 
 // The sequencer editor (Phase 27 step 5, §27.6): the document's edits, undo
 // and diagnostics, and the panel previewing on a world.
@@ -122,6 +123,49 @@ AETHER_TEST(SequenceEditor_KeysStaySortedAndEditable) {
     CHECK(doc.SetEvent(KeyRef{e, KeyRef::Lane::Event, 0, 1}, "C", "p") && doc.Sequence().tracks[e].events[1].name == "C");
     CHECK(doc.AddEvent(t, 1.0f, "no") == -1); // not an Event track
     CHECK(doc.KeyCount(t, KeyRef::Lane::Rotation) == 2 && Near(doc.KeyTime(KeyRef{e, KeyRef::Lane::Event, 0, 0}), 1.0f));
+}
+
+AETHER_TEST(SequenceEditor_AddEventReturnsTheInsertedKey) {
+    SequenceDocument doc;
+    const usize t = doc.AddTrack(TrackType::Event, "Markers");
+    CHECK(doc.AddEvent(t, 1.0005f, "Cue", "nearby") == 0);
+    CHECK(doc.AddEvent(t, 1.0f, "Cue", "first") == 0);
+    CHECK(doc.AddEvent(t, 1.0f, "Cue", "second") == 1);
+    const auto& events = doc.Sequence().tracks[t].events;
+    CHECK(events.size() == 3 && events[0].payload == "first" &&
+          events[1].payload == "second" && events[2].payload == "nearby");
+}
+
+AETHER_TEST(SequenceEditor_MoveEventKeepsTheDraggedKeySelected) {
+    SequenceDocument doc;
+    const usize t = doc.AddTrack(TrackType::Event, "Markers");
+    doc.AddEvent(t, 0.9995f, "Cue", "nearby");
+    doc.AddEvent(t, 1.0f, "Cue", "existing");
+    doc.AddEvent(t, 2.0f, "Cue", "dragged");
+    doc.BeginEdit();
+    const i32 moved = doc.MoveKey(KeyRef{t, KeyRef::Lane::Event, 0, 2}, 1.0f);
+    CHECK(moved == 2);
+    if (moved >= 0) {
+        CHECK(doc.MoveKey(KeyRef{t, KeyRef::Lane::Event, 0, static_cast<usize>(moved)}, 0.5f) == 0);
+    }
+    doc.EndEdit();
+    const auto& events = doc.Sequence().tracks[t].events;
+    CHECK(events.size() == 3 && events[0].payload == "dragged" &&
+          events[1].payload == "nearby" && events[2].payload == "existing");
+    CHECK(doc.Undo() && Near(doc.KeyTime(KeyRef{t, KeyRef::Lane::Event, 0, 2}), 2.0f));
+}
+
+AETHER_TEST(SequenceEditor_EventEditsRejectNonFiniteTimes) {
+    SequenceDocument doc;
+    const usize t = doc.AddTrack(TrackType::Event, "Markers");
+    CHECK(doc.AddEvent(t, 1.0f, "Cue") == 0);
+    const u64 revision = doc.Revision();
+    const KeyRef key{t, KeyRef::Lane::Event, 0, 0};
+    for (f32 time : {std::numeric_limits<f32>::infinity(), std::numeric_limits<f32>::quiet_NaN()}) {
+        CHECK(doc.AddEvent(t, time, "Invalid") == -1);
+        CHECK(doc.MoveKey(key, time) == -1);
+    }
+    CHECK(doc.Revision() == revision && doc.KeyCount(t, key.lane) == 1 && doc.KeyTime(key) == 1.0f);
 }
 
 AETHER_TEST(SequenceEditor_ADragIsOneUndoStep) {
@@ -290,6 +334,139 @@ AETHER_TEST(SequenceEditor_PanelDrawsAndSelectsKeysHeadless) {
     ui.Frame([&] { panel.Draw(); });
     CHECK(panel.Selected() && panel.Selected()->lane == KeyRef::Lane::Event);
     panel.ClearSelection();
+    CHECK(!panel.Selected());
+}
+
+AETHER_TEST(SequenceEditor_ClickSelectsAnOffGridKeyWithoutMovingIt) {
+    HeadlessImGui ui;
+    Level level;
+    SequenceDocument initial;
+    const usize t = initial.AddTrack(TrackType::Event, "Markers");
+    constexpr f32 original_time = 1.012f;
+    CHECK(initial.AddEvent(t, original_time, "Cue") == 0);
+    SequenceDocument doc(initial.Sequence());
+    const KeyRef key{t, KeyRef::Lane::Event, 0, 0};
+    const u64 revision = doc.Revision();
+    SequencerPanel panel(doc, level.world, level.guids);
+    bool cover = false, cover_clicked = false;
+    ImVec2 center{};
+    const auto draw = [&] {
+        panel.Draw();
+        if (!cover) return;
+        ImGui::SetNextWindowPos(ImVec2(center.x - 24.0f, center.y - 24.0f));
+        ImGui::SetNextWindowSize(ImVec2(72.0f, 60.0f));
+        if (ImGui::Begin("Covering tool", nullptr, ImGuiWindowFlags_NoDecoration)) {
+            ImGui::InvisibleButton("##covers-key", ImGui::GetContentRegionAvail());
+            cover_clicked |= ImGui::IsItemActivated();
+        }
+        ImGui::End();
+    };
+    ui.Frame(draw);
+    ui.Frame(draw);
+    // Find the diamond in the draw data, independent of fonts and window padding.
+    int vertices = 0;
+    for (const ImDrawList* list : ImGui::GetDrawData()->CmdLists) {
+        for (const ImDrawVert& v : list->VtxBuffer) {
+            if (v.col != IM_COL32(120, 190, 255, 255)) continue;
+            center.x += v.pos.x;
+            center.y += v.pos.y;
+            ++vertices;
+        }
+    }
+    CHECK(vertices > 0);
+    if (vertices == 0) return;
+    center.x /= static_cast<f32>(vertices);
+    center.y /= static_cast<f32>(vertices);
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(center.x, center.y);
+    cover = true;
+    ui.Frame(draw);
+    ui.Frame(draw); // let ImGui pick the covering window as hovered
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    ui.Frame(draw);
+    io.AddMousePosEvent(center.x + 40.0f, center.y);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    ui.Frame(draw);
+    CHECK(cover_clicked);
+    CHECK(!panel.Selected() && doc.Revision() == revision && Near(doc.KeyTime(key), original_time));
+    CHECK(!doc.dirty() && !doc.CanUndo() && !doc.CanRedo());
+    if (doc.Revision() != revision) return;
+
+    cover = false;
+    ui.Frame(draw); // retire the covering window before testing direct input
+    io.AddMousePosEvent(center.x, center.y);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    ui.Frame(draw);
+    io.AddMousePosEvent(center.x + 2.0f, center.y);
+    ui.Frame(draw); // a slight pointer wobble is not a drag
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    ui.Frame(draw);
+    CHECK(panel.Selected() && *panel.Selected() == key);
+    CHECK(doc.Revision() == revision && Near(doc.KeyTime(key), original_time));
+
+    // A real drag still snaps to frames and is one undo step.
+    io.AddMousePosEvent(center.x, center.y);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    ui.Frame(draw);
+    for (f32 offset : {40.0f, 60.0f}) {
+        io.AddMousePosEvent(center.x + offset, 850.0f); // a captured drag can leave the panel
+        ui.Frame(draw);
+    }
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    ui.Frame(draw);
+    CHECK(Near(doc.KeyTime(key), 1.5f));
+    CHECK(doc.Undo() && Near(doc.KeyTime(key), original_time) && !doc.CanUndo());
+}
+
+AETHER_TEST(SequenceEditor_HistoryDoesNotSelectAFormerKeyIndex) {
+    HeadlessImGui ui;
+    Level level;
+    SequenceDocument doc;
+    const usize t = doc.AddTrack(TrackType::Event, "Markers");
+    doc.AddEvent(t, 1.0f, "A");
+    doc.AddEvent(t, 2.0f, "B");
+    const KeyRef first{t, KeyRef::Lane::Event, 0, 0};
+    const KeyRef second{t, KeyRef::Lane::Event, 0, 1};
+    SequencerPanel panel(doc, level.world, level.guids);
+    // Reorder B just as a timeline drag does, then select its new index.
+    CHECK(doc.MoveKey(second, 0.5f) == 0);
+    panel.SelectKey(first);
+
+    ImVec2 undo{}, redo{};
+    const auto draw = [&] {
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float undo_width = ImGui::CalcTextSize("Undo").x + 2.0f * style.FramePadding.x;
+        const float redo_width = ImGui::CalcTextSize("Redo").x + 2.0f * style.FramePadding.x;
+        const float y = origin.y + ImGui::GetFrameHeight() * 0.5f;
+        undo = ImVec2(origin.x + undo_width * 0.5f, y);
+        redo = ImVec2(origin.x + undo_width + style.ItemSpacing.x + redo_width * 0.5f, y);
+        panel.Draw();
+    };
+    ui.Frame(draw);
+    ui.Frame(draw);
+    ImGuiIO& io = ImGui::GetIO();
+    const auto click = [&](ImVec2 point) {
+        io.AddMousePosEvent(point.x, point.y);
+        ui.Frame(draw);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        ui.Frame(draw);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        ui.Frame(draw);
+    };
+
+    click(undo);
+    const auto& restored = doc.Sequence().tracks[t].events;
+    CHECK(restored.size() == 2 && restored[0].name == "A" && restored[1].name == "B");
+    CHECK(!panel.Selected());
+
+    panel.SelectKey(second);
+    click(redo);
+    const auto& reapplied = doc.Sequence().tracks[t].events;
+    CHECK(reapplied.size() == 2 && reapplied[0].name == "B" && reapplied[1].name == "A");
     CHECK(!panel.Selected());
 }
 

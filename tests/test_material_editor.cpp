@@ -5,7 +5,14 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
+
+#if defined(__linux__)
+#include <signal.h>
+#include <sys/resource.h>
+#endif
 
 using namespace aether;
 using namespace aether::editor;
@@ -133,6 +140,56 @@ AETHER_TEST(MaterialEditor_DocumentUndoAndParameters) {
     std::filesystem::remove_all(dir);
 }
 
+#if defined(__linux__)
+AETHER_TEST(MaterialEditor_FailedSavePreservesExistingAssets) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "aether_material_write_failure";
+    fs::create_directories(dir);
+    const auto original = dir / "Stone.amat";
+    const auto other = dir / "Backup.amat";
+    const auto read = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+
+    MaterialDocument doc(Lit());
+    AETHER_CHECK(doc.SaveAs(other) && doc.SaveAs(original));
+    const auto original_before = read(original);
+    const auto other_before = read(other);
+    AETHER_CHECK(!original_before.empty() && !other_before.empty());
+    doc.Edit("Two-sided", [](mat::Material& material) { material.two_sided = true; });
+    const auto pending = mat::MaterialToJson(doc.Get());
+
+    struct rlimit previous_limit{};
+    struct sigaction previous_signal{}, ignore{};
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    const bool read_limit = getrlimit(RLIMIT_FSIZE, &previous_limit) == 0;
+    AETHER_CHECK(read_limit);
+    if (!read_limit) return;
+    const bool changed_signal = sigaction(SIGXFSZ, &ignore, &previous_signal) == 0;
+    AETHER_CHECK(changed_signal);
+    if (!changed_signal) return;
+    const struct rlimit blocked{0, previous_limit.rlim_max};
+    const bool limited = setrlimit(RLIMIT_FSIZE, &blocked) == 0;
+    std::string save_error, copy_error;
+    const bool saved = limited && doc.Save(&save_error);
+    const bool copied = limited && doc.SaveAs(other, &copy_error);
+    const bool restored = !limited || setrlimit(RLIMIT_FSIZE, &previous_limit) == 0;
+    const bool signal_restored = sigaction(SIGXFSZ, &previous_signal, nullptr) == 0;
+    AETHER_CHECK(limited && restored && signal_restored);
+
+    AETHER_CHECK(!saved && !save_error.empty() && !copied && !copy_error.empty());
+    AETHER_CHECK(read(original) == original_before && read(other) == other_before);
+    AETHER_CHECK(doc.Path() == original && doc.Dirty() && doc.CanUndo() && mat::MaterialToJson(doc.Get()) == pending);
+    AETHER_CHECK(doc.Save() && !doc.Dirty());
+    MaterialDocument reloaded;
+    AETHER_CHECK(reloaded.Load(original) && mat::MaterialToJson(reloaded.Get()) == pending && read(other) == other_before);
+    AETHER_CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator{}) == 2);
+    fs::remove_all(dir);
+}
+#endif
+
 AETHER_TEST(MaterialEditor_ClipboardKeepsInternalLinks) {
     MaterialDocument doc(Lit());
     const std::string text = doc.CopyNodes({3, 4, 1}); // the output isn't copied
@@ -149,6 +206,52 @@ AETHER_TEST(MaterialEditor_ClipboardKeepsInternalLinks) {
     const std::vector<NodeId> copies = doc.DuplicateNodes({4});
     AETHER_CHECK(copies.size() == 1 && doc.Get().Find(copies[0])->x == 380.0f && doc.Get().Find(copies[0])->type == "Math.Multiply");
     AETHER_CHECK(doc.CopyNodes({1}).empty() && doc.DuplicateNodes({1}).empty());
+}
+
+AETHER_TEST(MaterialEditor_RefusedEditsPreserveHistory) {
+    constexpr auto empty_nodes = R"({"aether.material_nodes":1,"nodes":[],"links":[]})";
+    MaterialDocument doc(Lit());
+    const auto clean_revision = doc.Revision();
+    AETHER_CHECK(doc.PasteNodes(empty_nodes, 0, 0).empty());
+    AETHER_CHECK(!doc.Dirty() && !doc.CanUndo() && doc.Revision() == clean_revision);
+
+    HeadlessImGui ui;
+    MaterialEditor editor(doc);
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool pins = false;
+    const auto frame = [&] {
+        ui.Frame([&] {
+            editor.Draw();
+            const auto model = BuildMaterialView(doc.Get(), doc.Analysis());
+            pins = PinScreenPosition(model, editor.View(), {4, "result", true}, x0, y0) &&
+                   PinScreenPosition(model, editor.View(), {3, "uv", false}, x1, y1);
+        });
+    };
+    frame();
+    frame();
+    const auto drag_cycle = [&] {
+        if (!pins) { AETHER_CHECK(pins); return; }
+        auto& io = ImGui::GetIO();
+        io.AddMousePosEvent(x0, y0);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        io.AddMousePosEvent(x1, y1);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+        AETHER_CHECK(editor.Status().find("loop") != std::string::npos);
+    };
+    drag_cycle();
+    AETHER_CHECK(!doc.Dirty() && !doc.CanUndo() && doc.Revision() == clean_revision);
+
+    doc.Edit("Two-sided", [](mat::Material& m) { m.two_sided = true; });
+    AETHER_CHECK(doc.Undo() && doc.CanRedo());
+    const auto before_refusal = doc.Revision();
+    AETHER_CHECK(doc.PasteNodes(empty_nodes, 0, 0).empty() && doc.CanRedo());
+    drag_cycle();
+    AETHER_CHECK(doc.Revision() == before_refusal && !doc.CanUndo() && doc.CanRedo());
+    AETHER_CHECK(doc.Redo() && doc.Get().two_sided);
 }
 
 AETHER_TEST(MaterialEditor_GraphLinksAreTypeChecked) {
@@ -222,6 +325,43 @@ AETHER_TEST(MaterialEditor_PaletteSearchFitsTheDraggedPin) {
     };
     AETHER_CHECK(has(feeds, "Math.Add") && has(feeds, "Input.WorldPosition") && has(feeds, "Param.Scalar:Roughness"));
     AETHER_CHECK(!has(feeds, "Input.TexCoord") && !has(feeds, "Param.Texture:Albedo"));
+}
+
+AETHER_TEST(MaterialEditor_LoadingAnAssetResetsGraphInteraction) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "aether_material_switch";
+    fs::create_directories(dir);
+    mat::Material next = Lit();
+    next.two_sided = true;
+    AETHER_CHECK(mat::SaveMaterial(next, dir / "Second.amat"));
+
+    HeadlessImGui ui;
+    MaterialDocument doc(Lit());
+    MaterialEditor editor(doc);
+    const auto frame = [&] { ui.Frame([&] { editor.Draw(); }); };
+    frame();
+    editor.FocusNode(4);
+    const GraphPinRef from{4, "result", true};
+    editor.OpenPalette(100, 100, &from);
+    frame();
+    const auto popup_open = [] {
+        return ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    };
+    AETHER_CHECK(editor.Selected().node == 4 && editor.PaletteOpen() && popup_open());
+
+    std::string error;
+    AETHER_CHECK(!doc.Load(dir / "Missing.amat", &error));
+    frame();
+    AETHER_CHECK(editor.Selected().node == 4 && editor.PaletteOpen() && popup_open());
+
+    editor.View().dragging_link = true;
+    editor.View().link_from = from;
+    AETHER_CHECK(doc.Load(dir / "Second.amat") && doc.Get().two_sided && doc.Get().Find(4) != nullptr);
+    frame();
+    AETHER_CHECK(editor.Selected().kind == MaterialEditor::ItemKind::None && editor.View().selection.empty());
+    AETHER_CHECK(!editor.PaletteOpen() && !popup_open() && !editor.View().dragging_link);
+    AETHER_CHECK(editor.PlaceFromPalette("Input.Time") == 0 && !doc.Dirty());
+    fs::remove_all(dir);
 }
 
 AETHER_TEST(MaterialEditor_PanelsDrawAndEdit) {

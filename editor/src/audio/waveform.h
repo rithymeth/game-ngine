@@ -30,8 +30,8 @@ public:
     // The sound must outlive the view (or be replaced first).
     void SetSound(const audio::SoundWave* sound);
     const audio::SoundWave* Sound() const { return sound_; }
-    // Preview through this mixer (optional).
-    void SetMixer(audio::Mixer* mixer) { mixer_ = mixer; }
+    // Preview through this mixer (optional). Detach it before destroying it.
+    void SetMixer(audio::Mixer* mixer);
 
     void Draw(f32 height = 160.0f);
 
@@ -66,6 +66,7 @@ private:
     audio::VoiceId voice_ = 0;
     usize view_start_ = 0, view_frames_ = 0;
     f32 playhead_ = 0.0f, sel_from_ = 0.0f, sel_to_ = 0.0f;
+    f32 selection_anchor_ = 0.0f;
     bool dragging_selection_ = false;
     SoundStats stats_;
 };

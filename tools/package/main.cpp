@@ -2,7 +2,7 @@
 // that runs on its own (Phase 25 step 5, docs/manual/06-packaging.md).
 //
 //   aether_package <project.aproject> --out <dir> [--config debug|development|shipping]
-//                   [--player <aether_player>] [--strict] [--verbose]
+//                   [--player <aether_player>] [--strict] [--clusters] [--verbose]
 //                   [--always <path-or-folder/>]... [--pak-name Game]
 //                   [--compression auto|lz4|zstd|none] [--key <64 hex digits>]
 //
@@ -18,6 +18,8 @@
 //   <dir>/*.dll                   the player's DLLs (Windows)
 //   <dir>/Paks/<pak>.apak         the cooked content, with CookManifest.json
 //   <dir>/PackageManifest.json    sizes and CRC-32s, verified after staging
+#include "../pak_compression_cli.h"
+
 #include "aether/cook/package.h"
 #include "aether/platform/process.h"
 
@@ -26,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -47,7 +50,7 @@ namespace {
 int Usage() {
     std::fprintf(stderr,
                  "usage: aether_package <project.aproject> --out <dir> [--config debug|development|shipping]\n"
-                 "                    [--player <aether_player>] [--strict] [--verbose]\n"
+                 "                    [--player <aether_player>] [--strict] [--clusters] [--verbose]\n"
                  "                    [--always <path-or-folder/>]... [--pak-name Game]\n"
                  "                    [--compression auto|lz4|zstd|none] [--key <64 hex digits>]\n"
                  "                    [--smoke [--smoke-frames <n>] [--smoke-timeout <seconds>]]\n");
@@ -128,7 +131,9 @@ int RunSmokeTest(const std::filesystem::path& game, int frames, int timeout_seco
     }
     platform::ChildProcess process;
     std::string error;
-    const std::vector<std::string> args = {"--headless", "--frames", std::to_string(frames),
+    const fs::path log_path = scratch.path / "player.log";
+    const std::vector<std::string> args = {"--headless", "--frames", std::to_string(frames), "--report",
+                                          "--log-file", log_path.string(),
                                           "--user-dir", (scratch.path / "user").string()};
     {
         SmokeKeyEnvironment child_key;
@@ -151,7 +156,26 @@ int RunSmokeTest(const std::filesystem::path& game, int frames, int timeout_seco
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    return process.ExitCode();
+    if (const int code = process.ExitCode(); code != 0) return code;
+
+    // A clean exit by itself does not mean the game completed the smoke run.
+    // Read the Shipping-safe player result from this run's own scratch log.
+    const std::string expected = "[RESULT] Simulation frames: " + std::to_string(frames);
+    std::ifstream log(log_path);
+    bool matched = false;
+    for (std::string line; std::getline(log, line);) {
+        if (!line.starts_with("[RESULT] Simulation frames: ")) continue;
+        if (matched || line != expected) {
+            matched = false;
+            break;
+        }
+        matched = true;
+    }
+    if (!matched || !log.eof() || log.bad()) {
+        std::fprintf(stderr, "aether_package: expected exactly %d simulation frames in the smoke report\n", frames);
+        return -1;
+    }
+    return 0;
 }
 
 } // namespace
@@ -163,6 +187,7 @@ int main(int argc, char** argv) {
     options.cook.project_file = argv[1];
     bool verbose = false;
     bool smoke = false;
+    std::string_view smoke_option;
     int smoke_frames = 3;
     int smoke_timeout = 60;
 
@@ -180,11 +205,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--pak-name" && has_value) {
             options.cook.pak_name = argv[++i];
         } else if (arg == "--compression" && has_value) {
-            const std::string c = argv[++i];
-            options.cook.compression = c == "lz4"    ? pak::CompressionPolicy::LZ4
-                                       : c == "zstd" ? pak::CompressionPolicy::Zstd
-                                       : c == "none" ? pak::CompressionPolicy::None
-                                                     : pak::CompressionPolicy::Auto;
+            if (!tools::ParsePakCompression("aether_package", argv[++i], options.cook.compression)) return 2;
+        } else if (arg == "--clusters") {
+            options.cook.cook_clusters = true;
         } else if (arg == "--strict") {
             options.cook.strict_validation = true;
         } else if (arg == "--key" && has_value) {
@@ -200,11 +223,18 @@ int main(int argc, char** argv) {
             smoke = true;
         } else if (arg == "--smoke-frames" && has_value) {
             if (!ParsePositiveInt(argv[++i], smoke_frames)) return Usage();
+            smoke_option = "--smoke-frames";
         } else if (arg == "--smoke-timeout" && has_value) {
             if (!ParsePositiveInt(argv[++i], smoke_timeout)) return Usage();
+            smoke_option = "--smoke-timeout";
         } else {
             return Usage();
         }
+    }
+    if (!smoke && !smoke_option.empty()) {
+        std::fprintf(stderr, "aether_package: %.*s requires --smoke\n",
+                     static_cast<int>(smoke_option.size()), smoke_option.data());
+        return 2;
     }
     if (options.output_dir.empty()) return Usage();
 

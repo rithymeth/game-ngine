@@ -29,8 +29,13 @@ bool IsValidRigidbody(const Rigidbody2D& body) {
            std::isfinite(body.gravity_scale) && std::isfinite(body.linear_damping) &&
            body.linear_damping >= 0.0f && IsFinite(body.velocity);
 }
-bool TilemapGeometry(const TilemapRenderer& renderer, const Transform& transform, const Tileset& tileset,
-                     Vec2& origin, Vec2& cell_size) {
+bool CollisionTilemapGeometry(const TilemapRenderer& renderer, const Transform& transform,
+                              const TilemapData& map, const Tileset& tileset, Vec2& origin, Vec2& cell_size) {
+    // Purely visual tilemaps have no candidates. Check the current data each
+    // time so changes to the layer flags or tileset take effect immediately.
+    if (map.width == 0 || map.height == 0 || tileset.solid.empty() ||
+        std::none_of(map.layers.begin(), map.layers.end(),
+                     [](const TileLayer& layer) { return layer.collides && !layer.cells.empty(); })) return false;
     origin = {transform.position.x, transform.position.y};
     if (!IsFinite(origin) || !std::isfinite(renderer.pixels_per_unit) || renderer.pixels_per_unit <= 0.0f ||
         tileset.tile_width == 0 || tileset.tile_height == 0) return false;
@@ -65,14 +70,75 @@ TileRange GetTileCastRange(f32 world_min, f32 world_max, f32 origin, f32 cell_si
     return GetTileRange(world_min, world_max, origin, cell_size, extent, /*closed_lower_edge=*/true);
 }
 
-// Every live entity (ForEach hands out components, not entities).
+bool ShouldClipTileRayRows(TileRange columns, TileRange rows, Vec2 direction) {
+    // Small or axis-aligned rectangles are cheaper to scan directly.
+    return columns.last - columns.first >= 32 && rows.last - rows.first >= 2 &&
+           std::fabs(direction.x) >= 1e-9f && std::fabs(direction.y) >= 1e-9f;
+}
+
+TileRange ClipTileRayRow(TileRange columns, f32 row_y, Vec2 origin, Vec2 direction,
+                         f32 map_x, Vec2 cell_size, f32 max_distance, Vec2 half = {}) {
+    // Use the same float edge construction and divisions as SlabRay, so
+    // the broad phase neither drops rounded corner hits nor changes ties.
+    const f32 y0 = (row_y - half.y - origin.y) / direction.y;
+    const f32 y1 = (row_y + cell_size.y + half.y - origin.y) / direction.y;
+    const f32 enter = std::max(0.0f, std::min(y0, y1));
+    const f32 exit = std::min(max_distance, std::max(y0, y1));
+    if (enter > exit) return {};
+
+    const auto edge_time = [&](i32 x, bool high) {
+        const f32 low = map_x + static_cast<f32>(x) * cell_size.x;
+        const f32 edge = high ? low + cell_size.x + half.x : low - half.x;
+        return (edge - origin.x) / direction.x;
+    };
+    const auto boundary = [](i32 lo, i32 hi, const auto& before) {
+        while (lo < hi) {
+            const i32 mid = lo + (hi - lo) / 2;
+            if (before(mid)) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    };
+    // Slab times are monotone in X, reversed when moving left. Find the
+    // closed overlap in row-major order without scanning the whole row.
+    const i32 stop = columns.last + 1;
+    if (direction.x > 0.0f) {
+        const i32 first = boundary(columns.first, stop, [&](i32 x) { return edge_time(x, true) < enter; });
+        const i32 end = boundary(first, stop, [&](i32 x) { return edge_time(x, false) <= exit; });
+        return {first, end - 1};
+    }
+    const i32 first = boundary(columns.first, stop, [&](i32 x) { return edge_time(x, true) > exit; });
+    const i32 end = boundary(first, stop, [&](i32 x) { return edge_time(x, false) >= enter; });
+    return {first, end - 1};
+}
+
 template <typename F>
-void EachEntity(const World& world, F&& f) {
+void EachTilemapEntity(const World& world, F&& f) {
+    const auto transform_id = GetComponentId<Transform>();
+    const auto renderer_id = GetComponentId<TilemapRenderer>();
     world.ForEachArchetype([&](const Archetype& archetype) {
+        if (!archetype.Has(transform_id) || !archetype.Has(renderer_id)) return;
         for (usize c = 0; c < archetype.ChunkCount(); ++c) {
             const u32 count = archetype.ChunkEntityCount(c);
             const Entity* entities = archetype.EntityArray(c);
             for (u32 i = 0; i < count; ++i) f(entities[i]);
+        }
+    });
+}
+
+template <typename F>
+void EachCollider(const World& world, F&& f) {
+    const auto transform_id = GetComponentId<Transform>();
+    const auto collider_id = GetComponentId<Collider2D>();
+    world.ForEachArchetype([&](const Archetype& archetype) {
+        if (!archetype.Has(transform_id) || !archetype.Has(collider_id)) return;
+        for (usize c = 0; c < archetype.ChunkCount(); ++c) {
+            const u32 count = archetype.ChunkEntityCount(c);
+            if (count == 0) continue;
+            const Entity* entities = archetype.EntityArray(c);
+            const auto* transforms = static_cast<const Transform*>(archetype.ComponentArray(c, transform_id));
+            const auto* colliders = static_cast<const Collider2D*>(archetype.ComponentArray(c, collider_id));
+            for (u32 i = 0; i < count; ++i) f(entities[i], transforms[i], colliders[i]);
         }
     });
 }
@@ -240,6 +306,36 @@ bool SlabRay(Vec2 origin, Vec2 dir, Vec2 lo, Vec2 hi, f32 max_t, f32& t_out, Vec
     return true;
 }
 
+bool SweepCircle(Vec2 origin, Vec2 dir, Vec2 center, f64 radius, f32 max_t, f32& time, Vec2& normal) {
+    f64 dx = static_cast<f64>(origin.x) - center.x;
+    f64 dy = static_cast<f64>(origin.y) - center.y;
+    const f64 radius_sq = radius * radius;
+    const f64 offset_sq = dx * dx + dy * dy;
+    time = 0.0f;
+    if (offset_sq > radius_sq) {
+        const f64 vx = dir.x, vy = dir.y;
+        const f64 a = vx * vx + vy * vy;
+        const f64 toward = -(dx * vx + dy * vy);
+        if (toward <= 0.0 || a <= 1e-18) return false;
+        const f64 perpendicular = dx * vy - dy * vx;
+        // Avoid cancellation between squared along-ray distances.
+        const f64 discriminant = a * radius_sq - perpendicular * perpendicular;
+        if (discriminant < 0.0) return false;
+        const f64 root = std::sqrt(discriminant);
+        const f64 distance = (offset_sq - radius_sq) / (toward + root);
+        if (!(distance >= 0.0 && distance <= std::numeric_limits<f32>::max())) return false;
+        time = static_cast<f32>(distance);
+        if (time > max_t) return false; // Compare in the public hit-distance precision to preserve ties.
+
+        // Preserve the local normal even when the world-space hit point rounds.
+        dx = (perpendicular * vy - root * vx) / a;
+        dy = (-perpendicular * vx - root * vy) / a;
+    }
+    const f64 length = std::sqrt(dx * dx + dy * dy);
+    normal = length > 1e-9 ? Vec2{static_cast<f32>(dx / length), static_cast<f32>(dy / length)} : Vec2{0.0f, 1.0f};
+    return true;
+}
+
 bool CircleCastAabb(Vec2 origin, Vec2 dir, f32 radius, Vec2 lo, Vec2 hi, f32 max_t,
                     f32& t_out, Vec2& normal, Vec2& point_out) {
     f32 best = max_t;
@@ -290,23 +386,34 @@ bool CircleCastAabb(Vec2 origin, Vec2 dir, f32 radius, Vec2 lo, Vec2 hi, f32 max
     if (dir.y < 0.0f) side(hi.y + radius, origin.y, dir.y, lo.x, hi.x, false, 1.0f);
 
     const Vec2 corners[] = {lo, {lo.x, hi.y}, {hi.x, lo.y}, hi};
+    const f64 vx = dir.x, vy = dir.y;
+    const f64 a = vx * vx + vy * vy;
+    const f64 radius_term = a * static_cast<f64>(radius) * radius;
     for (usize i = 0; i < 4; ++i) {
-        const Vec2 offset = origin - corners[i];
-        const f32 b = offset.Dot(dir);
-        const f32 c = offset.Dot(offset) - radius * radius;
-        const f32 discriminant = b * b - dir.Dot(dir) * c;
-        if (discriminant < 0.0f || dir.Dot(dir) <= 1e-18f) continue;
-        const f32 t = (-b - std::sqrt(discriminant)) / dir.Dot(dir);
-        if (t < 0.0f || t > best) continue;
-        const Vec2 center = origin + dir * t;
-        const bool in_corner_region = (i == 0 && center.x <= lo.x && center.y <= lo.y) ||
-                                      (i == 1 && center.x <= lo.x && center.y >= hi.y) ||
-                                      (i == 2 && center.x >= hi.x && center.y <= lo.y) ||
-                                      (i == 3 && center.x >= hi.x && center.y >= hi.y);
+        const f64 ox = static_cast<f64>(origin.x) - corners[i].x;
+        const f64 oy = static_cast<f64>(origin.y) - corners[i].y;
+        const f64 perpendicular = ox * vy - oy * vx;
+        // b*b - a*c subtracts two large along-ray terms on a long cast.
+        // Compute the equivalent discriminant from lateral distance instead.
+        const f64 discriminant = radius_term - perpendicular * perpendicular;
+        if (discriminant < 0.0 || a <= 1e-18) continue;
+        const f64 root = std::sqrt(discriminant);
+        const f64 distance = (-(ox * vx + oy * vy) - root) / a;
+        if (!(distance >= 0.0 && distance <= std::numeric_limits<f32>::max())) continue;
+        const f32 t = static_cast<f32>(distance);
+        // best is already rounded to hit-distance precision, including ties.
+        if (t > best) continue;
+
+        // Reconstruct the local contact from its parallel and perpendicular
+        // components; subtracting distant world positions would lose it again.
+        const f64 dx = (perpendicular * vy - root * vx) / a;
+        const f64 dy = (-perpendicular * vx - root * vy) / a;
+        const bool in_corner_region = (i < 2 ? dx <= 0.0 : dx >= 0.0) &&
+                                      (i % 2 == 0 ? dy <= 0.0 : dy >= 0.0);
         if (!in_corner_region) continue;
-        const Vec2 delta = center - corners[i];
-        const f32 length = delta.Length();
-        if (length > 1e-9f) consider(t, delta * (1.0f / length), corners[i]);
+        const f64 length = std::sqrt(dx * dx + dy * dy);
+        if (length > 1e-9)
+            consider(t, {static_cast<f32>(dx / length), static_cast<f32>(dy / length)}, corners[i]);
     }
     return found;
 }
@@ -350,34 +457,44 @@ void Physics2D::Step(f32 dt) {
 
     // Gather the bodies.
     std::vector<Body> bodies;
-    std::vector<Entity> entities;
-    EachEntity(world_, [&](Entity e) {
-        if (world_.GetComponent<Transform>(e) && world_.GetComponent<Collider2D>(e)) entities.push_back(e);
-    });
-    for (Entity e : entities) {
-        Body b;
-        b.e = e;
-        b.transform = world_.GetComponent<Transform>(e);
-        const Collider2D* c = world_.GetComponent<Collider2D>(e);
-        b.rb = world_.GetComponent<Rigidbody2D>(e);
-        if (!IsValidCollider(*c, *b.transform) || (b.rb && !IsValidRigidbody(*b.rb))) continue;
-        b.shape = c->shape;
-        b.half = c->half_extents;
-        b.radius = c->radius;
-        b.offset = c->offset;
-        b.friction = c->friction;
-        b.restitution = c->restitution;
-        b.trigger = c->trigger;
-        b.layer = c->layer;
-        b.mask = c->mask;
-        b.p = {b.transform->position.x + c->offset.x, b.transform->position.y + c->offset.y};
-        if (b.rb) {
-            b.v = b.rb->velocity;
-            b.dynamic = b.rb->type == BodyType2D::Dynamic;
-            b.inv_mass = b.dynamic && !c->trigger ? 1.0f / std::max(b.rb->mass, 1e-3f) : 0.0f;
+    const auto transform_id = GetComponentId<Transform>();
+    const auto collider_id = GetComponentId<Collider2D>();
+    const auto rigidbody_id = GetComponentId<Rigidbody2D>();
+    world_.ForEachArchetype([&](const Archetype& archetype) {
+        if (!archetype.Has(transform_id) || !archetype.Has(collider_id)) return;
+        for (usize chunk = 0; chunk < archetype.ChunkCount(); ++chunk) {
+            const u32 count = archetype.ChunkEntityCount(chunk);
+            if (count == 0) continue;
+            const Entity* entities = archetype.EntityArray(chunk);
+            auto* transforms = static_cast<Transform*>(archetype.ComponentArray(chunk, transform_id));
+            const auto* colliders = static_cast<const Collider2D*>(archetype.ComponentArray(chunk, collider_id));
+            auto* rigidbodies = static_cast<Rigidbody2D*>(archetype.ComponentArray(chunk, rigidbody_id));
+            for (u32 i = 0; i < count; ++i) {
+                Body b;
+                b.e = entities[i];
+                b.transform = &transforms[i];
+                const Collider2D* c = &colliders[i];
+                b.rb = rigidbodies ? &rigidbodies[i] : nullptr;
+                if (!IsValidCollider(*c, *b.transform) || (b.rb && !IsValidRigidbody(*b.rb))) continue;
+                b.shape = c->shape;
+                b.half = c->half_extents;
+                b.radius = c->radius;
+                b.offset = c->offset;
+                b.friction = c->friction;
+                b.restitution = c->restitution;
+                b.trigger = c->trigger;
+                b.layer = c->layer;
+                b.mask = c->mask;
+                b.p = {b.transform->position.x + c->offset.x, b.transform->position.y + c->offset.y};
+                if (b.rb) {
+                    b.v = b.rb->velocity;
+                    b.dynamic = b.rb->type == BodyType2D::Dynamic;
+                    b.inv_mass = b.dynamic && !c->trigger ? 1.0f / std::max(b.rb->mass, 1e-3f) : 0.0f;
+                }
+                bodies.push_back(b);
+            }
         }
-        bodies.push_back(b);
-    }
+    });
     body_count_ = bodies.size();
 
     // Integrate velocities and positions.
@@ -398,19 +515,26 @@ void Physics2D::Step(f32 dt) {
     };
     std::vector<MapInfo> maps;
     if (tiles_.tilemaps && tiles_.tilesets) {
-        for (Entity e : [&] {
-                 std::vector<Entity> v;
-                 EachEntity(world_, [&](Entity x) {
-                     if (world_.GetComponent<TilemapRenderer>(x) && world_.GetComponent<Transform>(x)) v.push_back(x);
-                 });
-                 return v;
-             }()) {
+        const auto renderer_id = GetComponentId<TilemapRenderer>();
+        std::vector<Entity> tilemap_entities;
+        // Keep resolution separate from enumeration: user callbacks run only
+        // after the ordered list of candidate entities is complete.
+        world_.ForEachArchetype([&](const Archetype& archetype) {
+            if (!archetype.Has(renderer_id) || !archetype.Has(transform_id)) return;
+            for (usize chunk = 0; chunk < archetype.ChunkCount(); ++chunk) {
+                const u32 count = archetype.ChunkEntityCount(chunk);
+                if (count == 0) continue;
+                const Entity* entities = archetype.EntityArray(chunk);
+                tilemap_entities.insert(tilemap_entities.end(), entities, entities + count);
+            }
+        });
+        for (Entity e : tilemap_entities) {
             const TilemapRenderer* r = world_.GetComponent<TilemapRenderer>(e);
             const Transform* t = world_.GetComponent<Transform>(e);
             const TilemapData* map = tiles_.tilemaps(r->tilemap.guid);
             const Tileset* ts = map ? tiles_.tilesets(map->tileset) : nullptr;
             Vec2 map_origin{}, cell_size{};
-            if (!map || !ts || !TilemapGeometry(*r, *t, *ts, map_origin, cell_size)) continue;
+            if (!map || !ts || !CollisionTilemapGeometry(*r, *t, *map, *ts, map_origin, cell_size)) continue;
             maps.push_back({map, ts, map_origin, cell_size});
         }
     }
@@ -605,39 +729,17 @@ bool Physics2D::Raycast(Vec2 origin, Vec2 dir, f32 max_distance, RayHit2D& out, 
     dir = dir * (1.0f / len);
     f32 best = max_distance;
     bool found = false;
-    EachEntity(world_, [&](Entity e) {
-        const Transform* t = world_.GetComponent<Transform>(e);
-        const Collider2D* c = world_.GetComponent<Collider2D>(e);
-        if (!t || !c || !IsValidCollider(*c, *t) || c->trigger || (c->layer & mask) == 0) return;
-        const Vec2 center{t->position.x + c->offset.x, t->position.y + c->offset.y};
+    EachCollider(world_, [&](Entity e, const Transform& t, const Collider2D& c) {
+        if (!IsValidCollider(c, t) || c.trigger || (c.layer & mask) == 0) return;
+        const Vec2 center{t.position.x + c.offset.x, t.position.y + c.offset.y};
         f32 hit_t = 0;
         Vec2 n{};
         bool hit = false;
-        if (c->shape == Shape2D::Box) {
-            hit = SlabRay(origin, dir, {center.x - c->half_extents.x, center.y - c->half_extents.y},
-                          {center.x + c->half_extents.x, center.y + c->half_extents.y}, best, hit_t, n);
+        if (c.shape == Shape2D::Box) {
+            hit = SlabRay(origin, dir, {center.x - c.half_extents.x, center.y - c.half_extents.y},
+                          {center.x + c.half_extents.x, center.y + c.half_extents.y}, best, hit_t, n);
         } else {
-            const Vec2 oc = origin - center;
-            const f32 b = oc.Dot(dir), cc = oc.Dot(oc) - c->radius * c->radius;
-            const f32 disc = b * b - cc;
-            if (cc <= 0.0f) {
-                hit = true;
-                hit_t = 0.0f;
-                const f32 distance = oc.Length();
-                n = distance > 1e-9f ? oc * (1.0f / distance) : Vec2{0.0f, 1.0f};
-            } else if (disc >= 0.0f) {
-                const f32 s = std::sqrt(disc);
-                f32 tt = -b - s;
-                if (tt < 0.0f) tt = -b + s;
-                if (tt >= 0.0f && tt <= best) {
-                    hit = true;
-                    hit_t = tt;
-                    const Vec2 p = origin + dir * tt;
-                    const Vec2 d = p - center;
-                    const f32 dl = d.Length();
-                    n = dl > 1e-9f ? d * (1.0f / dl) : Vec2{0, 1};
-                }
-            }
+            hit = SweepCircle(origin, dir, center, c.radius, best, hit_t, n);
         }
         if (hit && hit_t <= best) {
             RayHit2D candidate;
@@ -653,7 +755,7 @@ bool Physics2D::Raycast(Vec2 origin, Vec2 dir, f32 max_distance, RayHit2D& out, 
         }
     });
     if (tiles_.tilemaps && tiles_.tilesets && (mask & 1u) != 0) { // solid tiles are on layer 1
-        EachEntity(world_, [&](Entity e) {
+        EachTilemapEntity(world_, [&](Entity e) {
             const TilemapRenderer* r = world_.GetComponent<TilemapRenderer>(e);
             const Transform* t = world_.GetComponent<Transform>(e);
             if (!r || !t) return;
@@ -661,7 +763,7 @@ bool Physics2D::Raycast(Vec2 origin, Vec2 dir, f32 max_distance, RayHit2D& out, 
             const Tileset* ts = map ? tiles_.tilesets(map->tileset) : nullptr;
             if (!map || !ts) return;
             Vec2 map_origin{}, cell_size{};
-            if (!TilemapGeometry(*r, *t, *ts, map_origin, cell_size)) return;
+            if (!CollisionTilemapGeometry(*r, *t, *map, *ts, map_origin, cell_size)) return;
             const f32 cw = cell_size.x, ch = cell_size.y;
             const Vec2 end = origin + dir * best;
             const TileRange x_range = GetTileCastRange(std::min(origin.x, end.x), std::max(origin.x, end.x),
@@ -669,10 +771,14 @@ bool Physics2D::Raycast(Vec2 origin, Vec2 dir, f32 max_distance, RayHit2D& out, 
             const TileRange y_range = GetTileCastRange(std::min(origin.y, end.y), std::max(origin.y, end.y),
                                                    map_origin.y, ch, map->height);
             if (!x_range.Valid() || !y_range.Valid()) return;
+            const bool refine = ShouldClipTileRayRows(x_range, y_range, dir);
             for (i32 y = y_range.first; y <= y_range.last; ++y) {
-                for (i32 x = x_range.first; x <= x_range.last; ++x) {
+                const f32 row_y = map_origin.y + static_cast<f32>(y) * ch;
+                const TileRange row = refine ? ClipTileRayRow(x_range, row_y, origin, dir, map_origin.x, cell_size, best)
+                                             : x_range;
+                for (i32 x = row.first; x <= row.last; ++x) {
                     if (!IsSolidAt(*map, *ts, x, y)) continue;
-                    const Vec2 lo{map_origin.x + static_cast<f32>(x) * cw, map_origin.y + static_cast<f32>(y) * ch};
+                    const Vec2 lo{map_origin.x + static_cast<f32>(x) * cw, row_y};
                     f32 hit_t = 0;
                     Vec2 n{};
                     if (SlabRay(origin, dir, lo, {lo.x + cw, lo.y + ch}, best, hit_t, n) && hit_t <= best) {
@@ -702,37 +808,20 @@ std::vector<RayHit2D> Physics2D::RaycastAll(Vec2 origin, Vec2 dir, f32 max_dista
     if (max_hits == 0 || !IsFinite(origin) || !IsFinite(dir) || !std::isfinite(direction_length) ||
         !std::isfinite(max_distance) || direction_length < 1e-9f || max_distance < 0.0f) return hits;
     dir = dir * (1.0f / direction_length);
-    EachEntity(world_, [&](Entity e) {
-        const Transform* transform = world_.GetComponent<Transform>(e);
-        const Collider2D* collider = world_.GetComponent<Collider2D>(e);
-        if (!transform || !collider || !IsValidCollider(*collider, *transform) || collider->trigger ||
-            (collider->layer & mask) == 0) return;
-        const Vec2 center{transform->position.x + collider->offset.x,
-                          transform->position.y + collider->offset.y};
+    EachCollider(world_, [&](Entity e, const Transform& transform, const Collider2D& collider) {
+        if (!IsValidCollider(collider, transform) || collider.trigger || (collider.layer & mask) == 0) return;
+        const Vec2 center{transform.position.x + collider.offset.x,
+                          transform.position.y + collider.offset.y};
         f32 t = 0.0f;
         Vec2 normal{};
         bool did_hit = false;
-        if (collider->shape == Shape2D::Box) {
+        if (collider.shape == Shape2D::Box) {
             did_hit = SlabRay(origin, dir,
-                              {center.x - collider->half_extents.x, center.y - collider->half_extents.y},
-                              {center.x + collider->half_extents.x, center.y + collider->half_extents.y},
+                              {center.x - collider.half_extents.x, center.y - collider.half_extents.y},
+                              {center.x + collider.half_extents.x, center.y + collider.half_extents.y},
                               max_distance, t, normal);
         } else {
-            const Vec2 offset = origin - center;
-            const f32 a = dir.Dot(dir), b = offset.Dot(dir), c = offset.Dot(offset) - collider->radius * collider->radius;
-            const f32 discriminant = b * b - a * c;
-            if (c <= 0.0f) {
-                did_hit = true;
-                t = 0.0f;
-            } else if (discriminant >= 0.0f) {
-                t = (-b - std::sqrt(discriminant)) / a;
-                did_hit = t >= 0.0f && t <= max_distance;
-            }
-            if (did_hit) {
-                Vec2 delta = origin + dir * t - center;
-                const f32 length = delta.Length();
-                normal = length > 1e-9f ? delta * (1.0f / length) : Vec2{0.0f, 1.0f};
-            }
+            did_hit = SweepCircle(origin, dir, center, collider.radius, max_distance, t, normal);
         }
         if (!did_hit || t < 0.0f || t > max_distance) return;
         RayHit2D hit;
@@ -745,7 +834,7 @@ std::vector<RayHit2D> Physics2D::RaycastAll(Vec2 origin, Vec2 dir, f32 max_dista
 
     if (tiles_.tilemaps && tiles_.tilesets && (mask & 1u) != 0) {
         const Vec2 end = origin + dir * max_distance;
-        EachEntity(world_, [&](Entity e) {
+        EachTilemapEntity(world_, [&](Entity e) {
             const TilemapRenderer* renderer = world_.GetComponent<TilemapRenderer>(e);
             const Transform* transform = world_.GetComponent<Transform>(e);
             if (!renderer || !transform) return;
@@ -753,18 +842,21 @@ std::vector<RayHit2D> Physics2D::RaycastAll(Vec2 origin, Vec2 dir, f32 max_dista
             const Tileset* tileset = map ? tiles_.tilesets(map->tileset) : nullptr;
             if (!map || !tileset) return;
             Vec2 map_origin{}, cell_size{};
-            if (!TilemapGeometry(*renderer, *transform, *tileset, map_origin, cell_size)) return;
+            if (!CollisionTilemapGeometry(*renderer, *transform, *map, *tileset, map_origin, cell_size)) return;
             const f32 cell_width = cell_size.x, cell_height = cell_size.y;
             const TileRange x_range = GetTileCastRange(std::min(origin.x, end.x), std::max(origin.x, end.x),
                                                    map_origin.x, cell_width, map->width);
             const TileRange y_range = GetTileCastRange(std::min(origin.y, end.y), std::max(origin.y, end.y),
                                                    map_origin.y, cell_height, map->height);
             if (!x_range.Valid() || !y_range.Valid()) return;
+            const bool refine = ShouldClipTileRayRows(x_range, y_range, dir);
             for (i32 y = y_range.first; y <= y_range.last; ++y) {
-                for (i32 x = x_range.first; x <= x_range.last; ++x) {
+                const f32 row_y = map_origin.y + static_cast<f32>(y) * cell_height;
+                const TileRange row = refine ? ClipTileRayRow(x_range, row_y, origin, dir, map_origin.x, cell_size, max_distance)
+                                             : x_range;
+                for (i32 x = row.first; x <= row.last; ++x) {
                     if (!IsSolidAt(*map, *tileset, x, y)) continue;
-                    const Vec2 lo{map_origin.x + static_cast<f32>(x) * cell_width,
-                                  map_origin.y + static_cast<f32>(y) * cell_height};
+                    const Vec2 lo{map_origin.x + static_cast<f32>(x) * cell_width, row_y};
                     f32 t = 0.0f;
                     Vec2 normal{};
                     if (!SlabRay(origin, dir, lo, {lo.x + cell_width, lo.y + cell_height},
@@ -813,48 +905,32 @@ bool Physics2D::CircleCast(Vec2 origin, Vec2 dir, f32 radius, f32 max_distance, 
         }
     };
 
-    EachEntity(world_, [&](Entity e) {
-        const Transform* transform = world_.GetComponent<Transform>(e);
-        const Collider2D* collider = world_.GetComponent<Collider2D>(e);
-        if (!transform || !collider || !IsValidCollider(*collider, *transform) || collider->trigger ||
-            (collider->layer & mask) == 0) return;
-        const Vec2 center{transform->position.x + collider->offset.x,
-                          transform->position.y + collider->offset.y};
-        if (collider->shape == Shape2D::Box) {
+    EachCollider(world_, [&](Entity e, const Transform& transform, const Collider2D& collider) {
+        if (!IsValidCollider(collider, transform) || collider.trigger || (collider.layer & mask) == 0) return;
+        const Vec2 center{transform.position.x + collider.offset.x,
+                          transform.position.y + collider.offset.y};
+        if (collider.shape == Shape2D::Box) {
             f32 t = 0.0f;
             Vec2 normal{}, point{};
             if (CircleCastAabb(origin, dir, radius,
-                               {center.x - collider->half_extents.x, center.y - collider->half_extents.y},
-                               {center.x + collider->half_extents.x, center.y + collider->half_extents.y},
+                               {center.x - collider.half_extents.x, center.y - collider.half_extents.y},
+                               {center.x + collider.half_extents.x, center.y + collider.half_extents.y},
                                best, t, normal, point)) {
                 set_hit(t, point, normal, e, false, 0, 0);
             }
             return;
         }
 
-        const f32 combined_radius = radius + collider->radius;
-        const Vec2 offset = origin - center;
-        const f32 a = dir.Dot(dir), b = offset.Dot(dir), c = offset.Dot(offset) - combined_radius * combined_radius;
-        const f32 discriminant = b * b - a * c;
         f32 t = 0.0f;
-        if (c <= 0.0f) {
-            t = 0.0f;
-        } else if (discriminant >= 0.0f) {
-            t = (-b - std::sqrt(discriminant)) / a;
-        } else {
-            return;
-        }
-        if (t < 0.0f || t > best) return;
-        const Vec2 cast_center = origin + dir * t;
-        Vec2 normal = cast_center - center;
-        const f32 normal_length = normal.Length();
-        normal = normal_length > 1e-9f ? normal * (1.0f / normal_length) : Vec2{0.0f, 1.0f};
-        set_hit(t, center + normal * collider->radius, normal, e, false, 0, 0);
+        Vec2 normal{};
+        const f64 combined_radius = static_cast<f64>(radius) + collider.radius;
+        if (SweepCircle(origin, dir, center, combined_radius, best, t, normal))
+            set_hit(t, center + normal * collider.radius, normal, e, false, 0, 0);
     });
 
     if (tiles_.tilemaps && tiles_.tilesets && (mask & 1u) != 0) {
         const Vec2 end = origin + dir * best;
-        EachEntity(world_, [&](Entity e) {
+        EachTilemapEntity(world_, [&](Entity e) {
             const TilemapRenderer* renderer = world_.GetComponent<TilemapRenderer>(e);
             const Transform* transform = world_.GetComponent<Transform>(e);
             if (!renderer || !transform) return;
@@ -862,7 +938,7 @@ bool Physics2D::CircleCast(Vec2 origin, Vec2 dir, f32 radius, f32 max_distance, 
             const Tileset* tileset = map ? tiles_.tilesets(map->tileset) : nullptr;
             if (!map || !tileset) return;
             Vec2 map_origin{}, cell_size{};
-            if (!TilemapGeometry(*renderer, *transform, *tileset, map_origin, cell_size)) return;
+            if (!CollisionTilemapGeometry(*renderer, *transform, *map, *tileset, map_origin, cell_size)) return;
             const f32 cell_width = cell_size.x, cell_height = cell_size.y;
             const TileRange x_range = GetTileCastRange(std::min(origin.x, end.x) - radius,
                                                    std::max(origin.x, end.x) + radius,
@@ -933,31 +1009,28 @@ bool Physics2D::BoxCast(Vec2 origin, Vec2 half, Vec2 dir, f32 max_distance, RayH
         return true;
     };
 
-    EachEntity(world_, [&](Entity e) {
-        const Transform* transform = world_.GetComponent<Transform>(e);
-        const Collider2D* collider = world_.GetComponent<Collider2D>(e);
-        if (!transform || !collider || !IsValidCollider(*collider, *transform) || collider->trigger ||
-            (collider->layer & mask) == 0) return;
-        const Vec2 center{transform->position.x + collider->offset.x,
-                          transform->position.y + collider->offset.y};
+    EachCollider(world_, [&](Entity e, const Transform& transform, const Collider2D& collider) {
+        if (!IsValidCollider(collider, transform) || collider.trigger || (collider.layer & mask) == 0) return;
+        const Vec2 center{transform.position.x + collider.offset.x,
+                          transform.position.y + collider.offset.y};
         f32 t = 0.0f;
         Vec2 normal{}, point{};
-        if (collider->shape == Shape2D::Box) {
-            if (!sweep_box_target({center.x - collider->half_extents.x, center.y - collider->half_extents.y},
-                                  {center.x + collider->half_extents.x, center.y + collider->half_extents.y},
+        if (collider.shape == Shape2D::Box) {
+            if (!sweep_box_target({center.x - collider.half_extents.x, center.y - collider.half_extents.y},
+                                  {center.x + collider.half_extents.x, center.y + collider.half_extents.y},
                                   best, t, normal, point)) return;
         } else {
-            if (!CircleCastAabb(origin, dir, collider->radius,
+            if (!CircleCastAabb(origin, dir, collider.radius,
                                 {center.x - half.x, center.y - half.y},
                                 {center.x + half.x, center.y + half.y}, best, t, normal, point)) return;
-            point = center + normal * collider->radius;
+            point = center + normal * collider.radius;
         }
         set_hit(t, point, normal, e, false, 0, 0);
     });
 
     if (tiles_.tilemaps && tiles_.tilesets && (mask & 1u) != 0) {
         const Vec2 end = origin + dir * best;
-        EachEntity(world_, [&](Entity e) {
+        EachTilemapEntity(world_, [&](Entity e) {
             const TilemapRenderer* renderer = world_.GetComponent<TilemapRenderer>(e);
             const Transform* transform = world_.GetComponent<Transform>(e);
             if (!renderer || !transform) return;
@@ -965,7 +1038,7 @@ bool Physics2D::BoxCast(Vec2 origin, Vec2 half, Vec2 dir, f32 max_distance, RayH
             const Tileset* tileset = map ? tiles_.tilesets(map->tileset) : nullptr;
             if (!map || !tileset) return;
             Vec2 map_origin{}, cell_size{};
-            if (!TilemapGeometry(*renderer, *transform, *tileset, map_origin, cell_size)) return;
+            if (!CollisionTilemapGeometry(*renderer, *transform, *map, *tileset, map_origin, cell_size)) return;
             const f32 cell_width = cell_size.x, cell_height = cell_size.y;
             const TileRange x_range = GetTileCastRange(std::min(origin.x, end.x) - half.x,
                                                    std::max(origin.x, end.x) + half.x,
@@ -974,11 +1047,14 @@ bool Physics2D::BoxCast(Vec2 origin, Vec2 half, Vec2 dir, f32 max_distance, RayH
                                                    std::max(origin.y, end.y) + half.y,
                                                    map_origin.y, cell_height, map->height);
             if (!x_range.Valid() || !y_range.Valid()) return;
+            const bool refine = ShouldClipTileRayRows(x_range, y_range, dir);
             for (i32 y = y_range.first; y <= y_range.last; ++y) {
-                for (i32 x = x_range.first; x <= x_range.last; ++x) {
+                const f32 row_y = map_origin.y + static_cast<f32>(y) * cell_height;
+                const TileRange row = refine ? ClipTileRayRow(x_range, row_y, origin, dir, map_origin.x, cell_size, best, half)
+                                             : x_range;
+                for (i32 x = row.first; x <= row.last; ++x) {
                     if (!IsSolidAt(*map, *tileset, x, y)) continue;
-                    const Vec2 lo{map_origin.x + static_cast<f32>(x) * cell_width,
-                                  map_origin.y + static_cast<f32>(y) * cell_height};
+                    const Vec2 lo{map_origin.x + static_cast<f32>(x) * cell_width, row_y};
                     const Vec2 hi{lo.x + cell_width, lo.y + cell_height};
                     f32 t = 0.0f;
                     Vec2 normal{}, point{};
@@ -993,20 +1069,18 @@ bool Physics2D::BoxCast(Vec2 origin, Vec2 half, Vec2 dir, f32 max_distance, RayH
 std::vector<Entity> Physics2D::OverlapBox(Vec2 center, Vec2 half, u32 mask) const {
     std::vector<Entity> result;
     if (!IsFinite(center) || !IsFinite(half) || half.x < 0.0f || half.y < 0.0f) return result;
-    EachEntity(world_, [&](Entity e) {
-        const Transform* t = world_.GetComponent<Transform>(e);
-        const Collider2D* c = world_.GetComponent<Collider2D>(e);
-        if (!t || !c || !IsValidCollider(*c, *t) || (c->layer & mask) == 0) return;
-        const Vec2 p{t->position.x + c->offset.x, t->position.y + c->offset.y};
-        if (c->shape == Shape2D::Circle) {
+    EachCollider(world_, [&](Entity e, const Transform& t, const Collider2D& c) {
+        if (!IsValidCollider(c, t) || (c.layer & mask) == 0) return;
+        const Vec2 p{t.position.x + c.offset.x, t.position.y + c.offset.y};
+        if (c.shape == Shape2D::Circle) {
             const Vec2 closest{std::clamp(p.x, center.x - half.x, center.x + half.x),
                                std::clamp(p.y, center.y - half.y, center.y + half.y)};
             const Vec2 delta = p - closest;
-            if (delta.Dot(delta) <= c->radius * c->radius) result.push_back(e);
+            if (delta.Dot(delta) <= c.radius * c.radius) result.push_back(e);
             return;
         }
-        if (std::fabs(p.x - center.x) <= c->half_extents.x + half.x &&
-            std::fabs(p.y - center.y) <= c->half_extents.y + half.y) result.push_back(e);
+        if (std::fabs(p.x - center.x) <= c.half_extents.x + half.x &&
+            std::fabs(p.y - center.y) <= c.half_extents.y + half.y) result.push_back(e);
     });
     SortEntities(result);
     return result;
@@ -1016,18 +1090,16 @@ std::vector<Entity> Physics2D::OverlapCircle(Vec2 center, f32 radius, u32 mask) 
     std::vector<Entity> result;
     if (!IsFinite(center) || !std::isfinite(radius) || radius < 0.0f) return result;
     const f32 radius_sq = radius * radius;
-    EachEntity(world_, [&](Entity e) {
-        const Transform* t = world_.GetComponent<Transform>(e);
-        const Collider2D* c = world_.GetComponent<Collider2D>(e);
-        if (!t || !c || !IsValidCollider(*c, *t) || (c->layer & mask) == 0) return;
-        const Vec2 p{t->position.x + c->offset.x, t->position.y + c->offset.y};
-        if (c->shape == Shape2D::Circle) {
+    EachCollider(world_, [&](Entity e, const Transform& t, const Collider2D& c) {
+        if (!IsValidCollider(c, t) || (c.layer & mask) == 0) return;
+        const Vec2 p{t.position.x + c.offset.x, t.position.y + c.offset.y};
+        if (c.shape == Shape2D::Circle) {
             const Vec2 delta = p - center;
-            const f32 combined = radius + c->radius;
+            const f32 combined = radius + c.radius;
             if (delta.Dot(delta) <= combined * combined) result.push_back(e);
         } else {
-            const Vec2 closest{std::clamp(center.x, p.x - c->half_extents.x, p.x + c->half_extents.x),
-                               std::clamp(center.y, p.y - c->half_extents.y, p.y + c->half_extents.y)};
+            const Vec2 closest{std::clamp(center.x, p.x - c.half_extents.x, p.x + c.half_extents.x),
+                               std::clamp(center.y, p.y - c.half_extents.y, p.y + c.half_extents.y)};
             const Vec2 delta = closest - center;
             if (delta.Dot(delta) <= radius_sq) result.push_back(e);
         }
@@ -1041,23 +1113,21 @@ std::vector<Entity> Physics2D::OverlapOrientedBox(Vec2 center, Vec2 half, f32 ra
     if (!IsFinite(center) || !IsFinite(half) || !std::isfinite(radians) || half.x < 0.0f || half.y < 0.0f) return result;
     const f32 c = std::cos(radians), s = std::sin(radians);
     const Vec2 axis_x{c, s}, axis_y{-s, c};
-    EachEntity(world_, [&](Entity e) {
-        const Transform* t = world_.GetComponent<Transform>(e);
-        const Collider2D* collider = world_.GetComponent<Collider2D>(e);
-        if (!t || !collider || !IsValidCollider(*collider, *t) || (collider->layer & mask) == 0) return;
-        const Vec2 p{t->position.x + collider->offset.x, t->position.y + collider->offset.y};
+    EachCollider(world_, [&](Entity e, const Transform& t, const Collider2D& collider) {
+        if (!IsValidCollider(collider, t) || (collider.layer & mask) == 0) return;
+        const Vec2 p{t.position.x + collider.offset.x, t.position.y + collider.offset.y};
         const Vec2 delta = p - center;
-        if (collider->shape == Shape2D::Circle) {
+        if (collider.shape == Shape2D::Circle) {
             const f32 local_x = delta.Dot(axis_x);
             const f32 local_y = delta.Dot(axis_y);
             const f32 closest_x = std::clamp(local_x, -half.x, half.x);
             const f32 closest_y = std::clamp(local_y, -half.y, half.y);
             const f32 dx = local_x - closest_x, dy = local_y - closest_y;
-            if (dx * dx + dy * dy <= collider->radius * collider->radius) result.push_back(e);
+            if (dx * dx + dy * dy <= collider.radius * collider.radius) result.push_back(e);
             return;
         }
 
-        const Vec2 box_half = collider->half_extents;
+        const Vec2 box_half = collider.half_extents;
         if (std::fabs(delta.x) > half.x * std::fabs(axis_x.x) + half.y * std::fabs(axis_y.x) + box_half.x ||
             std::fabs(delta.y) > half.x * std::fabs(axis_x.y) + half.y * std::fabs(axis_y.y) + box_half.y ||
             std::fabs(delta.Dot(axis_x)) > half.x + box_half.x * std::fabs(axis_x.x) + box_half.y * std::fabs(axis_x.y) ||
@@ -1071,51 +1141,62 @@ std::vector<Entity> Physics2D::OverlapOrientedBox(Vec2 center, Vec2 half, f32 ra
 std::vector<Entity> Physics2D::OverlapCapsule(Vec2 point_a, Vec2 point_b, f32 radius, u32 mask) const {
     std::vector<Entity> result;
     if (!IsFinite(point_a) || !IsFinite(point_b) || !std::isfinite(radius) || radius < 0.0f) return result;
-    const Vec2 segment = point_b - point_a;
-    const f32 segment_length_sq = segment.Dot(segment);
-    auto distance_sq_to_segment = [&](Vec2 point) {
-        const f32 t = segment_length_sq > 0.0f
-                          ? std::clamp((point - point_a).Dot(segment) / segment_length_sq, 0.0f, 1.0f)
-                          : 0.0f;
-        const Vec2 delta = point - (point_a + segment * t);
-        return delta.Dot(delta);
+    // Canonicalize the endpoints so even boundary rounding is order independent.
+    if (point_a.x > point_b.x || (point_a.x == point_b.x && point_a.y > point_b.y)) std::swap(point_a, point_b);
+    const f64 sx = static_cast<f64>(point_b.x) - point_a.x;
+    const f64 sy = static_cast<f64>(point_b.y) - point_a.y;
+    const f64 length_sq = sx * sx + sy * sy;
+    const auto distance_sq_to_segment = [&](Vec2 point) {
+        const f64 dx = static_cast<f64>(point.x) - point_a.x;
+        const f64 dy = static_cast<f64>(point.y) - point_a.y;
+        const f64 projection = dx * sx + dy * sy;
+        if (length_sq == 0.0 || projection <= 0.0) return dx * dx + dy * dy;
+        if (projection >= length_sq) {
+            const f64 end_dx = static_cast<f64>(point.x) - point_b.x;
+            const f64 end_dy = static_cast<f64>(point.y) - point_b.y;
+            return end_dx * end_dx + end_dy * end_dy;
+        }
+        // Compute perpendicular distance locally, without reconstructing a
+        // rounded world-space point on a long segment.
+        const f64 cross = dx * sy - dy * sx;
+        return cross * cross / length_sq;
     };
-    auto point_box_distance_sq = [](Vec2 point, Vec2 box_center, Vec2 half) {
-        const f32 dx = std::max(std::fabs(point.x - box_center.x) - half.x, 0.0f);
-        const f32 dy = std::max(std::fabs(point.y - box_center.y) - half.y, 0.0f);
+    const auto point_box_distance_sq = [](Vec2 point, Vec2 box_center, Vec2 half) {
+        const f64 dx = std::max(std::fabs(static_cast<f64>(point.x) - box_center.x) - half.x, 0.0);
+        const f64 dy = std::max(std::fabs(static_cast<f64>(point.y) - box_center.y) - half.y, 0.0);
         return dx * dx + dy * dy;
     };
-    const f32 radius_sq = radius * radius;
-    EachEntity(world_, [&](Entity e) {
-        const Transform* transform = world_.GetComponent<Transform>(e);
-        const Collider2D* collider = world_.GetComponent<Collider2D>(e);
-        if (!transform || !collider || !IsValidCollider(*collider, *transform) || (collider->layer & mask) == 0) return;
-        const Vec2 center{transform->position.x + collider->offset.x,
-                          transform->position.y + collider->offset.y};
-        if (collider->shape == Shape2D::Circle) {
-            const f32 combined_radius = radius + collider->radius;
+    const f64 radius_sq = static_cast<f64>(radius) * radius;
+    EachCollider(world_, [&](Entity e, const Transform& transform, const Collider2D& collider) {
+        if (!IsValidCollider(collider, transform) || (collider.layer & mask) == 0) return;
+        const Vec2 center{transform.position.x + collider.offset.x,
+                          transform.position.y + collider.offset.y};
+        if (collider.shape == Shape2D::Circle) {
+            const f64 combined_radius = static_cast<f64>(radius) + collider.radius;
             if (distance_sq_to_segment(center) <= combined_radius * combined_radius) result.push_back(e);
             return;
         }
 
-        const Vec2 half = collider->half_extents;
+        const Vec2 half = collider.half_extents;
         const Vec2 lo{center.x - half.x, center.y - half.y};
         const Vec2 hi{center.x + half.x, center.y + half.y};
         const f32 min_x = std::min(point_a.x, point_b.x), max_x = std::max(point_a.x, point_b.x);
         const f32 min_y = std::min(point_a.y, point_b.y), max_y = std::max(point_a.y, point_b.y);
         bool intersects_box = max_x >= lo.x && min_x <= hi.x && max_y >= lo.y && min_y <= hi.y;
         if (intersects_box) {
-            f32 t_min = 0.0f, t_max = 1.0f;
-            auto clip_axis = [&](f32 start, f32 delta, f32 min_value, f32 max_value) {
-                if (std::fabs(delta) < 1e-9f) return start >= min_value && start <= max_value;
-                f32 t0 = (min_value - start) / delta, t1 = (max_value - start) / delta;
+            f64 t_min = 0.0, t_max = 1.0;
+            auto clip_axis = [&](f64 start, f64 delta, f64 min_value, f64 max_value) {
+                // This is an endpoint displacement, not a normalized direction.
+                // A tiny nonzero displacement can still cross a thin slab.
+                if (delta == 0.0) return start >= min_value && start <= max_value;
+                f64 t0 = (min_value - start) / delta, t1 = (max_value - start) / delta;
                 if (t0 > t1) std::swap(t0, t1);
                 t_min = std::max(t_min, t0);
                 t_max = std::min(t_max, t1);
                 return t_min <= t_max;
             };
-            intersects_box = clip_axis(point_a.x, segment.x, lo.x, hi.x) &&
-                             clip_axis(point_a.y, segment.y, lo.y, hi.y);
+            intersects_box = clip_axis(point_a.x, sx, lo.x, hi.x) &&
+                             clip_axis(point_a.y, sy, lo.y, hi.y);
         }
         if (intersects_box || point_box_distance_sq(point_a, center, half) <= radius_sq ||
             point_box_distance_sq(point_b, center, half) <= radius_sq ||
@@ -1131,17 +1212,15 @@ std::vector<Entity> Physics2D::OverlapCapsule(Vec2 point_a, Vec2 point_b, f32 ra
 std::vector<Entity> Physics2D::OverlapPoint(Vec2 point, u32 mask) const {
     std::vector<Entity> result;
     if (!IsFinite(point)) return result;
-    EachEntity(world_, [&](Entity e) {
-        const Transform* transform = world_.GetComponent<Transform>(e);
-        const Collider2D* collider = world_.GetComponent<Collider2D>(e);
-        if (!transform || !collider || !IsValidCollider(*collider, *transform) || (collider->layer & mask) == 0) return;
-        const Vec2 center{transform->position.x + collider->offset.x,
-                          transform->position.y + collider->offset.y};
-        if (collider->shape == Shape2D::Circle) {
+    EachCollider(world_, [&](Entity e, const Transform& transform, const Collider2D& collider) {
+        if (!IsValidCollider(collider, transform) || (collider.layer & mask) == 0) return;
+        const Vec2 center{transform.position.x + collider.offset.x,
+                          transform.position.y + collider.offset.y};
+        if (collider.shape == Shape2D::Circle) {
             const Vec2 delta = point - center;
-            if (delta.Dot(delta) <= collider->radius * collider->radius) result.push_back(e);
-        } else if (std::fabs(point.x - center.x) <= collider->half_extents.x &&
-                   std::fabs(point.y - center.y) <= collider->half_extents.y) {
+            if (delta.Dot(delta) <= collider.radius * collider.radius) result.push_back(e);
+        } else if (std::fabs(point.x - center.x) <= collider.half_extents.x &&
+                   std::fabs(point.y - center.y) <= collider.half_extents.y) {
             result.push_back(e);
         }
     });

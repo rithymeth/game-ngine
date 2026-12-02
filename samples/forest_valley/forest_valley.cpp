@@ -181,6 +181,127 @@ std::vector<Vec3> FindPath(const GeneratedTerrain& t, f32 cell, const Vec3& from
     return path;
 }
 
+// Slope-preferring distances, the same edge cost as FindPath, with the geometric length of that path kept
+// beside it. The camera keys every 12 m, so a pure shortest walk that hugs a cliff lets the spline cut the hillside.
+struct MetreField {
+    i32 w = 0, h = 0, step = 1;
+    std::vector<f32> metres;
+    std::vector<f32> cost;
+    std::vector<i32> parent;
+};
+
+MetreField MetreDistances(const GeneratedTerrain& t, f32 cell, const Vec3& origin, i32 step) {
+    MetreField field;
+    field.w = (static_cast<i32>(t.Width()) - 1) / step + 1;
+    field.h = (static_cast<i32>(t.Height()) - 1) / step + 1;
+    field.step = step;
+    const i32 count = field.w * field.h;
+    const f32 kUnreached = std::numeric_limits<f32>::max();
+    field.metres.assign(static_cast<usize>(count), kUnreached);
+    field.cost.assign(static_cast<usize>(count), kUnreached);
+    field.parent.assign(static_cast<usize>(count), -1);
+    const auto node_of = [&](const Vec3& p) {
+        const i32 x = std::clamp(static_cast<i32>(std::lround(p.x / cell / static_cast<f32>(step))), 0, field.w - 1);
+        const i32 z = std::clamp(static_cast<i32>(std::lround(p.z / cell / static_cast<f32>(step))), 0, field.h - 1);
+        return z * field.w + x;
+    };
+    const auto walkable = [&](i32 node) {
+        return CellWalkable(t, static_cast<u32>(node % field.w * step), static_cast<u32>(node / field.w * step));
+    };
+    const i32 start = node_of(origin);
+    field.metres[static_cast<usize>(start)] = 0;
+    field.cost[static_cast<usize>(start)] = 0;
+    using Item = std::pair<f32, i32>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> open;
+    open.push({0, start});
+    while (!open.empty()) {
+        const auto [d, node] = open.top();
+        open.pop();
+        if (d != field.cost[static_cast<usize>(node)]) continue;
+        const i32 x = node % field.w, z = node / field.w;
+        for (i32 dz = -1; dz <= 1; ++dz) {
+            for (i32 dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dz == 0) continue;
+                const i32 mx = x + dx, mz = z + dz;
+                if (mx < 0 || mz < 0 || mx >= field.w || mz >= field.h) continue;
+                const i32 next = mz * field.w + mx;
+                if (!walkable(next)) continue;
+                if (dx != 0 && dz != 0 && (!walkable(z * field.w + mx) || !walkable(mz * field.w + x))) continue;
+                const u32 sx = static_cast<u32>(mx * step), sz = static_cast<u32>(mz * step);
+                const f32 slope = t.slope[t.Index(sx, sz)];
+                const f32 wade = t.river[t.Index(sx, sz)] ? 3.0f : 1.0f;
+                const f32 step_m = cell * static_cast<f32>(step) * (dx != 0 && dz != 0 ? 1.41421356f : 1.0f);
+                const f32 cand = d + (dx != 0 && dz != 0 ? 1.4142f : 1.0f) * (1.0f + 2.0f * slope) * wade;
+                if (cand >= field.cost[static_cast<usize>(next)]) continue;
+                field.cost[static_cast<usize>(next)] = cand;
+                field.metres[static_cast<usize>(next)] = field.metres[static_cast<usize>(node)] + step_m;
+                field.parent[static_cast<usize>(next)] = node;
+                open.push({cand, next});
+            }
+        }
+    }
+    return field;
+}
+
+std::vector<Vec3> MetrePath(const GeneratedTerrain& t, f32 cell, const MetreField& field, i32 node) {
+    std::vector<i32> nodes;
+    for (i32 n = node; n >= 0; n = field.parent[static_cast<usize>(n)]) {
+        nodes.push_back(n);
+        if (field.parent[static_cast<usize>(n)] < 0) break;
+    }
+    std::reverse(nodes.begin(), nodes.end());
+    std::vector<Vec3> path;
+    path.reserve(nodes.size());
+    for (i32 n : nodes) {
+        Vec3 p(static_cast<f32>(n % field.w * field.step) * cell, 0, static_cast<f32>(n / field.w * field.step) * cell);
+        p.y = t.heightmap.SampleLinear(p.x, p.z);
+        path.push_back(p);
+    }
+    return path;
+}
+
+f32 PathMetres(const std::vector<Vec3>& path) {
+    f32 length = 0;
+    for (usize i = 1; i < path.size(); ++i) length += Dist2D(path[i - 1], path[i]);
+    return length;
+}
+
+// Replace `leg` (a walk from `from` to `to`) with a walk through one extra cell so `kept + new leg`
+// lands as close as possible to six minutes, and inside five to ten. Empty when no such cell exists.
+std::vector<Vec3> DetourLeg(const GeneratedTerrain& t, f32 cell, const Vec3& from, const Vec3& to, f32 kept_metres) {
+    constexpr f32 kMinMetres = 5.0f * 60.0f * 3.5f;
+    constexpr f32 kMaxMetres = 10.0f * 60.0f * 3.5f;
+    constexpr f32 kTargetMetres = 6.0f * 60.0f * 3.5f;
+    const MetreField outward = MetreDistances(t, cell, from, 1);
+    const MetreField inward = MetreDistances(t, cell, to, 1);
+    const f32 kUnreached = std::numeric_limits<f32>::max();
+    i32 best = -1;
+    f32 best_error = kUnreached;
+    const i32 count = outward.w * outward.h;
+    for (i32 n = 0; n < count; ++n) {
+        const f32 out = outward.metres[static_cast<usize>(n)];
+        const f32 back = inward.metres[static_cast<usize>(n)];
+        if (out >= kUnreached || back >= kUnreached) continue;
+        // Arriving and leaving through the same cell is an out-and-back, which the camera would retrace.
+        const i32 arrived = outward.parent[static_cast<usize>(n)];
+        const i32 left = inward.parent[static_cast<usize>(n)];
+        if (arrived < 0 || left < 0 || left == arrived) continue;
+        const f32 route = kept_metres + out + back;
+        if (route < kMinMetres || route > kMaxMetres) continue;
+        const f32 error = std::fabs(route - kTargetMetres);
+        if (error < best_error) {
+            best_error = error;
+            best = n;
+        }
+    }
+    if (best < 0) return {};
+    std::vector<Vec3> path = MetrePath(t, cell, outward, best);
+    const std::vector<Vec3> rest = MetrePath(t, cell, inward, best);
+    // `rest` runs from `to` back to the waypoint; append it reversed, without the shared waypoint.
+    if (rest.size() >= 2) path.insert(path.end(), rest.rbegin() + 1, rest.rend());
+    return path;
+}
+
 } // namespace
 
 const char* AreaName(AreaId id) {
@@ -285,16 +406,37 @@ World BuildWorld(u32 seed) {
     set(AreaId::Overlook, overlook, 20.0f);
 
     // The route visits the areas in order and is proof that they are joined: any leg with no walkable path leaves `connected` false.
+    // Moving the meadow off the beach shortened that shortest tour under five minutes. One leg then takes a detour so a
+    // walk at 3.5 m/s lasts about six minutes, which is the showcase gate, without changing which ground the areas stand on.
     world.connected = true;
+    std::array<std::vector<Vec3>, kAreaCount - 1> legs;
+    f32 total = 0;
     for (u32 i = 0; i + 1 < kAreaCount; ++i) {
-        const std::vector<Vec3> leg = FindPath(t, cell, world.areas[i].center, world.areas[i + 1].center, 1);
-        if (leg.empty()) {
+        legs[i] = FindPath(t, cell, world.areas[i].center, world.areas[i + 1].center, 1);
+        if (legs[i].empty()) {
             world.connected = false;
             break;
         }
-        world.route.insert(world.route.end(), world.route.empty() ? leg.begin() : leg.begin() + 1, leg.end());
+        total += PathMetres(legs[i]);
     }
-    for (usize i = 1; i < world.route.size(); ++i) world.route_length += Dist2D(world.route[i - 1], world.route[i]);
+    constexpr f32 kMinWalkMetres = 5.0f * 60.0f * 3.5f;
+    if (world.connected && total < kMinWalkMetres) {
+        for (u32 i = 0; i + 1 < kAreaCount; ++i) {
+            const f32 leg = PathMetres(legs[i]);
+            const std::vector<Vec3> detour =
+                DetourLeg(t, cell, world.areas[i].center, world.areas[i + 1].center, total - leg);
+            if (detour.empty()) continue;
+            legs[i] = std::move(detour);
+            break;
+        }
+    }
+    if (world.connected) {
+        for (u32 i = 0; i + 1 < kAreaCount; ++i) {
+            const std::vector<Vec3>& leg = legs[i];
+            world.route.insert(world.route.end(), world.route.empty() ? leg.begin() : leg.begin() + 1, leg.end());
+        }
+        world.route_length = PathMetres(world.route);
+    }
     return world;
 }
 

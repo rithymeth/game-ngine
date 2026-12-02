@@ -190,6 +190,120 @@ AETHER_TEST(VFX_ParticleWorld) {
     CHECK(problems.size() == 4 && reported("'Nope' couldn't be found") && reported("its entity has no Transform"));
 }
 
+AETHER_TEST(VFX_ParticlePoolRestoresParameterDefaults) {
+    Library lib;
+    World world;
+    ParticleWorld pw(world, lib.Lookup());
+    ParticleSystem smoke;
+    smoke.asset = "Smoke";
+    const Entity previous = world.CreateEntity(At({0, 0, 0}), smoke);
+    ParticleSystem* ps = world.GetComponent<ParticleSystem>(previous);
+    ps->SetFloatParameter("Rate", 50.0f);
+    ps->SetColorParameter("Tint", {1, 0, 0}, 0.5f);
+    pw.Update(0.1f);
+    const auto* old = pw.InstanceOf(previous);
+    CHECK(old != nullptr && old->Count() == 5 && old->Emitter(0).Particles().color[0] == (LinearColor{1, 0, 0, 0.5f}));
+
+    // Restarting for the same owner deliberately keeps its overrides.
+    world.GetComponent<ParticleSystem>(previous)->Restart();
+    pw.Update(0.1f);
+    CHECK(old != nullptr && old->Count() == 5 && old->Emitter(0).Particles().color[0] == (LinearColor{1, 0, 0, 0.5f}));
+
+    world.RemoveComponent<ParticleSystem>(previous);
+    pw.Update(0.1f);
+    CHECK(pw.GetStats().pooled == 1 && pw.InstanceOf(previous) == nullptr);
+    const Entity next = world.CreateEntity(At({0, 0, 0}), smoke);
+    pw.Update(0.1f);
+    const auto* reused = pw.InstanceOf(next);
+    CHECK(pw.GetStats().reused == 1 && pw.GetStats().pooled == 0 && reused != nullptr);
+    if (!reused) return;
+    const auto* rate = reused->GetParameter("Rate");
+    const auto* tint = reused->GetParameter("Tint");
+    CHECK(rate != nullptr && rate->f == 10.0f);
+    CHECK(tint != nullptr && tint->c == (LinearColor{1, 1, 1, 1}));
+    CHECK(reused->Count() == 1 && reused->Emitter(0).Particles().color[0] == (LinearColor{1, 1, 1, 1}));
+}
+
+AETHER_TEST(VFX_ParticleReplacementWaitsForManualActivation) {
+    Library lib;
+    World world;
+    ParticleWorld pw(world, lib.Lookup());
+    ParticleSystem ps;
+    ps.asset = "Smoke";
+    ps.auto_activate = false;
+    ps.destroy_when_finished = true;
+    const Entity effect = world.CreateEntity(At({0, 0, 0}), ps);
+    world.GetComponent<ParticleSystem>(effect)->Activate();
+    pw.Update(0.1f);
+    CHECK(pw.InstanceOf(effect) != nullptr && pw.InstanceOf(effect)->Count() == 1);
+
+    world.GetComponent<ParticleSystem>(effect)->SetAsset("Burst");
+    pw.Update(0.05f);
+    CHECK(pw.Events().empty());
+    CHECK(world.IsAlive(effect));
+    if (!world.IsAlive(effect)) return;
+
+    const ParticleSystemInstance* burst = pw.InstanceOf(effect);
+    CHECK(burst != nullptr && burst->Emitter(0).Asset().settings.name == "Burst" && burst->Count() == 0);
+    CHECK(!world.GetComponent<ParticleSystem>(effect)->IsActive());
+    pw.Update(0.5f);
+    CHECK(world.IsAlive(effect) && pw.Events().empty());
+    if (!world.IsAlive(effect)) return;
+
+    world.GetComponent<ParticleSystem>(effect)->Activate();
+    pw.Update(0.05f);
+    CHECK(pw.InstanceOf(effect) != nullptr && pw.InstanceOf(effect)->Count() == 5);
+    std::vector<ParticleSystemFinishedEvent> finished;
+    for (int i = 0; i < 20; ++i) {
+        pw.Update(0.05f);
+        finished.insert(finished.end(), pw.Events().begin(), pw.Events().end());
+    }
+    CHECK(finished.size() == 1 && finished.front().entity == effect && finished.front().asset == "Burst");
+    CHECK(!world.IsAlive(effect));
+}
+
+AETHER_TEST(VFX_ParticleMissingReplacementClearsActiveState) {
+    Library lib;
+    World world;
+    ParticleWorld pw(world, lib.Lookup());
+    ParticleSystem smoke;
+    smoke.asset = "Smoke";
+    const Entity effect = world.CreateEntity(At({0, 0, 0}), smoke);
+
+    pw.Update(0.1f);
+    auto* ps = world.GetComponent<ParticleSystem>(effect);
+    CHECK(ps != nullptr && ps->IsActive());
+    if (!ps) return;
+
+    ps->SetAsset("Missing");
+    pw.Update(0.1f);
+    CHECK(pw.InstanceOf(effect) == nullptr && !ps->IsActive());
+    CHECK(pw.Events().empty() && pw.Problems().size() == 1);
+
+    // Once that asset becomes available, auto-activation still works.
+    lib.assets.emplace("Missing", lib.assets.at("Burst"));
+    pw.Update(0.05f);
+    const auto* instance = pw.InstanceOf(effect);
+    CHECK(ps->IsActive() && instance != nullptr && instance->Count() == 5);
+    CHECK(pw.Events().empty());
+}
+
+AETHER_TEST(VFX_ParticleAttachmentLostBeforeFirstUpdate) {
+    Library lib;
+    World world;
+    ParticleWorld pw(world, lib.Lookup());
+    const Entity target = world.CreateEntity(At({1, 2, 3}));
+    const Entity effect = pw.SpawnAttached("Smoke", target);
+    CHECK(world.IsAlive(effect) && pw.InstanceOf(effect) == nullptr);
+
+    world.DestroyEntity(target);
+    pw.Update(0.1f);
+    CHECK(!world.IsAlive(effect) && pw.InstanceOf(effect) == nullptr);
+    CHECK(pw.Events().empty()); // the effect never played
+    pw.Update(0.1f);
+    CHECK(pw.GetStats().systems == 0 && pw.Events().empty());
+}
+
 AETHER_TEST(VFX_ParticleWorldCullingAndDrawing) {
     Library lib;
     World world;

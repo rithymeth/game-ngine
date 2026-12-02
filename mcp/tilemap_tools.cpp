@@ -4,6 +4,7 @@
 #include "project_host.h"
 
 #include "aether/assets/image.h"
+#include "aether/assets/tileset_format.h"
 #include "aether/sprite2d/tilemap.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -26,6 +28,11 @@ namespace sp = aether::sprite2d;
 constexpr u32 kMaxCells = 1000000;
 constexpr const char* kSymbols = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 constexpr const char* kAutotileSymbols = "~=+*%@&$^";
+
+void RequireSolidTileId(u64 tile) {
+    if (tile >= assets::kTilesetSolidIdLimit)
+        throw ToolError("solid tile index " + std::to_string(tile) + " exceeds the tileset format limit");
+}
 
 std::string WithExtension(std::string rel, const char* ext) {
     if (rel.empty()) throw ToolError("\"path\" must name a file under Content/");
@@ -211,6 +218,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  if (!args["solid_tiles"].is_array()) throw ToolError("\"solid_tiles\" must be an array of tile numbers");
                  for (const Json& s : args["solid_tiles"]) {
                      if (!s.is_number_integer() || s.get<long long>() < 0 || s.get<usize>() >= t.TileCount()) throw ToolError("\"solid_tiles\" holds tile numbers from 0 to " + std::to_string(t.TileCount() - 1));
+                     RequireSolidTileId(s.get<u64>());
                      t.SetSolid(s.get<i32>(), true);
                  }
              }
@@ -254,21 +262,24 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const std::string asset_path = r.path; // copied: the scan after saving rebuilds the records
              sp::Tileset t = LoadTilesetAsset(p, r);
              const u32 count = t.TileCount();
-             auto tiles_of = [&](const char* key) {
+             auto tiles_of = [&](const char* key, bool set_solid) {
                  std::vector<i32> out;
                  if (!args[key].is_array()) throw ToolError(std::string("\"") + key + "\" must be an array of tile numbers");
                  for (const Json& s : args[key]) {
                      if (!s.is_number_integer() || s.get<long long>() < 0 || (count > 0 && s.get<usize>() >= count)) throw ToolError(std::string("\"") + key + "\" holds tile numbers from 0 to " + std::to_string(count ? count - 1 : 0));
+                     if (set_solid) RequireSolidTileId(s.get<u64>());
+                     if (s.get<u64>() > static_cast<u64>(std::numeric_limits<i32>::max()))
+                         throw ToolError("tile index exceeds the signed tile ID range");
                      out.push_back(s.get<i32>());
                  }
                  return out;
              };
              if (args.contains("solid_tiles")) {
                  t.solid.clear();
-                 for (const i32 tile : tiles_of("solid_tiles")) t.SetSolid(tile, true);
+                 for (const i32 tile : tiles_of("solid_tiles", true)) t.SetSolid(tile, true);
              }
-             if (args.contains("add_solid")) for (const i32 tile : tiles_of("add_solid")) t.SetSolid(tile, true);
-             if (args.contains("remove_solid")) for (const i32 tile : tiles_of("remove_solid")) t.SetSolid(tile, false);
+             if (args.contains("add_solid")) for (const i32 tile : tiles_of("add_solid", true)) t.SetSolid(tile, true);
+             if (args.contains("remove_solid")) for (const i32 tile : tiles_of("remove_solid", false)) t.SetSolid(tile, false);
              if (args.contains("autotiles")) {
                  if (!args["autotiles"].is_array()) throw ToolError("\"autotiles\" must be an array of {name, tiles}");
                  std::vector<sp::Autotile> next;

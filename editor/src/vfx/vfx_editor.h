@@ -48,6 +48,7 @@ public:
 
 private:
     void Sync(); // the preview follows the document
+    void RestoreHistory(bool redo);
     void DrawToolbar();
     void DrawEmitters();
     void DrawStack();
@@ -63,6 +64,8 @@ private:
     ParticleSystemDocument& doc_;
     ParticlePreview preview_;
     u64 preview_revision_ = 0;
+    u64 seen_load_revision_;
+    u32 asset_popup_id_ = 0;
     i64 emitter_ = 0;
     std::optional<ModuleRef> module_;
     bool playing_ = true;

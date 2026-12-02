@@ -3,10 +3,12 @@
 #include "gameplay/gameplay_debugger_document.h"
 #include "gameplay/gameplay_debugger_panel.h"
 #include "workspace/editor_workspace.h"
+#include "world/scene_panel.h"
 
 #include "aether/scene/components.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <cmath>
 #include <functional>
@@ -45,6 +47,22 @@ public:
         body();
         ImGui::End();
         ImGui::Render();
+    }
+    std::string CaptureText(const std::function<void()>& body) {
+        std::string rendered;
+        auto& platform = ImGui::GetPlatformIO();
+        platform.Platform_ClipboardUserData = &rendered;
+        platform.Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+            *static_cast<std::string*>(ImGui::GetPlatformIO().Platform_ClipboardUserData) = text;
+        };
+        Frame([&] {
+            ImGui::LogToClipboard();
+            body();
+            ImGui::LogFinish();
+        });
+        platform.Platform_SetClipboardTextFn = nullptr;
+        platform.Platform_ClipboardUserData = nullptr;
+        return rendered;
     }
 
 private:
@@ -142,6 +160,34 @@ AETHER_TEST(GameplayDebugger_FilterAndSelection) {
     CHECK(r.doc.Entities().size() == 1 && r.doc.Entities()[0].entity == r.other && r.doc.TotalEntities() == 1);
 }
 
+AETHER_TEST(GameplayDebugger_FindsNamedEntitiesAndKeepsTheNumericLabel) {
+    Rig r;
+    r.world.AddComponent<EntityName>(r.hero, EntityName{"Training ## Captain"});
+
+    r.doc.SetFilter("## cAPt");
+    r.doc.Rebuild();
+    CHECK(r.doc.Entities().size() == 1);
+    if (!r.doc.Entities().empty()) {
+        const DebugEntityRows& rows = r.doc.Entities().front();
+        CHECK(rows.entity == r.hero);
+        CHECK(rows.label == "Training ## Captain (Entity " + std::to_string(r.hero.index) + ")");
+        CHECK(rows.attributes.size() == 2 && rows.effects.size() == 2 && rows.abilities.size() == 1);
+    }
+
+    r.doc.SetFilter("Entity " + std::to_string(r.hero.index));
+    r.doc.Rebuild();
+    CHECK(r.doc.Entities().size() == 1 && r.doc.Entities().front().entity == r.hero);
+
+    r.doc.SetFilter("");
+    r.doc.Rebuild();
+    CHECK(r.doc.Entities().size() == 2 && r.doc.Entities().back().label == "Entity " + std::to_string(r.other.index));
+
+    HeadlessImGui imgui;
+    GameplayDebuggerPanel panel(r.doc);
+    const std::string rendered = imgui.CaptureText([&] { panel.Draw(); });
+    CHECK(rendered.find("Training ## Captain") != std::string::npos);
+}
+
 AETHER_TEST(GameplayDebugger_ActionsGoThroughTheSystems) {
     Rig r;
     r.attrs.ClearEvents();
@@ -158,6 +204,28 @@ AETHER_TEST(GameplayDebugger_ActionsGoThroughTheSystems) {
     CHECK(r.doc.RemoveTag(r.other, "State.Stunned").find("Removed") == 0 && r.doc.RemoveTag(r.other, "State.Stunned").find("doesn't have") != std::string::npos);
 }
 
+AETHER_TEST(GameplayDebugger_ActionsOnlyAffectHandlesOwnedByTheEntity) {
+    Rig r;
+    r.fx.Apply(r.other, "Burning");
+    r.ab.Grant(r.other, "Dash");
+    r.ab.TryActivate(r.other, "Dash");
+    const auto* effects = r.world.GetComponent<EffectContainer>(r.hero);
+    const auto* abilities = r.world.GetComponent<AbilityContainer>(r.hero);
+    if (!effects || effects->active.empty() || !abilities || abilities->active.empty()) { CHECK(false); return; }
+    const u32 haste = effects->active.front().handle;
+    const u32 dash = abilities->active.front().handle;
+
+    CHECK(r.doc.RemoveEffect(r.other, haste) == "No such effect.");
+    CHECK(r.doc.CancelAbility(r.other, dash) == "No such running ability.");
+    CHECK(Near(r.attrs.Get(r.hero, "Speed"), 10) && r.ab.IsActive(r.hero, "Dash"));
+    CHECK(r.world.GetComponent<EffectContainer>(r.other)->active.size() == 1 && r.ab.IsActive(r.other, "Dash"));
+
+    CHECK(r.doc.RemoveEffect(r.hero, haste) == "Removed the effect.");
+    CHECK(r.doc.CancelAbility(r.hero, dash) == "Cancelled the ability.");
+    CHECK(Near(r.attrs.Get(r.hero, "Speed"), 5) && !r.ab.IsActive(r.hero, "Dash"));
+    CHECK(r.world.GetComponent<EffectContainer>(r.other)->active.size() == 1 && r.ab.IsActive(r.other, "Dash"));
+}
+
 AETHER_TEST(GameplayDebugger_ActionsEditComponentsWithoutSystems) {
     Rig r;
     r.doc.SetSystems(nullptr, nullptr, nullptr);
@@ -165,6 +233,39 @@ AETHER_TEST(GameplayDebugger_ActionsEditComponentsWithoutSystems) {
     r.doc.Rebuild();
     CHECK(r.doc.RemoveEffect(r.hero, r.doc.Entities()[0].effects[1].handle).find("Removed the effect") == 0 && r.world.GetComponent<EffectContainer>(r.hero)->active.size() == 1);
     CHECK(r.doc.CancelAbility(r.hero, r.doc.Entities()[0].abilities[0].handle).find("Cancelled") == 0 && r.world.GetComponent<AbilityContainer>(r.hero)->active.empty());
+}
+
+AETHER_TEST(GameplayDebugger_SelectedOnlyControlsTheDisplayedRows) {
+    HeadlessImGui imgui;
+    Rig r;
+    GameplayDebuggerPanel panel(r.doc);
+    r.doc.Select(r.other);
+    ImVec2 checkbox{};
+    const auto draw = [&] {
+        ImGui::SetNextItemWidth(200.0f); // the filter sits just before the checkbox
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float half_frame = ImGui::GetFrameHeight() * 0.5f;
+        checkbox = ImVec2(start.x + 200.0f + ImGui::GetStyle().ItemSpacing.x + half_frame, start.y + half_frame);
+        panel.Draw();
+    };
+    imgui.Frame(draw);
+    CHECK(r.doc.Entities().size() == 2); // unchecked: do not filter to the selected entity
+    const auto toggle = [&] {
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddMousePosEvent(checkbox.x, checkbox.y);
+        imgui.Frame(draw);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        imgui.Frame(draw);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        imgui.Frame(draw);
+    };
+    toggle();
+    CHECK(r.doc.Entities().size() == 1 && r.doc.Entities().front().entity == r.other);
+    r.doc.Select(kNullEntity);
+    imgui.Frame(draw);
+    CHECK(r.doc.Entities().empty()); // do not silently widen a checked filter
+    toggle();
+    CHECK(r.doc.Entities().size() == 2);
 }
 
 AETHER_TEST(GameplayDebugger_PanelDrawsInEveryState) {
@@ -182,18 +283,140 @@ AETHER_TEST(GameplayDebugger_PanelDrawsInEveryState) {
     imgui.Frame([&] { panel.Draw(); }); // an entity went away between frames
     r.doc.Select(r.other);
     imgui.Frame([&] { panel.Draw(); });
-    CHECK(r.doc.Entities().empty());
+    CHECK(r.doc.Entities().size() == 1 && r.doc.Entities().front().entity == r.hero);
+}
+
+AETHER_TEST(GameplayDebugger_QueriesTheCurrentSourceAtDrawTime) {
+    EditorWorkspace ws;
+    const i64 tool = ws.FindTool("Gameplay Debugger");
+    CHECK(tool >= 0);
+    if (tool < 0) return;
+
+    World first, second;
+    AttributeSet first_attr, second_attr;
+    first_attr.Define("FirstPreviewCharge", 42);
+    second_attr.Define("SecondPreviewCharge", 84);
+    first.CreateEntity(first_attr);
+    second.CreateEntity(second_attr);
+    World* active = nullptr;
+    ws.SetGameplaySourceProvider([&] { return EditorWorkspace::GameplaySource{.world = active}; });
+    HeadlessImGui imgui;
+    const auto draw = [&] { return imgui.CaptureText([&] { ws.DrawTool(static_cast<usize>(tool)); }); };
+
+    CHECK(draw().find("Sample data only") != std::string::npos);
+    active = &first;
+    const auto one = draw();
+    CHECK(one.find("FirstPreviewCharge") != std::string::npos && one.find("Sample Hero") == std::string::npos);
+    active = &second;
+    const auto two = draw();
+    CHECK(two.find("SecondPreviewCharge") != std::string::npos && two.find("FirstPreviewCharge") == std::string::npos);
+    active = nullptr;
+    const auto stopped = draw();
+    CHECK(stopped.find("Sample Hero") != std::string::npos && stopped.find("SecondPreviewCharge") == std::string::npos);
+}
+
+AETHER_TEST(GameplayDebugger_AHeldTagActionDoesNotCrossTargets) {
+    enum class Replacement { World, Runtime, Entity };
+    for (const auto replacement : {Replacement::World, Replacement::Runtime, Replacement::Entity}) {
+        EditorWorkspace ws;
+        const i64 tool = ws.FindTool("Gameplay Debugger");
+        if (tool < 0) { CHECK(false); return; }
+        const GameplayTag probe = GameplayTag::Make("State.Probe");
+        TagContainer tags;
+        CHECK(tags.Add(probe));
+        World first, second;
+        const Entity a = first.CreateEntity(tags);
+        const Entity b = second.CreateEntity(tags);
+        CHECK(a == b); // unrelated actors have identical runtime handles on purpose
+        World* active = &first;
+        u64 generation = 1;
+        ws.SetGameplaySourceProvider([&] {
+            return EditorWorkspace::GameplaySource{.world = active, .world_generation = generation};
+        });
+
+        HeadlessImGui imgui;
+        ImVec2 button{};
+        const auto draw = [&] {
+            const auto start = ImGui::GetCursorScreenPos();
+            ws.DrawTool(static_cast<usize>(tool));
+            // The single tag row precedes the Add tag input/button row.
+            const auto& style = ImGui::GetStyle();
+            button.x = start.x + ImGui::GetFontSize() + ImGui::CalcTextSize("State.Probe  x1").x +
+                       3.0f * style.FramePadding.x + style.ItemSpacing.x + ImGui::CalcTextSize("-").x * 0.5f;
+            button.y = ImGui::GetItemRectMin().y - style.FramePadding.y - style.ItemSpacing.y -
+                       ImGui::GetFontSize() * 0.5f;
+        };
+        auto& io = ImGui::GetIO();
+        imgui.Frame(draw);
+        io.AddMousePosEvent(button.x, button.y);
+        imgui.Frame(draw);
+        const auto hovered = ImGui::GetHoveredID();
+        if (!hovered) { CHECK(hovered != 0); return; }
+        io.AddMouseButtonEvent(0, true);
+        imgui.Frame(draw);
+        CHECK(ImGui::GetActiveID() == hovered);
+        Entity target = a;
+        switch (replacement) {
+            case Replacement::World: active = &second; target = b; break;
+            case Replacement::Runtime: ++generation; break; // same pointer/handle, different provider lifetime
+            case Replacement::Entity:
+                first.DestroyEntity(a);
+                target = first.CreateEntity(tags);
+                CHECK(target.index == a.index && target.generation != a.generation);
+                break;
+        }
+        io.AddMouseButtonEvent(0, false);
+        imgui.Frame(draw);
+        if (replacement == Replacement::World) CHECK(first.GetComponent<TagContainer>(a)->HasTagExact(probe));
+        const bool survived = active->GetComponent<TagContainer>(target)->HasTagExact(probe);
+        CHECK(survived);
+        if (!survived) continue;
+
+        // A fresh click on the replacement still works through the provider's pointer cleanup.
+        io.AddMouseButtonEvent(0, true);
+        imgui.Frame(draw);
+        io.AddMouseButtonEvent(0, false);
+        imgui.Frame(draw);
+        CHECK(!active->GetComponent<TagContainer>(target)->HasTagExact(probe));
+    }
 }
 
 AETHER_TEST(GameplayDebugger_WorkspaceHasTheTool) {
     EditorWorkspace ws;
     const i64 tool = ws.FindTool("Gameplay Debugger");
     CHECK(tool >= 0 && std::string(ws.ToolCategory(static_cast<usize>(tool))) == "Debug");
+    if (tool < 0) return;
     HeadlessImGui imgui;
-    imgui.Frame([&] { ws.DrawTool(static_cast<usize>(tool)); }); // the built-in sample world
+    std::string rendered;
+    const auto draw = [&] { rendered = imgui.CaptureText([&] { ws.DrawTool(static_cast<usize>(tool)); }); };
+    constexpr const char* sample = "Sample data only. No project gameplay world is attached.";
+    constexpr const char* attached = "Attached gameplay world.";
+    draw();
+    CHECK(rendered.find(sample) != std::string::npos);
+    CHECK(rendered.find("Sample Hero") != std::string::npos);
+    CHECK(rendered.find("Health") != std::string::npos);
+
+    // Pressing Play does not by itself supply the debugger with a running world.
+    ws.Scene().Document().Play();
+    draw();
+    CHECK(rendered.find(sample) != std::string::npos);
+    CHECK(rendered.find(attached) == std::string::npos);
+
     World other;
-    ws.SetGameplayWorld(&other);
-    imgui.Frame([&] { ws.DrawTool(static_cast<usize>(tool)); });
+    AttributeSystem attributes(other);
+    const Entity entity = other.CreateEntity(Transform{Vec3(), Quaternion::Identity()});
+    attributes.Define(entity, "DebugProbeCharge", 42);
+    ws.SetGameplayWorld(&other, &attributes);
+    draw();
+    CHECK(rendered.find(attached) != std::string::npos);
+    CHECK(rendered.find(sample) == std::string::npos);
+    CHECK(rendered.find("DebugProbeCharge") != std::string::npos);
+    CHECK(rendered.find("Health") == std::string::npos);
+
     ws.SetGameplayWorld(nullptr);
-    imgui.Frame([&] { ws.DrawTool(static_cast<usize>(tool)); });
+    ws.Scene().Document().Stop();
+    draw();
+    CHECK(rendered.find(sample) != std::string::npos);
+    CHECK(rendered.find("Health") != std::string::npos);
+    CHECK(rendered.find("DebugProbeCharge") == std::string::npos);
 }

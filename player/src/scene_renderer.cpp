@@ -1,4 +1,6 @@
 #include "aether/player/scene_renderer.h"
+#include "subtitle_hud.h"
+#include "pause_menu_layout.h"
 
 #include "aether/player/graph_material.h"
 #include "aether/renderer/material_codegen.h"
@@ -7,6 +9,7 @@
 #include "aether/renderer/decal.h"
 
 #include "aether/assets/gltf_loader.h"
+#include "aether/assets/glb_view.h"
 #include "aether/assets/skinning.h"
 #include "aether/job/job_system.h"
 #include "aether/assets/image.h"
@@ -1270,8 +1273,24 @@ struct SceneRenderer::Impl {
     std::unique_ptr<JobSystem> skin_jobs;
     bool legacy_hud = false; // the AETHER-01 HUD, drawn when the game has no UI of its own
     SampledTextureHandle white_texture;
-    SampledTextureHandle font_texture_handle;
-    std::unique_ptr<ui::SdfFont> hud_font;
+    struct HudAtlas {
+        SampledTextureHandle texture;
+        bool upload_failed = false;
+    };
+    // Draw-list-only IDs, resolved into RHI handles before submission. A
+    // face keeps its identity even when its atlas gets a new texture.
+    static constexpr u32 kFirstHudAtlasId = 0xFFFFFFFEu;
+    static constexpr std::array<const char*, 2> kHudFacePaths = {
+        "fonts/Roboto-Medium.ttf", "Fonts/NotoSansKhmer-Regular.ttf"};
+    // Viewports can retain this CPU-only bundle when they tick without a
+    // draw, or outlive the renderer. Texture handles stay in the renderer.
+    struct HudFonts {
+        std::array<std::unique_ptr<ui::SdfFont>, kHudFacePaths.size()> faces;
+        std::optional<ui::FallbackFont> fallback;
+    };
+    std::array<HudAtlas, kHudFacePaths.size()> hud_atlases;
+    std::shared_ptr<HudFonts> hud_fonts;
+    std::shared_ptr<const ui::Font> hud_font;
     std::unordered_map<std::string, Model> models;
     std::unordered_map<std::string, sprite2d::SpriteAtlas> sprite_atlases;
     std::unordered_map<std::string, sprite2d::Tileset> sprite_tilesets;
@@ -1280,15 +1299,16 @@ struct SceneRenderer::Impl {
     u32 sampled_texture_count = 0;
     u32 seen_critical_pressure = 0;
     f32 view_distance = 0.0f;
-    // Virtual geometry, stage 4 (docs/design/VIRTUAL_GEOMETRY.md). Opt-in: AETHER_VIRTUAL_GEOMETRY=1 builds a cluster hierarchy for each still, opaque primitive of at least
-    // AETHER_VIRTUAL_GEOMETRY_MIN_TRIANGLES (default 20000) when its model loads, and each frame the GPU picks the clusters whose error projects to at most
+    // Virtual geometry, stage 4 (docs/design/VIRTUAL_GEOMETRY.md). Opt-in: AETHER_VIRTUAL_GEOMETRY=1 loads or builds a hierarchy for each still, opaque primitive of at least
+    // AETHER_VIRTUAL_GEOMETRY_MIN_TRIANGLES (default 20000), and each frame the GPU picks the clusters whose error projects to at most
     // AETHER_VIRTUAL_GEOMETRY_PIXELS (default 1) for each such draw seen by the main camera; the main colour pass draws them with one indirect draw. Shadows, the water's
     // mirror, TAA's velocity and ray tracing keep the whole mesh.
     struct VirtualGeometryState {
         bool enabled = false;
         f32 pixels = 1.0f;
         u32 min_triangles = 20000;
-        u32 primitives = 0;                                       // built so far
+        u32 primitives = 0;                                       // uploaded so far
+        u32 baked_primitives = 0;
         std::vector<std::unique_ptr<ICommandList>> compute_lists; // per frame slot
         std::vector<u64> compute_fences;                          // the fence of each slot's last submission (0: none)
         std::vector<std::vector<std::pair<ClusterModel*, ClusterCullPass*>>> last_draws; // per slot: what its last frame drew through the cluster path
@@ -1363,7 +1383,7 @@ struct SceneRenderer::Impl {
         for (BufferHandle& buffer : light_buffers) free_buffer(buffer);
         for (BufferHandle& buffer : motion_position_buffers) free_buffer(buffer);
         for (auto& [path, texture] : textures) free_texture(texture);
-        free_texture(font_texture_handle);
+        for (HudAtlas& atlas : hud_atlases) free_texture(atlas.texture);
         free_texture(white_texture);
         if (reflection_texture.IsValid()) device.DestroyTexture(reflection_texture);
         for (PipelineHandle* handle : {&pipeline, &transparent_pipeline, &culled_pipeline, &transparent_culled_pipeline, &hud_pipeline, &reflection_pipeline}) {
@@ -1535,49 +1555,31 @@ struct SceneRenderer::Impl {
         hud_desc.enable_blending = true;
         hud_pipeline = device.CreatePipeline(hud_desc, swap_chain);
 
-        std::vector<u8> font_bytes;
-        // Projects are not required to carry the legacy AETHER-01 Roboto
-        // payload. Prefer it when present, then use a Khmer-capable project
-        // font so a localized game doesn't start with an invisible UI.
-        std::string hud_font_path = "fonts/Roboto-Medium.ttf";
-        if (!package.ReadContent(hud_font_path, font_bytes)) {
-            hud_font_path = "Fonts/NotoSansKhmer-Regular.ttf";
-            (void)package.ReadContent(hud_font_path, font_bytes);
-        }
-        if (!font_bytes.empty()) {
+        auto fonts = std::make_shared<HudFonts>();
+        std::vector<const ui::Font*> faces;
+        for (u32 i = 0; i < hud_atlases.size(); ++i) {
+            std::vector<u8> font_bytes;
+            if (!package.ReadContent(kHudFacePaths[i], font_bytes)) continue;
             std::string error;
-            hud_font = ui::SdfFont::FromMemory(std::move(font_bytes), {}, &error);
-            if (hud_font) {
-                // The font atlas is uploaded once here, so preload the compact
-                // shared Latin UI alphabet and Evervale's Khmer title strings.
-                // Projects may still supply Roboto for the legacy HUD; the
-                // fallback Noto font makes the localization path usable.
-                hud_font->Prewarm(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
-                hud_font->Prewarm("អេវើវេលការចាប់ផ្តើមថ្មីនៅជ្រលងភ្នំដ៏រស់រវើកចាប់ផ្តើមដំណើរបន្តភាសាអង់គ្លេសខ្មែរកសិដ្ឋានរបស់អ្នកល្បឿនរឿងរ៉ាវ");
-                const auto& atlas = hud_font->AtlasPixels();
-                std::vector<u8> rgba(atlas.size() * 4);
-                for (usize i = 0; i < atlas.size(); ++i) {
-                    rgba[i * 4] = atlas[i];
-                    rgba[i * 4 + 1] = atlas[i];
-                    rgba[i * 4 + 2] = atlas[i];
-                    rgba[i * 4 + 3] = 255;
-                }
-                const SampledTextureHandle font_texture = device.CreateTexture(
-                    static_cast<u32>(hud_font->AtlasWidth()), static_cast<u32>(hud_font->AtlasHeight()), rgba.data());
-                if (font_texture.IsValid()) {
-                    ++sampled_texture_count;
-                    font_texture_handle = font_texture;
-                    hud_font->SetTexture(font_texture.index);
-                } else {
-                    AETHER_LOG_WARN("PlayerRenderer", "Couldn't upload the AETHER-01 HUD font atlas");
-                    hud_font.reset();
-                }
-            } else {
-                AETHER_LOG_WARN("PlayerRenderer", "Couldn't load UI font '%s': %s", hud_font_path.c_str(), error.c_str());
+            auto& face = fonts->faces[i];
+            face = ui::SdfFont::FromMemory(std::move(font_bytes), {}, &error);
+            if (!face) {
+                AETHER_LOG_WARN("PlayerRenderer", "Couldn't load UI font '%s': %s", kHudFacePaths[i], error.c_str());
+                continue; // An invalid preferred face must not block the next one.
             }
+            face->SetTexture(kFirstHudAtlasId + i);
+            faces.push_back(face.get());
+        }
+        if (!faces.empty()) {
+            // Keep the first face's line metrics and fall back per codepoint.
+            fonts->fallback.emplace(std::move(faces));
+            hud_fonts = std::move(fonts);
+            hud_font = std::shared_ptr<const ui::Font>(hud_fonts, &*hud_fonts->fallback);
+            for (u32 cp = 32; cp <= 126; ++cp) (void)hud_font->GlyphOf(cp, 48);
+        } else if (legacy_hud) {
+            AETHER_LOG_WARN("PlayerRenderer", "Cooked package has no usable Roboto or Khmer font; HUD text is unavailable");
         } else {
-            if (legacy_hud) AETHER_LOG_WARN("PlayerRenderer", "Cooked package has no Roboto or Khmer fallback font; HUD text is unavailable");
-            else AETHER_LOG_INFO("PlayerRenderer", "Cooked package has no Roboto or Khmer fallback font; UI text is unavailable");
+            AETHER_LOG_INFO("PlayerRenderer", "Cooked package has no usable Roboto or Khmer font; UI text is unavailable");
         }
     }
 
@@ -1619,33 +1621,94 @@ struct SceneRenderer::Impl {
         return items;
     }
 
-    void DrawHud(Game& game, ICommandList& commands) {
-        if (!hud_font) return;
-        const World& world = game.GetWorld();
-        const f32 width = static_cast<f32>(swap_chain.Width());
-        const f32 height = static_cast<f32>(swap_chain.Height());
-        if (width <= 0 || height <= 0) return;
+    bool UploadHudAtlas(u32 i) {
+        HudAtlas& atlas = hud_atlases[i];
+        ui::SdfFont& font = *hud_fonts->faces[i];
+        if (atlas.texture.IsValid() && !font.Dirty()) return true;
+        const auto& pixels = font.AtlasPixels();
+        std::vector<u8> rgba(pixels.size() * 4, 255);
+        for (usize pixel = 0; pixel < pixels.size(); ++pixel) {
+            rgba[pixel * 4] = rgba[pixel * 4 + 1] = rgba[pixel * 4 + 2] = pixels[pixel];
+        }
+        const SampledTextureHandle texture = device.CreateTexture(
+            static_cast<u32>(font.AtlasWidth()), static_cast<u32>(font.AtlasHeight()), rgba.data());
+        if (!texture.IsValid()) {
+            if (!atlas.upload_failed)
+                AETHER_LOG_WARN("PlayerRenderer", "Couldn't upload HUD font atlas '%s'; retrying", kHudFacePaths[i]);
+            atlas.upload_failed = true;
+            return false;
+        }
+        if (atlas.texture.IsValid()) device.DestroyTexture(atlas.texture); // retire after in-flight frames
+        else ++sampled_texture_count;
+        atlas.texture = texture;
+        font.ClearDirty();
+        atlas.upload_failed = false;
+        return true;
+    }
 
-        // A game with its own UI (WidgetComponent layouts) shows that, not the built-in HUD, which belongs to AETHER-01.
+    ui::DrawList PrepareHud(Game& game) {
+        if (!hud_font) return {};
+        const f32 width = static_cast<f32>(swap_chain.Width()), height = static_cast<f32>(swap_chain.Height());
+        if (width <= 0 || height <= 0) return {};
+
+        const auto atlas_heights = [&] {
+            std::array<i32, kHudFacePaths.size()> heights{};
+            for (u32 i = 0; i < hud_atlases.size(); ++i) {
+                if (const auto& face = hud_fonts->faces[i]) heights[i] = face->AtlasHeight();
+            }
+            return heights;
+        };
+        ui::DrawList list;
+        for (;;) {
+            const auto before = atlas_heights();
+            list = BuildHud(game, width, height);
+            // Any face can grow after earlier quads were painted. Repaint
+            // using the final texture dimensions of all faces.
+            if (before == atlas_heights()) break;
+        }
+
+        const auto is_hud_glyph = [](const ui::DrawQuad& quad) {
+            return quad.sdf_range > 0.0f && quad.texture >= kFirstHudAtlasId;
+        };
+        std::array<bool, kHudFacePaths.size()> needed{}, uploaded{};
+        for (const ui::DrawQuad& quad : list.quads) {
+            if (is_hud_glyph(quad)) needed[quad.texture - kFirstHudAtlasId] = true;
+        }
+        for (u32 i = 0; i < hud_atlases.size(); ++i) {
+            if (needed[i]) uploaded[i] = UploadHudAtlas(i);
+        }
+        // An upload failure suppresses only that face. Other glyphs and
+        // images can still be submitted, and the dirty atlas is retried.
+        std::erase_if(list.quads, [&](const ui::DrawQuad& quad) {
+            return is_hud_glyph(quad) && !uploaded[quad.texture - kFirstHudAtlasId];
+        });
+        for (ui::DrawQuad& quad : list.quads) {
+            if (is_hud_glyph(quad)) quad.texture = hud_atlases[quad.texture - kFirstHudAtlasId].texture.index;
+            else if (quad.sdf_range <= 0.0f && quad.texture != 0) {
+                // Resolve the authored asset using this game's current locale
+                // before the path-keyed cache. No layout rebuild on language changes.
+                const std::string path = game.LocalizedAsset(game.UiImagePath(quad.texture));
+                SampledTextureHandle texture;
+                quad.texture = LoadTexture(path, texture) ? texture.index : 0;
+            }
+        }
+        return list;
+    }
+
+    ui::DrawList BuildHud(Game& game, f32 width, f32 height) {
+        const World& world = game.GetWorld();
+        // A game with its own UI shows that instead of the legacy AETHER-01 HUD.
         if (ui::Viewport* viewport = game.Ui(); viewport != nullptr && viewport->LayerCount() > 0) {
             viewport->SetSize({width, height});
-            viewport->Layout(*hud_font);
+            viewport->LayoutForDisplay(hud_font);
             ui::DrawList list = viewport->Paint(*hud_font);
-            // Image quads carry the game's image id; make each a texture (text quads are distance-field ones and keep the font's).
-            for (ui::DrawQuad& quad : list.quads) {
-                if (quad.texture == 0 || quad.sdf_range > 0.0f) continue;
-                SampledTextureHandle texture;
-                quad.texture = LoadTexture(game.UiImagePath(quad.texture), texture) ? texture.index : 0; // 0: drawn as its tint
-            }
             AddSubtitle(game, list, width, height);
-            SubmitHudQuads(commands, list, width, height);
-            return;
+            return list;
         }
         if (!legacy_hud) {
             ui::DrawList list;
             AddSubtitle(game, list, width, height);
-            if (!list.quads.empty()) SubmitHudQuads(commands, list, width, height);
-            return;
+            return list;
         }
 
         const auto read_attribute = [&](Entity entity, const char* name, f32 fallback) {
@@ -1903,27 +1966,33 @@ struct SceneRenderer::Impl {
         }
 
         if (menu_state != 0) {
-            const f32 mx = std::max(24.0f, width * 0.5f - 240.0f);
-            const f32 my = std::max(24.0f, height * 0.5f - 190.0f);
-            solid(mx, my, 480, 380, {0.015f, 0.035f, 0.055f, 0.97f});
-            solid(mx, my, 3, 380, cyan);
-            text(menu_state == 2 ? "AUDIO SETTINGS" : menu_state == 3 ? "CONTROLS" : campaign_act > 0 ? "PAUSED / AETHER-01" : "PAUSED / FIRST CONTACT",
-                 mx + 24, my + 20, 23, pale, 430);
+            const PauseMenuLayout menu(width, height);
+            const auto menu_solid = [&](f32 x, f32 y, f32 w, f32 h, ui::Color color) {
+                list.AddQuad(menu.Place(x, y, w, h), color);
+            };
+            const auto menu_text = [&](std::string_view value, f32 x, f32 y, f32 size, ui::Color color, f32 text_width) {
+                menu.Text(list, *hud_font, value, x, y, size, color, text_width);
+            };
+            if (menu.Compact()) list.PushClip(menu.panel);
+            menu_solid(0, 0, PauseMenuLayout::kWidth, PauseMenuLayout::kHeight, {0.015f, 0.035f, 0.055f, 0.97f});
+            menu_solid(0, 0, 3, PauseMenuLayout::kHeight, cyan);
+            menu_text(menu_state == 2 ? "AUDIO SETTINGS" : menu_state == 3 ? "CONTROLS" : campaign_act > 0 ? "PAUSED / AETHER-01" : "PAUSED / FIRST CONTACT",
+                 24, 20, 23, pale, 430);
             if (menu_state == 1) {
                 const char* rows[] = {"RESUME", "AUDIO SETTINGS", "CONTROLS", "LOAD CHECKPOINT", "NEW GAME", "QUIT"};
                 for (i32 i = 0; i < 6; ++i) {
-                    if (i == menu_row) solid(mx + 20, my + 66 + i * 37.0f, 440, 33, dim);
-                    text(rows[i], mx + 34, my + 70 + i * 37.0f, 17, i == menu_row ? cyan : pale, 410);
+                    if (i == menu_row) menu_solid(20, 66 + i * 37.0f, 440, 33, dim);
+                    menu_text(rows[i], 34, 70 + i * 37.0f, 17, i == menu_row ? cyan : pale, 410);
                 }
             } else if (menu_state == 2) {
                 const auto& settings = game.Settings().Get();
                 const f32 volumes[] = {settings.master, settings.music, settings.sfx, settings.voice};
                 const char* rows[] = {"MASTER", "MUSIC", "SFX", "VOICE", "BACK"};
                 for (i32 i = 0; i < 5; ++i) {
-                    if (i == menu_row) solid(mx + 20, my + 66 + i * 42.0f, 440, 36, dim);
-                    text(rows[i], mx + 34, my + 72 + i * 42.0f, 17, i == menu_row ? cyan : pale, 290);
-                    if (i < 4) text(std::to_string(static_cast<i32>(std::round(volumes[i] * 100))) + "%",
-                                    mx + 366, my + 72 + i * 42.0f, 17, cyan, 70);
+                    if (i == menu_row) menu_solid(20, 66 + i * 42.0f, 440, 36, dim);
+                    menu_text(rows[i], 34, 72 + i * 42.0f, 17, i == menu_row ? cyan : pale, 290);
+                    if (i < 4) menu_text(std::to_string(static_cast<i32>(std::round(volumes[i] * 100))) + "%",
+                                    366, 72 + i * 42.0f, 17, cyan, 70);
                 }
             } else if (menu_state == 3) {
                 const std::vector<Game::RebindableInput> bindings = game.RebindableInputs();
@@ -1932,50 +2001,45 @@ struct SceneRenderer::Impl {
                 const i32 first = std::min(std::max(0, menu_row - 5), std::max(0, item_count - 6));
                 for (i32 visible = 0; visible < 6 && first + visible < item_count; ++visible) {
                     const i32 index = first + visible;
-                    const f32 y = my + 66 + visible * 36.0f;
-                    if (index == menu_row) solid(mx + 20, y, 440, 32, dim);
+                    const f32 y = 66 + visible * 36.0f;
+                    if (index == menu_row) menu_solid(20, y, 440, 32, dim);
                     if (index < binding_count) {
                         const Game::RebindableInput& binding = bindings[static_cast<usize>(index)];
                         std::string label = binding.context + " / " + binding.action;
                         if (binding.slot > 0) label += " [" + std::to_string(binding.slot + 1) + "]";
-                        text(label, mx + 30, y + 7, 14, index == menu_row ? cyan : pale, 285);
+                        menu_text(label, 30, y + 7, 14, index == menu_row ? cyan : pale, 285);
                         std::string key = input::KeyName(binding.current_key);
                         if (binding.current_key != binding.default_key) key += " *";
-                        text(key, mx + 330, y + 7, 14, cyan, 112);
+                        menu_text(key, 330, y + 7, 14, cyan, 112);
                     } else {
                         const char* label = index == binding_count ? "RESET ALL TO DEFAULTS" : "BACK";
-                        text(label, mx + 30, y + 7, 14, index == menu_row ? cyan : pale, 400);
+                        menu_text(label, 30, y + 7, 14, index == menu_row ? cyan : pale, 400);
                     }
                 }
             } else {
                 const char* rows[] = {"WASD / LEFT STICK: MOVE", "MOUSE / RIGHT STICK: LOOK", "LEFT CLICK / RT: FIRE",
                     campaign_act > 0 ? "1-5 WEAPONS / SHIFT DASH / Q PULSE" : "1 2 3 / D-PAD: WEAPONS", "R / X: RELOAD    SPACE / A: JUMP", "E / B: INTERACT    F5: CHECKPOINT"};
-                for (i32 i = 0; i < 6; ++i) text(rows[i], mx + 24, my + 73 + i * 35.0f, 15, pale, 432);
+                for (i32 i = 0; i < 6; ++i) menu_text(rows[i], 24, 73 + i * 35.0f, 15, pale, 432);
             }
-            text(settings_status == 3 ? "PRESS A KEY OR PAD BUTTON  ·  ESC CANCEL" :
+            menu_text(settings_status == 3 ? "PRESS A KEY OR PAD BUTTON  ·  ESC CANCEL" :
                  settings_status == 2 ? "SHARED BINDING SAVED" :
                  settings_status == -1 ? "SETTINGS SAVE FAILED" : settings_status == -2 ? "NO CHECKPOINT YET" :
                  settings_status == 1 ? "SETTINGS SAVED" : "SIMULATION PAUSED",
-                 mx + 24, my + 310, 13, settings_status < 0 ? red : muted, 430);
-            text(menu_state == 2 ? "LEFT/RIGHT ADJUST   ESC BACK" : menu_state == 3 ?
+                 24, 310, 13, settings_status < 0 ? red : muted, 430);
+            menu_text(menu_state == 2 ? "LEFT/RIGHT ADJUST   ESC BACK" : menu_state == 3 ?
                  "UP/DOWN SELECT  ENTER REBIND  DEL RESET  ESC BACK" : "ARROWS SELECT   ENTER CONFIRM   ESC BACK",
-                 mx + 24, my + 344, 12, muted, 435);
+                 24, 344, 12, muted, 435);
+            if (menu.Compact()) list.PopClip();
         }
         AddSubtitle(game, list, width, height);
-        SubmitHudQuads(commands, list, width, height);
+        return list;
     }
 
     // The dialogue line a sequence's Subtitle track shows (Game::Subtitle, already
     // translated and empty when the setting hides subtitles), low and centred.
     void AddSubtitle(const Game& game, ui::DrawList& list, f32 width, f32 height) {
         const std::string& line = game.Subtitle();
-        if (line.empty()) return;
-        const f32 box = std::min(720.0f, width - 48.0f);
-        const f32 x = (width - box) * 0.5f, y = height * 0.88f;
-        list.AddQuad({x, y, box, 54}, {0.0f, 0.0f, 0.0f, 0.72f});
-        const std::string& speaker = game.SubtitleSpeaker();
-        if (!speaker.empty()) list.AddText(*hud_font, speaker, 12, {x + 16, y + 6, box - 32, 18}, {0.18f, 0.82f, 0.95f, 1.0f});
-        list.AddText(*hud_font, line, 17, {x + 16, y + (speaker.empty() ? 16.0f : 24.0f), box - 32, 23}, {1.0f, 1.0f, 1.0f, 1.0f});
+        DrawSubtitle(list, *hud_font, line, game.SubtitleSpeaker(), width, height);
     }
 
     // Draws a UI draw list (quads in pixels, each clipped) with the HUD pipeline.
@@ -2148,7 +2212,7 @@ struct SceneRenderer::Impl {
     // An image embedded in a model's buffer (images[i].bufferView), decoded and uploaded with its mips like LoadTexture's, cached
     // under `key` (the model's path and the image's index).
     bool LoadEmbeddedTexture(const std::string& key, const json& document, usize view_index, const std::vector<std::vector<u8>>& buffers,
-                             SampledTextureHandle& out, assets::MipFilter filter) {
+                             std::span<const u8> glb_bin, SampledTextureHandle& out, assets::MipFilter filter) {
         const std::string cache_key = key + (filter == assets::MipFilter::Srgb ? "" : filter == assets::MipFilter::NormalMap ? "#normal" : "#linear");
         if (const auto found = textures.find(cache_key); found != textures.end()) {
             out = found->second;
@@ -2165,9 +2229,12 @@ struct SceneRenderer::Impl {
         const usize offset = view.value("byteOffset", usize(0));
         const usize length = view.value("byteLength", usize(0));
         assets::ImageData image;
-        if (buffer_index >= buffers.size() || length == 0 || offset > buffers[buffer_index].size() ||
-            length > buffers[buffer_index].size() - offset ||
-            !assets::DecodeImageFromMemory(std::span<const u8>(buffers[buffer_index].data() + offset, length), image)) {
+        std::span<const u8> bytes;
+        if (buffer_index < buffers.size()) {
+            bytes = buffer_index == 0 && !glb_bin.empty() ? glb_bin : std::span<const u8>(buffers[buffer_index]);
+        }
+        if (length == 0 || offset > bytes.size() || length > bytes.size() - offset ||
+            !assets::DecodeImageFromMemory(bytes.subspan(offset, length), image)) {
             AETHER_LOG_WARN("PlayerRenderer", "Couldn't decode embedded texture '%s'; using the white fallback", key.c_str());
             textures.emplace(cache_key, white_texture);
             return false;
@@ -2191,12 +2258,11 @@ struct SceneRenderer::Impl {
             AETHER_LOG_WARN("PlayerRenderer", "Couldn't read cooked model '%s'", path.c_str());
             return false;
         }
-        // A .glb: its JSON chunk is the document and its BIN chunk becomes buffer 0's data URI (the parser below reads only
-        // self-contained documents).
+        // A GLB can lend buffer 0 to the texture decoder while source is alive.
         std::string glb_json;
-        std::vector<u8> glb_bin;
+        std::span<const u8> glb_bin;
         const bool glb = source.size() >= 4 && std::memcmp(source.data(), "glTF", 4) == 0;
-        if (glb && !assets::ReadGlbChunks(source, glb_json, glb_bin)) {
+        if (glb && !assets::ViewGlbChunks(source, glb_json, glb_bin)) {
             AETHER_LOG_WARN("PlayerRenderer", "Cooked model '%s' isn't a valid GLB", path.c_str());
             return false;
         }
@@ -2210,14 +2276,15 @@ struct SceneRenderer::Impl {
         }
         if (glb && !document.is_discarded() && document.is_object() && document.contains("buffers") && document["buffers"].is_array() &&
             !document["buffers"].empty() && document["buffers"][0].is_object() && !document["buffers"][0].contains("uri")) {
-            json& buffer = document["buffers"][0];
-            // The data URI holds byteLength exactly (the chunk's alignment padding is not the buffer's).
+            const json& buffer = document["buffers"][0];
+            // Buffer views must not include the BIN chunk's alignment padding.
             if (buffer.contains("byteLength") && buffer["byteLength"].is_number_unsigned()) {
                 const usize declared = buffer["byteLength"].get<usize>();
-                if (declared <= glb_bin.size()) glb_bin.resize(declared);
+                if (declared <= glb_bin.size()) glb_bin = glb_bin.first(declared);
             }
             parse_glb = true; // the file as it is: buffer 0 is its BIN chunk
-            buffer_bytes[0] = std::move(glb_bin);
+        } else {
+            glb_bin = {}; // no embedded buffer 0; use the existing owned URI buffers
         }
         if (document.is_discarded() || !document.is_object()) {
             AETHER_LOG_WARN("PlayerRenderer", "Cooked model '%s' isn't valid glTF JSON", path.c_str());
@@ -2291,7 +2358,7 @@ struct SceneRenderer::Impl {
             const json& image = document["images"][image_index];
             if (image.contains("bufferView") && image["bufferView"].is_number_unsigned()) {
                 return LoadEmbeddedTexture(path + "#image" + std::to_string(image_index), document, image["bufferView"].get<usize>(),
-                                           buffer_bytes, texture, filter);
+                                           buffer_bytes, glb_bin, texture, filter);
             }
             if (!image.contains("uri") || !image["uri"].is_string()) return false;
             const std::string uri = image["uri"].get<std::string>();
@@ -2334,11 +2401,16 @@ struct SceneRenderer::Impl {
 
         std::vector<SampledTextureHandle> extension_textures;
         out.meshes.resize(out.scene.meshes.size());
+        const bool cluster_rendering = vg.enabled && device.SupportsIndirectCount() && device.SupportsIndirectDraw();
+        const GameManifest::Asset* model_asset = cluster_rendering ? package.FindAsset(path) : nullptr;
         for (usize mesh_index = 0; mesh_index < out.scene.meshes.size(); ++mesh_index) {
             const auto& source_mesh = out.scene.meshes[mesh_index];
             auto& destination_mesh = out.meshes[mesh_index];
             destination_mesh.reserve(source_mesh.primitives.size());
-            for (const assets::GltfPrimitive& primitive : source_mesh.primitives) {
+            cook::CookedMesh baked_mesh;
+            bool tried_baked_mesh = false;
+            for (usize primitive_index = 0; primitive_index < source_mesh.primitives.size(); ++primitive_index) {
+                const auto& primitive = source_mesh.primitives[primitive_index];
                 if (primitive.vertices.empty() || primitive.indices.empty()) continue;
                 std::vector<SceneVertex> vertices;
                 vertices.reserve(primitive.vertices.size());
@@ -2349,11 +2421,11 @@ struct SceneRenderer::Impl {
                                         {vertex.tangent[0], vertex.tangent[1], vertex.tangent[2], vertex.tangent[3]}});
                 }
                 Primitive draw;
-                draw.bind_pose_vertices = vertices;
-                draw.animated_vertices = vertices;
                 const bool has_skinning = primitive.joint_indices.size() == vertices.size() &&
                                           primitive.joint_weights.size() == vertices.size() && !vertices.empty();
                 if (has_skinning) {
+                    // Only skinning needs a retained CPU pose and writable deformation buffer.
+                    draw.animated_vertices = vertices;
                     const u32 frame_count = std::max(swap_chain.BufferCount(), 1u);
                     draw.frame_vertex_buffers.reserve(frame_count);
                     for (u32 frame = 0; frame < frame_count; ++frame) {
@@ -2378,6 +2450,7 @@ struct SceneRenderer::Impl {
                     AETHER_LOG_INFO("PlayerRenderer", "Skinned primitive: %zu vertices, per-frame vertex buffers %u..%u",
                                     vertices.size(), draw.frame_vertex_buffers.front().index,
                                     draw.frame_vertex_buffers.back().index);
+                    draw.bind_pose_vertices = std::move(vertices);
                 } else {
                     draw.vertices = device.CreateVertexBuffer(vertices.data(), vertices.size() * sizeof(SceneVertex));
                     draw.vertex_count = static_cast<u32>(vertices.size());
@@ -2457,44 +2530,33 @@ struct SceneRenderer::Impl {
                 } else {
                     draw.base_color_texture = white_texture;
                 }
-                if (vg.enabled && !has_skinning && draw.wind_level == 0 && !draw.water && draw.alpha_mode == assets::MaterialAlphaMode::Opaque &&
-                    primitive.indices.size() / 3 >= vg.min_triangles && device.SupportsIndirectCount() && device.SupportsIndirectDraw()) {
-                    std::vector<Vec3> positions;
-                    positions.reserve(vertices.size());
-                    for (const SceneVertex& v : vertices) positions.push_back(Vec3(v.position[0], v.position[1], v.position[2]));
-                    // A model is often stored with a vertex for every corner of every triangle, which leaves the cluster builder no neighbours to merge. Vertices with the same
-                    // position, normal and UV stand for each other, and the hierarchy is built on the first of each. Their tangents may differ a little (they are made a
-                    // triangle at a time): the first one's is used, which only matters to a normal-mapped surface. A hard edge or a UV seam keeps its separate vertices.
-                    constexpr usize kWeldBytes = offsetof(SceneVertex, tangent);
-                    std::vector<u32> order(vertices.size());
-                    for (usize i = 0; i < order.size(); ++i) order[i] = static_cast<u32>(i);
-                    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) {
-                        const int c = std::memcmp(&vertices[a], &vertices[b], kWeldBytes);
-                        return c != 0 ? c < 0 : a < b;
-                    });
-                    std::vector<u32> canonical(vertices.size());
-                    for (usize i = 0; i < order.size();) {
-                        usize j = i + 1;
-                        while (j < order.size() && std::memcmp(&vertices[order[i]], &vertices[order[j]], kWeldBytes) == 0) ++j;
-                        for (usize k = i; k < j; ++k) canonical[order[k]] = order[i];
-                        i = j;
-                    }
-                    // The hierarchy is built on the welded vertices alone (the simplifier must not see the others), then its indices go back to the draw's numbering.
-                    std::vector<u32> compact(vertices.size(), 0xFFFFFFFFu);
-                    std::vector<Vec3> welded_positions;
-                    std::vector<u32> welded_ids;
-                    for (usize i = 0; i < canonical.size(); ++i) {
-                        if (canonical[i] != i) continue;
-                        compact[i] = static_cast<u32>(welded_positions.size());
-                        welded_positions.push_back(positions[i]);
-                        welded_ids.push_back(static_cast<u32>(i));
-                    }
-                    std::vector<u32> welded(primitive.indices.size());
-                    for (usize i = 0; i < welded.size(); ++i) welded[i] = compact[canonical[primitive.indices[i]]];
+                if (cluster_rendering && !has_skinning && draw.wind_level == 0 && !draw.water &&
+                    draw.alpha_mode == assets::MaterialAlphaMode::Opaque && primitive.indices.size() / 3 >= vg.min_triangles) {
                     auto model = std::make_shared<ClusterModel>();
+                    if (!tried_baked_mesh) {
+                        tried_baked_mesh = true;
+                        if (model_asset != nullptr) {
+                            const auto sub = model_asset->mesh_subassets.find("mesh:" + std::to_string(mesh_index));
+                            std::vector<u8> bytes;
+                            if (sub != model_asset->mesh_subassets.end() && package.Files().Read("Cooked/" + sub->second + ".amesh", bytes) &&
+                                !cook::LoadAmesh(bytes, baked_mesh)) {
+                                baked_mesh = {};
+                            }
+                        }
+                    }
+                    // Use the source primitive index, not the draw index: empty primitives were skipped above.
+                    if (baked_mesh.primitives.size() == source_mesh.primitives.size() &&
+                        model->UseBaked(device, baked_mesh.primitives[primitive_index], primitive)) {
+                        AETHER_LOG_INFO("PlayerRenderer", "Virtual geometry: using baked clusters for '%s' mesh %zu primitive %zu", path.c_str(), mesh_index, primitive_index);
+                        draw.cluster = std::move(model);
+                        ++vg.primitives;
+                        ++vg.baked_primitives;
+                        destination_mesh.push_back(std::move(draw));
+                        continue;
+                    }
                     std::string cluster_error;
                     const auto started = std::chrono::steady_clock::now();
-                    if (model->Build(device, welded_positions, welded, welded_ids, &cluster_error)) {
+                    if (model->Build(device, primitive, &cluster_error)) {
                         AETHER_LOG_INFO("PlayerRenderer", "Virtual geometry: %zu triangles -> %zu clusters in %zu levels (%.0f ms)", primitive.indices.size() / 3,
                                         model->Hierarchy().clusters.size(), static_cast<usize>(model->Hierarchy().level_count),
                                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
@@ -2504,7 +2566,7 @@ struct SceneRenderer::Impl {
                         AETHER_LOG_WARN("PlayerRenderer", "Virtual geometry: a primitive of %zu triangles is drawn whole: %s", primitive.indices.size() / 3, cluster_error.c_str());
                     }
                 }
-                destination_mesh.push_back(draw);
+                destination_mesh.push_back(std::move(draw));
             }
         }
         out.valid = true;
@@ -2596,6 +2658,7 @@ SceneRenderer::VirtualGeometryStats SceneRenderer::VirtualGeometry() {
     Impl::VirtualGeometryState& vg = impl_->vg;
     stats.enabled = vg.enabled;
     stats.primitives = vg.primitives;
+    stats.baked_primitives = vg.baked_primitives;
     stats.frames = vg.frames_with_draws;
     if (vg.last_slot >= vg.last_draws.size() || vg.last_slot >= vg.compute_fences.size() || vg.compute_fences[vg.last_slot] == 0) return stats;
     impl_->device.WaitForComputeFence(vg.compute_fences[vg.last_slot]);
@@ -2667,11 +2730,14 @@ void SceneRenderer::Draw(Game& game, ICommandList& commands, u32 frame_index) {
             if (fence != 0) device.GraphicsQueueWaitOnCompute(fence);
         }
     } compute_wait{renderer.device};
-    renderer.GpuTimingBegin(commands, renderer.transform_frame + 1);
     if (game.CriticalMemoryPressureEvents() != renderer.seen_critical_pressure) {
         renderer.seen_critical_pressure = game.CriticalMemoryPressureEvents();
         renderer.TrimTextures();
     }
+    // Uploads use their own submission. Prepare the HUD before any graphics
+    // pass can bind its image descriptors.
+    const ui::DrawList hud = renderer.PrepareHud(game);
+    renderer.GpuTimingBegin(commands, renderer.transform_frame + 1);
     World& world = game.GetWorld();
     GuidIndex& guids = game.Guids();
     const f64 game_time = game.Stats().time;
@@ -3777,7 +3843,8 @@ void SceneRenderer::Draw(Game& game, ICommandList& commands, u32 frame_index) {
         renderer.post->Draw(commands, post_settings);
     }
     if (!renderer.hdr) renderer.GpuStamp(commands, 2); // one pass: the scene and the HUD end together
-    renderer.DrawHud(game, commands);
+    if (!hud.quads.empty()) renderer.SubmitHudQuads(commands, hud, static_cast<f32>(renderer.swap_chain.Width()),
+                                                    static_cast<f32>(renderer.swap_chain.Height()));
     commands.EndRenderPass();
     renderer.GpuTimingEnd(commands, renderer.transform_frame);
 }

@@ -41,9 +41,21 @@ WorldStreamer::WorldStreamer(World& world, WorldIndex index, CellLoader loader, 
 
 WorldStreamer::CellLoader WorldStreamer::FileLoader(std::filesystem::path dir) {
     return [dir = std::move(dir)](const CellCoord& cell, std::vector<u8>& bytes) {
-        std::ifstream in(CellFile(dir, cell), std::ios::binary);
+        const auto path = CellFile(dir, cell);
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(path, error)) return false;
+
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
         if (!in) return false;
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        const std::streamoff size = in.tellg();
+        // Cells are binary scenes. Match the normal scene file reader's 256 MiB limit.
+        constexpr std::streamoff kMaxCellFileBytes = 256 * 1024 * 1024;
+        if (size < 0 || size > kMaxCellFileBytes) return false;
+        if (!in.seekg(0, std::ios::beg)) return false;
+
+        std::vector<u8> next(static_cast<usize>(size));
+        if (size != 0 && !in.read(reinterpret_cast<char*>(next.data()), static_cast<std::streamsize>(size))) return false;
+        bytes.swap(next);
         return true;
     };
 }
@@ -128,6 +140,15 @@ void WorldStreamer::UnloadCell(const CellCoord& cell) {
     if (on_cell_) on_cell_(cell, false);
 }
 
+std::optional<Vec3> WorldStreamer::SourceLocalPosition(Entity source) const {
+    const Transform* transform = world_.GetComponent<Transform>(source);
+    if (transform == nullptr) return std::nullopt;
+    if (guids_ != nullptr && world_.HasComponent<Parent>(source)) {
+        return aether::WorldPosition(world_, *guids_, source);
+    }
+    return transform->position;
+}
+
 void WorldStreamer::Update() {
     events_.clear();
     struct Source {
@@ -141,8 +162,8 @@ void WorldStreamer::Update() {
             Entity* es = archetype.EntityArray(c);
             for (usize i = 0; i < archetype.ChunkEntityCount(c); ++i) {
                 const StreamingSource* s = world_.GetComponent<StreamingSource>(es[i]);
-                const Transform* t = world_.GetComponent<Transform>(es[i]);
-                if (s != nullptr && t != nullptr && s->enabled) sources.push_back({t->position, s->radius});
+                if (s == nullptr || !s->enabled) continue;
+                if (auto position = SourceLocalPosition(es[i])) sources.push_back({*position, s->radius});
             }
         }
     });
@@ -285,8 +306,6 @@ void WorldStreamer::Update() {
 void WorldStreamer::UpdateAsync(const std::vector<std::pair<f32, CellCoord>>& wanted) {
     if (!shared_) shared_ = std::make_shared<Shared>();
     const auto start = std::chrono::steady_clock::now();
-    std::set<CellCoord> want;
-    for (const auto& [n, cell] : wanted) want.insert(cell);
 
     // Apply finished reads, nearest first, within the budgets; drop the ones nobody wants any more.
     std::map<CellCoord, Shared::Result> ready;
@@ -294,22 +313,26 @@ void WorldStreamer::UpdateAsync(const std::vector<std::pair<f32, CellCoord>>& wa
         std::lock_guard lock(shared_->mutex);
         ready.swap(shared_->ready);
     }
-    usize applied = 0, entities = 0;
+    usize attempted = 0, entities = 0;
     std::vector<std::pair<CellCoord, Shared::Result>> later;
     for (const auto& [n, cell] : wanted) {
         auto it = ready.find(cell);
         if (it == ready.end()) continue;
         const bool over_entities = max_entities_per_update != 0 && entities >= max_entities_per_update;
-        const bool over_time = apply_budget_ms > 0.0 && applied > 0 &&
+        const bool over_time = apply_budget_ms > 0.0 && attempted > 0 &&
             std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - start).count() >= apply_budget_ms;
-        if (applied >= max_loads_per_update || over_entities || over_time) {
+        if (attempted >= max_loads_per_update || over_entities || over_time) {
             later.emplace_back(cell, std::move(it->second));
-        } else if (!it->second.ok) {
-            failed_[cell] = CellState::Failed;
-            problems_.push_back("cell " + CellName(cell) + " couldn't be read");
-        } else if (ApplyCell(cell, it->second.bytes)) {
-            entities += events_.back().entities;
-            ++applied;
+        } else {
+            // Like synchronous loads, failures use a slot: decoding a bad
+            // scene and recording its diagnostic still take update time.
+            ++attempted;
+            if (!it->second.ok) {
+                failed_[cell] = CellState::Failed;
+                problems_.push_back("cell " + CellName(cell) + " couldn't be read");
+            } else if (ApplyCell(cell, it->second.bytes)) {
+                entities += events_.back().entities;
+            }
         }
         ready.erase(it);
     }

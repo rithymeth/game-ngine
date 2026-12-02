@@ -124,6 +124,10 @@ vertices, a cluster's triangles against the index array, group references and me
 `MeshCook_RefusesClusterHierarchiesThatPointOutsideThemselves` tampers with each of those. A loaded hierarchy selects exactly the clusters the cooked one does. The fuzz
 corpus has a cluster seed (`tools/fuzz/corpus/amesh/valid_clusters.amesh`, about 28 KB for a 12 x 12 grid). The format-versions table row now says 3.
 
+Project cooks expose this as `aether_cook --clusters` and `aether_package --clusters`.
+It is off by default and uses separate derived mesh cache entries. Packages still retain
+their normal mesh data. The opted-in player can reuse a matching multilevel hierarchy (see stage 4).
+
 ### The draw: the cull list drives the GPU draw
 
 `ICommandList::DrawIndexedIndirect` reads one draw record from a storage buffer; `DrawIndexedIndirectCount` reads up to `max_draws` records and the number to draw from a second
@@ -170,7 +174,7 @@ The scene renderer can draw a still, opaque, large primitive as the clusters tha
 
 | Environment variable | Meaning |
 | --- | --- |
-| `AETHER_VIRTUAL_GEOMETRY=1` | build a cluster hierarchy for each qualifying primitive when its model loads, and draw those primitives through it |
+| `AETHER_VIRTUAL_GEOMETRY=1` | load or build a cluster hierarchy for each qualifying primitive, and draw those primitives through it |
 | `AETHER_VIRTUAL_GEOMETRY_MIN_TRIANGLES` | the smallest primitive that gets one (default 20,000) |
 | `AETHER_VIRTUAL_GEOMETRY_PIXELS` | the error, in pixels, the cut may leave (default 1; 0 draws the finest clusters, which is the mesh) |
 | `AETHER_PLAYER_VIRTUAL_GEOMETRY_STATS=1` | `aether_player` logs the triangles chosen against the triangles of the same draws' meshes, twice a second |
@@ -183,18 +187,41 @@ velocity pass and ray-traced shadows keep drawing the whole mesh.
 A primitive is left to the plain draw when it is skinned, wind-swayed, water, not opaque, drawn with a material graph, on a device without indirect-count draws or
 storage-buffer reads, or when this draw's model matrix scales its axes unequally (more than 1% apart) or mirrors. The first two limits are because the cull needs one
 pixel-error number per draw and the cones one winding. A model drawn by several entities gets a cull for each (up to 8 a frame); a slot's passes are per frame in
-flight, so a cull never overwrites what an earlier frame's draw is still reading.
+flight, so a cull never overwrites what an earlier frame's draw is still reading. The table and compute pipeline are shared per primitive;
+each draw and frame slot keeps its own constants, selection and indirect arguments.
+
+### Loading baked clusters
+
+With both `--clusters` at cook time and virtual geometry enabled in the player, the renderer can upload a compatible multilevel hierarchy directly.
+It identifies the cooked mesh by its manifest sub-asset key and the original source primitive index. It checks the full-detail index stream and each vertex's
+position, normal, UV and tangent against the model it is actually drawing before using the cooked indices. It also validates the complete original triangle
+corner indices in the leaves. Older bakes that replaced corner indices may be rebuilt; recook to restore baked adoption.
+Unbaked, unreadable, mismatched or single-level hierarchies still use the runtime builder, including older split-vertex bakes that did not simplify.
+
+A baked 81,920-triangle split-vertex sphere was profiled on Linux using Mesa llvmpipe. For its 23,654,320-byte cooked mesh, the inner IEEE CRC-32
+check went from 53.8 ms to 11.1 ms median (10 checks per implementation) when CRC began folding eight bytes per iteration. The median CPU time
+inside the first baked draw went from 234.0 ms to 121.8 ms across five isolated runs per implementation. That includes model loading and draw recording,
+not whole launch or GPU frame time. Both the package and mesh checksums are still verified; the file formats and stored checksums are unchanged.
+New cluster cooks share the player's weld and use a separate cache revision from those older bakes, without invalidating ordinary (non-cluster) cooks.
+No source glTF files are stripped and the default remains off.
+
+### Orthographic cameras
+
+The cut uses a constant pixel scale in orthographic views, from the viewport height and camera's orthographic height, adjusted for the model scale.
+Moving an orthographic camera forward or back does not change the LOD of geometry that stays inside the frustum. Zoom still changes the cut.
+The perspective-only normal-cone test is skipped; frustum culling and the main draw's triangle back-face setting still apply.
 
 ### Welding, and why
 
 glTF models are very often stored with a vertex for every corner of every triangle (the test sphere has 245,760 vertices for 40,962 positions). The hierarchy builder
 finds neighbours by shared vertex numbers, so such a mesh is a pile of unconnected triangles to it: nothing merges, there is one level, and building it took 19 s for
-82,000 triangles. The renderer therefore welds vertices that have the same position, normal and UV before building (the 82k sphere then builds in 1.2 s into 15
+82,000 triangles. The cooker and renderer therefore weld vertices that have the same position, normal and UV before building (the 82k sphere then builds in 1.2 s into 15
 levels), builds on the welded vertices **alone**, and maps the hierarchy's indices back into the draw's own vertex numbering. Two details cost time to find:
 
 - Leaving the unused duplicates in the position array makes meshoptimizer treat them as seam partners and lock the mesh: the simplifier then removes nothing.
-- Tangents differ between the copies (they are made a triangle at a time), so they cannot be part of the weld; the first copy's tangent is used. That only matters to
-  a normal-mapped surface, and only by the difference between neighbouring triangles' tangents. A hard edge or a UV seam has different normals or UVs and stays split.
+- Tangents can differ between copies. The original corners and their tangents are restored for leaf draws; coarse proxies still use the representative's tangent.
+  At a zero-pixel budget the CPU and compute selectors take only the original leaves, even when a simplified proxy has zero positional error. A hard edge or UV
+  seam remains split even for the coarse proxies.
 
 ### What the tests prove (Vulkan, lavapipe)
 
@@ -215,8 +242,8 @@ scene's primitives are all small. It will pay off on heavy meshes (scans, sculpt
 
 ### Known limits of stage 4
 
-- The hierarchy is built when the model loads, on the CPU (17 ms on average here, 1.2 s for 82k triangles). The cooked one (AMSC v3, opt-in at cook time) is not read by
-  the player yet: the pak carries the cooked mesh, the player loads the glTF.
+- The player still has to load the source glTF, even when it can reuse a baked hierarchy. The fallback builds the hierarchy on the CPU (17 ms on average in the
+  Woodland example above, 1.2 s for the 82k-triangle split-vertex sphere). These are runtime build times, not launch benchmarks for baked packages.
 - One cull and one indirect draw per draw of a primitive: for many instances of one mesh that is the wrong shape (instancing is the answer there), which is why it
   is opt-in and bounded to 8 draws a primitive a frame.
 - No Hi-Z occlusion, no streaming, no D3D12 (no indirect-count draw there yet), no skinned meshes.

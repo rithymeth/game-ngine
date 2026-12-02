@@ -38,14 +38,16 @@ public:
     // Consecutive edits with the same non-empty `merge_key` (a value being
     // dragged) share one undo step.
     void Edit(const std::string& label, const std::function<void(mat::Material&)>& change, const std::string& merge_key = {});
+    // Commit only accepted edits; a refusal leaves the graph and history untouched.
+    bool TryEdit(const std::string& label, const std::function<bool(mat::Material&)>& change);
     bool Undo();
-    void CancelEdit(); // reverts the last Edit without a redo step
     bool Redo();
     bool CanUndo() const { return !undo_.empty(); }
     bool CanRedo() const { return !redo_.empty(); }
     std::string UndoLabel() const { return undo_.empty() ? std::string() : undo_.back().label; }
     std::string RedoLabel() const { return redo_.empty() ? std::string() : redo_.back().label; }
     u64 Revision() const { return revision_; }
+    u64 LastLoadRevision() const { return last_load_revision_; }
 
     // The analysis and shader for the current graph (cached per revision).
     const mat::GeneratedMaterial& Generated() const;
@@ -88,6 +90,7 @@ private:
     bool dirty_ = false;
     std::vector<Snapshot> undo_, redo_;
     u64 revision_ = 0;
+    u64 last_load_revision_ = 0;
     mutable u64 generated_revision_ = ~0ull;
     mutable mat::GeneratedMaterial generated_;
 };

@@ -41,6 +41,7 @@ namespace aether::player {
 
 // Scene-scoped systems share the World, GUID index, and script hosts from Game.
 struct Game::Runtime {
+    u64 world_generation = 0;
     kit::KitEventBus kit_events;
     std::map<std::string, SystemDesc> stages;
     audio::SoundBank sounds;
@@ -66,7 +67,7 @@ struct Game::Runtime {
     std::unique_ptr<vfx::ParticleWorld> particles;
     std::map<std::pair<u32, std::string>, Entity> sequence_vfx;
     usize particle_problems = 0; // how many of particles->Problems() are already reported
-    // The on-screen UI. Layout and painting use the renderer's font, so this one only serves the input router's text metrics.
+    // The on-screen UI. The built-in font supplies metrics until the renderer establishes the viewport's display font.
     ui::BuiltinFont ui_font;
     ui::Viewport ui_viewport;
     std::unique_ptr<ui::UIInputRouter> ui_router;

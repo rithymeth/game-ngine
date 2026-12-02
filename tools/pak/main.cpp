@@ -12,6 +12,8 @@
 // Phase 25 step 6 (§25.6): --key <64 hex digits> (anywhere) encrypts what
 // create and patch write, and opens encrypted archives; keygen prints a new
 // random key.
+#include "../pak_compression_cli.h"
+
 #include "aether/cook/package.h"
 #include "aether/pak/pak.h"
 
@@ -112,15 +114,12 @@ int main(int raw_argc, char** raw_argv) {
         if (argc < 4) return Usage();
         std::string prefix;
         CompressionPolicy policy = CompressionPolicy::Auto;
-        for (int i = 4; i + 1 < argc; i += 2) {
+        for (int i = 4; i < argc; i += 2) {
+            if (i + 1 >= argc) return Usage();
             if (std::strcmp(argv[i], "--prefix") == 0) {
                 prefix = argv[i + 1];
             } else if (std::strcmp(argv[i], "--compression") == 0) {
-                const std::string c = argv[i + 1];
-                policy = c == "lz4" ? CompressionPolicy::LZ4
-                         : c == "zstd" ? CompressionPolicy::Zstd
-                         : c == "none" ? CompressionPolicy::None
-                                       : CompressionPolicy::Auto;
+                if (!tools::ParsePakCompression("aether_pak", argv[i + 1], policy)) return 2;
             } else {
                 return Usage();
             }

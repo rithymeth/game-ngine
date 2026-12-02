@@ -41,6 +41,8 @@ Key KeyFromVirtualKey(u32 vk) {
     case 0x28: return Key::Down;
     case 0x2D: return Key::Insert;
     case 0x2E: return Key::Delete;
+    case 0x5B: return Key::LeftSuper;  // VK_LWIN
+    case 0x5C: return Key::RightSuper; // VK_RWIN
     case 0xA0: return Key::LeftShift;
     case 0xA1: return Key::RightShift;
     case 0xA2: return Key::LeftCtrl;
@@ -96,9 +98,11 @@ Key KeyFromGlfwKey(int key) {
     case 340: return Key::LeftShift;
     case 341: return Key::LeftCtrl;
     case 342: return Key::LeftAlt;
+    case 343: return Key::LeftSuper;
     case 344: return Key::RightShift;
     case 345: return Key::RightCtrl;
     case 346: return Key::RightAlt;
+    case 347: return Key::RightSuper;
     }
     return Key::None;
 }
@@ -132,32 +136,34 @@ void ApplyWindowEvents(std::span<const WindowEvent> events, input::InputState& s
     for (const WindowEvent& e : events) {
         switch (e.type) {
         case WindowEventType::Key:
+            state.AddTextKeyTransition(e.key, e.down);
             if (e.key != Key::None) state.SetButton(e.key, e.down);
             if (e.key == Key::MouseLeft) {
                 const input::InputState::Pointer& mouse = state.GetPointer(0);
-                state.SetPointer(0, mouse.x, mouse.y, e.down, true);
+                state.AddPointerSample(0, mouse.x, mouse.y, e.down, true);
             }
             break;
         case WindowEventType::MouseMove: {
             state.AddMouseDelta(e.dx, e.dy);
             const input::InputState::Pointer& mouse = state.GetPointer(0);
-            state.SetPointer(0, e.x, e.y, mouse.down, true);
+            state.AddPointerSample(0, e.x, e.y, mouse.down, true);
             break;
         }
         case WindowEventType::Touch: {
             const i32 slot = state.TouchSlot(e.pointer, e.down);
             if (slot < 0) break; // a lift for a finger that never landed, or ten fingers already down
-            state.SetPointer(static_cast<usize>(slot), e.x, e.y, e.down, e.down);
+            state.AddPointerSample(static_cast<usize>(slot), e.x, e.y, e.down, e.down);
             if (slot == 1) state.SetButton(Key::MouseLeft, e.down); // the first finger is the left button
             if (!e.down) state.ReleaseTouchSlot(e.pointer);
             break;
         }
         case WindowEventType::TouchMove: {
             const i32 slot = state.TouchSlot(e.pointer, false);
-            if (slot >= 0) state.SetPointer(static_cast<usize>(slot), e.x, e.y, true, true);
+            if (slot >= 0) state.AddPointerSample(static_cast<usize>(slot), e.x, e.y, true, true);
             break;
         }
         case WindowEventType::Scroll: state.AddWheel(e.dy); break;
+        case WindowEventType::Char: state.AddTextSample(e.codepoint); break;
         case WindowEventType::Axis:
             if (e.key != Key::None) state.SetAxis(e.key, e.x);
             break;
@@ -167,6 +173,20 @@ void ApplyWindowEvents(std::span<const WindowEvent> events, input::InputState& s
         default: break;
         }
     }
+}
+
+void Window::PushUtf16Character(u16 unit) {
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+        pending_high_surrogate_ = unit;
+        return;
+    }
+    u32 codepoint = unit;
+    if (unit >= 0xDC00 && unit <= 0xDFFF) {
+        if (pending_high_surrogate_ == 0) return;
+        codepoint = 0x10000u + ((static_cast<u32>(pending_high_surrogate_) - 0xD800u) << 10) + (unit - 0xDC00u);
+    }
+    pending_high_surrogate_ = 0;
+    PushEvent({.type = WindowEventType::Char, .codepoint = codepoint});
 }
 
 std::vector<WindowEvent> Window::TakeEvents() {

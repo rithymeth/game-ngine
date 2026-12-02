@@ -57,7 +57,7 @@ bool StartsWith(std::string_view s, std::string_view prefix) { return s.substr(0
 
 struct Entry {
     std::string ctxt, id, str;
-    bool has_ctxt = false, has_id = false, has_str = false, fuzzy = false, obsolete = false;
+    bool has_ctxt = false, has_id = false, has_str = false, fuzzy = false;
     usize line = 0;
 };
 
@@ -80,7 +80,7 @@ std::string ExportPo(const StringTable& table, std::string_view language, std::s
 
 namespace {
 
-bool IsHeader(const Entry& e) { return e.has_id && e.id.empty() && !e.has_ctxt && e.has_str && !e.obsolete; }
+bool IsHeader(const Entry& e) { return e.has_id && e.id.empty() && !e.has_ctxt && e.has_str; }
 
 template <typename Visit>
 bool ReadEntries(std::string_view po, std::vector<std::string>* errors, Visit visit) {
@@ -92,7 +92,15 @@ bool ReadEntries(std::string_view po, std::vector<std::string>* errors, Visit vi
     bool ok = true;
     bool done = false;
     const auto commit = [&] {
-        if (e.has_id || e.has_str || e.has_ctxt) done = visit(e);
+        if (e.has_id || e.has_str || e.has_ctxt) {
+            if (!e.has_id || !e.has_str) {
+                problem(e.line, !e.has_id ? "entry is missing msgid" : "entry is missing msgstr");
+                ok = false;
+                done = true;
+            } else {
+                done = visit(e);
+            }
+        }
         e = Entry{};
         field = Field::None;
     };
@@ -107,18 +115,24 @@ bool ReadEntries(std::string_view po, std::vector<std::string>* errors, Visit vi
             commit();
             continue;
         }
-        if (StartsWith(line, "#~")) {
-            e.obsolete = true;
-            continue;
-        }
         if (line[0] == '#') {
+            // Comments introduce the next entry, even without a blank line.
+            // Obsolete entries consist of comment lines; don't carry their flags forward.
+            const bool obsolete = StartsWith(line, "#~");
+            if (e.has_str || obsolete) commit();
+            if (done) break;
+            if (obsolete) continue;
             if (StartsWith(line, "#,") && line.find("fuzzy") != std::string_view::npos) e.fuzzy = true;
             continue;
         }
         const auto field_of = [&](std::string_view word, Field f) -> bool {
-            if (!StartsWith(line, word) || line.size() <= word.size() || (line[word.size()] != ' ' && line[word.size()] != '"')) return false;
-            if (f == Field::Ctxt && e.has_str) commit();
-            if (f == Field::Id && e.has_str) commit();
+            if (!StartsWith(line, word) || line.size() <= word.size()) return false;
+            const char separator = line[word.size()];
+            if (separator != ' ' && separator != '\t' && separator != '"') return false;
+            // A new source/context can start the next entry without a blank
+            // line. Finalize the previous entry before overwriting its fields.
+            if ((f == Field::Ctxt && (e.has_ctxt || e.has_id || e.has_str)) ||
+                (f == Field::Id && (e.has_id || e.has_str))) commit();
             if (done) return true;
             if (e.line == 0) e.line = line_no;
             std::string text;
@@ -146,7 +160,7 @@ bool ReadEntries(std::string_view po, std::vector<std::string>* errors, Visit vi
             continue;
         }
         problem(line_no, "not valid .po: '" + std::string(line.substr(0, 24)) + "'");
-        commit();
+        if (e.has_id && e.has_str) commit(); // keep an earlier complete entry
         return false;
     }
     commit();
@@ -158,7 +172,7 @@ bool ReadEntries(std::string_view po, std::vector<std::string>* errors, Visit vi
 bool ImportPo(StringTable& table, std::string_view language, std::string_view po, std::vector<std::string>* errors) {
     return ReadEntries(po, errors, [&](const Entry& e) {
         const auto& key = e.has_ctxt ? e.ctxt : e.id;
-        if (!IsHeader(e) && !e.obsolete && e.has_str && !e.str.empty() && !key.empty()) {
+        if (!IsHeader(e) && e.has_str && !e.str.empty() && !key.empty()) {
             if (e.fuzzy) {
                 if (errors) errors->push_back("line " + std::to_string(e.line) + ": '" + key +
                                               "' is marked fuzzy, so its translation was skipped");

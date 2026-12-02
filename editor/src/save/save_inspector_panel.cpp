@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <ctime>
+#include <cstring>
 
 namespace aether::editor {
 
@@ -16,6 +17,36 @@ namespace stdfs = std::filesystem;
 using reflect::Json;
 
 namespace {
+
+// Compare actual bytes, not timestamps or lengths: one playtest can save
+// twice in the same clock tick and write two equal-sized envelopes.
+bool PrimaryMatchesView(const SaveInspectorDocument& doc) {
+    std::error_code ec;
+    if (!stdfs::is_regular_file(stdfs::symlink_status(doc.File(), ec)) || ec) return false;
+    const auto& displayed = doc.Info().raw_text;
+    std::vector<u8> current;
+    return fs::ReadFileBytes(doc.File().string(), current, displayed.size()) &&
+           current.size() == displayed.size() &&
+           (current.empty() || std::memcmp(current.data(), displayed.data(), current.size()) == 0);
+}
+
+// A missing backup is a valid snapshot, distinct from an empty backup.
+// Fail closed on unreadable, oversized or non-regular files.
+bool ReadDeleteBackup(stdfs::path path, std::optional<std::vector<u8>>& contents) {
+    path += ".bak";
+    std::error_code ec;
+    const auto status = stdfs::symlink_status(path, ec);
+    if (status.type() == stdfs::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory)) {
+        contents.reset();
+        return true;
+    }
+    if (ec || !stdfs::is_regular_file(status)) return false;
+    std::vector<u8> bytes;
+    if (!fs::ReadFileBytes(path.string(), bytes, save::envelope::kMaxEnvelopeBytes)) return false;
+    contents = std::move(bytes);
+    return true;
+}
 
 std::string FormatTime(u64 unix_seconds) {
     if (unix_seconds == 0) return "unknown";
@@ -40,8 +71,7 @@ std::string Scalar(const Json& v) {
 }
 
 // Draws `value` as a tree; `budget` counts down the nodes left to draw.
-void DrawJsonNode(const std::string& name, const Json& value, usize& budget, usize depth) {
-    if (budget == 0) return;
+void DrawJsonNode(const std::string& name, const Json& value, usize& budget, bool& truncated, usize depth) {
     --budget;
     const std::string label = name.empty() ? std::string("(root)") : name;
     if (value.is_object() || value.is_array()) {
@@ -51,11 +81,15 @@ void DrawJsonNode(const std::string& name, const Json& value, usize& budget, usi
             return;
         }
         if (ImGui::TreeNodeEx(text.c_str(), depth < 2 ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
-            if (value.is_array()) {
-                usize i = 0;
-                for (const Json& item : value) DrawJsonNode("[" + std::to_string(i++) + "]", item, budget, depth + 1);
-            } else {
-                for (auto it = value.begin(); it != value.end(); ++it) DrawJsonNode(it.key(), it.value(), budget, depth + 1);
+            const bool is_array = value.is_array();
+            usize i = 0;
+            for (auto it = value.begin(); it != value.end(); ++it) {
+                if (budget == 0) {
+                    truncated = true;
+                    break; // Don't visit or format children the tree cannot show.
+                }
+                DrawJsonNode(is_array ? "[" + std::to_string(i++) + "]" : it.key(),
+                             it.value(), budget, truncated, depth + 1);
             }
             ImGui::TreePop();
         }
@@ -130,41 +164,73 @@ void SaveInspectorPanel::Draw() {
         Refresh();
     }
     ImGui::SameLine();
-    ImGui::BeginDisabled(doc_.IsBackupFile());
-    if (ImGui::Button("Delete...")) confirm_delete_ = true;
+    ImGui::BeginDisabled(!doc_.HasBackup());
+    if (ImGui::Button("Open backup")) {
+        auto backup = doc_.File();
+        backup += ".bak";
+        doc_.Open(backup);
+        message_.clear();
+    }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button("Copy as...")) open_copy_ = true;
+    ImGui::BeginDisabled(doc_.IsBackupFile());
+    if (ImGui::Button("Delete...")) {
+        if (!PrimaryMatchesView(doc_) || !ReadDeleteBackup(doc_.File(), delete_backup_)) {
+            message_ = "Cannot verify the save and its backup. Reload before deleting.";
+        } else {
+            message_.clear();
+            delete_revision_ = doc_.Revision();
+            ImGui::OpenPopup("Delete save?");
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Copy as...")) {
+        if (copy_revision_ != doc_.Revision()) copy_name_.clear();
+        copy_revision_ = doc_.Revision();
+        copy_error_.clear();
+        ImGui::OpenPopup("Copy save");
+    }
     ImGui::EndDisabled();
     if (!message_.empty()) {
         ImGui::SameLine();
         ImGui::TextDisabled("%s", message_.c_str());
     }
-    if (confirm_delete_) {
-        ImGui::OpenPopup("Delete save?");
-        confirm_delete_ = false;
-    }
     if (ImGui::BeginPopupModal("Delete save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("Delete %s and its backup?", doc_.File().filename().string().c_str());
-        if (ImGui::Button("Delete")) {
-            DeleteOpen();
+        if (doc_.Revision() != delete_revision_) {
+            // Switching or reloading a file invalidates the original confirmation.
             ImGui::CloseCurrentPopup();
+        } else {
+            ImGui::Text("Delete %s and its backup?", doc_.File().filename().string().c_str());
+            if (ImGui::Button("Delete")) {
+                std::optional<std::vector<u8>> current_backup;
+                // This catches completed writes, not writers racing the removal itself.
+                if (!PrimaryMatchesView(doc_) || !ReadDeleteBackup(doc_.File(), current_backup) ||
+                    current_backup != delete_backup_) {
+                    message_ = "Save or backup changed or could not be verified. Reload before deleting.";
+                } else {
+                    DeleteOpen();
+                }
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
-    if (open_copy_) {
-        copy_error_.clear();
-        ImGui::OpenPopup("Copy save");
-        open_copy_ = false;
-    }
+    if (!ImGui::IsPopupOpen("Delete save?")) delete_backup_.reset();
     if (ImGui::BeginPopupModal("Copy save", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        if (ImGui::InputText("New name", &copy_name_)) copy_error_.clear();
-        if (ImGui::Button("Copy") && CopyOpen(copy_name_)) ImGui::CloseCurrentPopup();
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
-        if (!copy_error_.empty()) ImGui::TextWrapped("%s", copy_error_.c_str());
+        if (doc_.Revision() != copy_revision_) {
+            copy_name_.clear();
+            copy_error_.clear();
+            ImGui::CloseCurrentPopup();
+        } else {
+            if (ImGui::InputText("New name", &copy_name_)) copy_error_.clear();
+            if (ImGui::Button("Copy") && CopyOpen(copy_name_)) ImGui::CloseCurrentPopup();
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            if (!copy_error_.empty()) ImGui::TextWrapped("%s", copy_error_.c_str());
+        }
         ImGui::EndPopup();
     }
     ImGui::Separator();
@@ -228,8 +294,9 @@ void SaveInspectorPanel::DrawContents() {
             ImGui::EndDisabled();
         } else {
             usize budget = kMaxTreeNodes;
-            DrawJsonNode("data", doc_.Info().data, budget, 0);
-            if (budget == 0) ImGui::TextDisabled("... truncated (more than %zu nodes): see Raw JSON", kMaxTreeNodes);
+            bool truncated = false;
+            DrawJsonNode("data", doc_.Info().data, budget, truncated, 0);
+            if (truncated) ImGui::TextDisabled("... truncated (more than %zu nodes): see Raw JSON", kMaxTreeNodes);
         }
         ImGui::EndTabItem();
     }

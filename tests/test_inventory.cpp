@@ -3,6 +3,8 @@
 #ifdef AETHER_TEST_HAS_INVENTORY
 
 #include "aether/assets/asset_guid.h"
+#include "aether/blueprint/compiler.h"
+#include "aether/blueprint/system.h"
 #include "aether/ecs/world.h"
 #include "aether/inventory/inventory_library.h"
 #include "aether/inventory/inventory_system.h"
@@ -12,6 +14,7 @@
 #include "aether/player/game.h"
 #include "aether/scene/components.h"
 #if AETHER_TEST_HAS_SCRIPTING
+#include "aether/script/inventory_api.h"
 #include "aether/script/script_system.h"
 #endif
 
@@ -19,6 +22,8 @@
 #include <filesystem>
 
 #include <cmath>
+#include <limits>
+#include <memory>
 #include <tuple>
 
 // Phase 30 step 7a (§30.8): item definitions, inventories, equipment and use.
@@ -95,6 +100,12 @@ AETHER_TEST(Inventory_ItemJsonRoundTripAndErrors) {
     CHECK(fails("nonsense", "item.bad_json"));
     CHECK(fails("{}", "item.name_empty"));
     CHECK(fails(R"({"name":"x","max_stack":0})", "item.bad_stack"));
+    CHECK(fails(R"({"name":"x","max_stack":2147483648})", "item.bad_stack"));
+    CHECK(fails(R"({"name":"x","max_stack":4294967297})", "item.bad_stack")); // Must not wrap to 1.
+    CHECK(fails(R"({"name":"x","max_stack":-4294967295})", "item.bad_stack")); // Nor may a negative count wrap to 1.
+    CHECK(fails(R"({"name":"x","max_stack":18446744073709551615})", "item.bad_stack"));
+    const ItemDef largest_stack = Item("Tokens", std::numeric_limits<i32>::max());
+    CHECK(ItemFromJson(ItemToJson(largest_stack).dump(), back, &err) && back == largest_stack);
     CHECK(fails(R"({"name":"x","weight":-1})", "item.bad_weight"));
     CHECK(fails(R"({"name":"x","tags":["bad tag!"]})", "item.bad_tag"));
     CHECK(fails(R"({"name":"x","equip_effects":["A"]})", "item.equip_effects_without_slot"));
@@ -123,6 +134,39 @@ AETHER_TEST(Inventory_AddStacksAndRespectsCapacityAndWeight) {
     const Entity other = r.world.CreateEntity(Transform{Vec3(), Quaternion::Identity()});
     CHECK(r.sys.Add(other, "Coin", 5) == 5 && r.world.GetComponent<Inventory>(other)->capacity == 20);
     CHECK(r.sys.Add(Entity{}, "Coin", 1) == 0);
+}
+
+AETHER_TEST(Inventory_RemoveKeepsItemNameBorrowedFromSlot) {
+    Rig r;
+    CHECK(r.sys.Configure(r.e, 2) && r.sys.Add(r.e, "Coin", 125) == 125);
+    const ItemStack* first = r.sys.Slot(r.e, 0);
+    CHECK(first && first->item == "Coin" && first->count == 100);
+    if (!first) return;
+    r.sys.ClearEvents();
+
+    // The first stack is cleared before the remaining coins come out of slot 1.
+    CHECK(r.sys.Remove(r.e, first->item, 110));
+    CHECK(r.sys.Count(r.e, "Coin") == 15);
+    const auto& events = r.sys.Events();
+    CHECK(events.size() == 1);
+    if (events.size() == 1) {
+        CHECK(events[0].entity == r.e && events[0].kind == ItemEvent::Kind::Removed);
+        CHECK(events[0].item == "Coin" && events[0].count == 110);
+    }
+}
+
+AETHER_TEST(Inventory_LargeItemCountsDoNotWrap) {
+    Rig r;
+    constexpr i32 max_count = std::numeric_limits<i32>::max();
+    CHECK(r.items.Register(Item("Tokens", max_count)));
+    CHECK(r.sys.Configure(r.e, 2, 0.0f));
+    CHECK(r.sys.Add(r.e, "Tokens", max_count) == max_count);
+    CHECK(r.sys.Add(r.e, "Tokens", 25) == 25);
+    CHECK(r.sys.Count(r.e, "Tokens") == max_count);
+    CHECK(r.sys.Remove(r.e, "Tokens", max_count));
+    CHECK(r.sys.Count(r.e, "Tokens") == 25);
+    CHECK(!r.sys.Remove(r.e, "Tokens", 26));
+    CHECK(r.sys.Remove(r.e, "Tokens", 25) && r.sys.Count(r.e, "Tokens") == 0);
 }
 
 AETHER_TEST(Inventory_LightItemsAreLimitedBySlotsInsteadOfOverflowingWeightMath) {
@@ -335,7 +379,10 @@ std::filesystem::path MakePackage(const char* dir_name, const std::vector<std::t
 } // namespace
 
 AETHER_TEST(Inventory_PlayerLoadsItemsAndRunsTheSystem) {
-    const std::filesystem::path file = MakePackage("aether_inventory_player_tests", {});
+    const std::filesystem::path file = MakePackage("aether_inventory_player_tests", {
+        {"Items/wrapped.aitem", "ItemDefinition", R"({"name":"WrappedStack","max_stack":4294967297})", assets::NewAssetGuid()},
+        {"Items/maximum.aitem", "ItemDefinition", R"({"name":"MaximumStack","max_stack":2147483647})", assets::NewAssetGuid()},
+    });
     std::string error;
     player::GamePackage package;
     CHECK(package.Mount(file.string(), 0, &error) && package.LoadManifest(&error));
@@ -344,6 +391,9 @@ AETHER_TEST(Inventory_PlayerLoadsItemsAndRunsTheSystem) {
     bool warned = false;
     for (const std::string& w : game.Warnings()) warned = warned || (w.find("bad.aitem") != std::string::npos && w.find("item.unknown_effect") != std::string::npos);
     CHECK(warned); // the item naming a missing effect is reported, the good one loads
+    bool warned_stack = false;
+    for (const std::string& w : game.Warnings()) warned_stack |= w.find("wrapped.aitem") != std::string::npos && w.find("item.bad_stack") != std::string::npos;
+    CHECK(warned_stack);
     InventorySystem* sys = InventorySystem::Active();
     CHECK(sys != nullptr && gas::AttributeSystem::Active() != nullptr);
     if (!sys) return;
@@ -352,6 +402,9 @@ AETHER_TEST(Inventory_PlayerLoadsItemsAndRunsTheSystem) {
     attrs->Define(e, "Health", 40, 0, 100);
     game.BeginPlay();
     CHECK(sys->Add(e, "Potion", 3) == 3 && sys->Add(e, "Bad", 1) == 0 && sys->Use(e, 0) && Near(attrs->GetBase(e, "Health"), 65));
+    constexpr i32 limit = std::numeric_limits<i32>::max();
+    CHECK(sys->Add(e, "WrappedStack", 1) == 0);
+    CHECK(sys->Add(e, "MaximumStack", limit) == limit && sys->Count(e, "MaximumStack") == limit);
     game.Tick(0.016f);
     CHECK(sys->Events().empty()); // Player.Inventory took them
 }
@@ -406,6 +459,108 @@ return Hero
     game.Tick(0.016f);
     CHECK(game.ScriptErrors().empty());
     CHECK(Near(attrs->Get(e, "Added"), 2) && Near(attrs->Get(e, "Used"), 1)); // the script heard OnItemAdded and OnItemUsed
+}
+
+AETHER_TEST(Inventory_PreviewScriptsAndBlueprintsUseTheirOwnWorld) {
+    const auto script_id = assets::NewAssetGuid();
+    const auto blueprint_id = assets::NewAssetGuid();
+    bp::Blueprint blueprint;
+    blueprint.graphs.emplace_back().name = "EventGraph";
+    bp::GraphBuilder graph(blueprint.graphs.back());
+    const auto begin = graph.Add("Event.BeginPlay");
+    const auto self = graph.Add("Entity.Self");
+    const auto add = graph.Add("Call.Native:Items.AddItem");
+    graph.Connect(begin, "then", add, "exec").Connect(self, "self", add, "owner");
+    graph.Default(add, "item", "Potion").Default(add, "count", 2);
+    const auto file = MakePackage("aether_inventory_two_preview_games", {
+        {"Blueprints/Pack.abp", "Blueprint", bp::BlueprintToJson(blueprint).dump(), blueprint_id},
+        {"Scripts/Pack.luau", "Script", R"(
+local Pack = {}
+function Pack:OnStart() Inventory.Add(self.entity, 'Potion', 1) end
+function Pack:OnUpdate() Inventory.Add(self.entity, 'Potion', 1) end
+function Pack:OnItemAdded(item, count)
+    if item == 'Potion' then Attributes.AddBase(self.entity, 'Received', count) end
+end
+return Pack
+)", script_id},
+    });
+    player::GamePackage package;
+    std::string error;
+    if (!package.Mount(file.string(), 0, &error) || !package.LoadManifest(&error)) { CHECK(false); return; }
+    player::Game first(package);
+    auto second = std::make_unique<player::Game>(package);
+    if (!first.LoadStartupScene(&error)) { CHECK(false); return; }
+    const auto* inventory_a = InventorySystem::Active();
+    if (!second->LoadStartupScene(&error)) { CHECK(false); return; }
+    const auto* inventory_b = InventorySystem::Active();
+    if (!inventory_a || !inventory_b || inventory_a == inventory_b) { CHECK(false); return; }
+    const auto make_actor = [&](player::Game& game) {
+        ScriptComponent script;
+        script.script.guid = script_id;
+        bp::BlueprintInstance instance;
+        instance.blueprint.guid = blueprint_id;
+        gas::AttributeSet attrs;
+        attrs.Define("Received", 0);
+        return game.GetWorld().CreateEntity(IdComponent{NewEntityGuid()}, script, instance, attrs);
+    };
+    const Entity a = make_actor(first), b = make_actor(*second);
+    CHECK(a == b);
+    const auto received = [&](player::Game& game, Entity entity) {
+        return game.GetWorld().GetComponent<gas::AttributeSet>(entity)->Get("Received");
+    };
+
+    first.BeginPlay(); // both APIs must still use A, though B loaded last
+    CHECK(first.ScriptErrors().empty() && first.BlueprintErrors().empty());
+    CHECK(inventory_a->Count(a, "Potion") == 3 && inventory_b->Count(b, "Potion") == 0);
+    CHECK(inventory_a->Events().size() == 2 && inventory_b->Events().empty());
+    first.Tick(1.0f / 60.0f);
+    CHECK(inventory_a->Count(a, "Potion") == 4 && inventory_b->Count(b, "Potion") == 0);
+    CHECK(received(first, a) >= 3 && received(*second, b) == 0 && inventory_b->Events().empty());
+
+    second.reset();
+    const auto previous_events = received(first, a);
+    first.Tick(1.0f / 60.0f);
+    CHECK(inventory_a->Count(a, "Potion") == 5 && received(first, a) > previous_events);
+    CHECK(first.ScriptErrors().empty() && first.BlueprintErrors().empty());
+}
+
+AETHER_TEST(Inventory_LuauRejectsUnrepresentableCountsAndSlots) {
+    Rig r;
+    GuidIndex guids;
+    script::LuauHost host;
+    script::InstallInventoryApi(host);
+    host.BindWorld(&r.world, &guids);
+    host.SetGlobal("owner", script::EntityRef{r.e});
+    CHECK(r.sys.Configure(r.e, 4, 0.0f) && r.sys.Add(r.e, "Coin", 2) == 2);
+    const auto installed = host.Run("assert(Inventory.Count(owner, 'Coin') == 2)");
+    CHECK(installed.ok);
+    if (!installed.ok) { std::fprintf(stderr, "%s\n", installed.error.c_str()); return; }
+
+    const char* rejected[] = {
+        "return Inventory.Configure(owner, 2147483648, 0)",
+        "return Inventory.Add(owner, 'Coin', math.huge)",
+        "return Inventory.Remove(owner, 'Coin', -2147483649)",
+        "return Inventory.Has(owner, 'Coin', 0 / 0)",
+        "return Inventory.Move(owner, 0, 2147483648)",
+        "return Inventory.Split(owner, 0, 2147483648, 1)",
+        "return Inventory.GetSlotItem(owner, math.huge)",
+        "return Inventory.GetSlotCount(owner, -math.huge)",
+        "return Inventory.Equip(owner, 2147483648)",
+        "return Inventory.Use(owner, 2147483648)",
+    };
+    for (const char* code : rejected) {
+        const auto result = host.Run(code);
+        CHECK(!result.ok && result.error.find("32-bit") != std::string::npos);
+    }
+    CHECK(r.sys.Count(r.e, "Coin") == 2 && r.sys.Slot(r.e, 3) != nullptr);
+
+    // Keep ordinary truncation and the omitted count default; allow both
+    // representable endpoints to reach the inventory system as before.
+    const auto valid = host.Run("assert(not Inventory.Has(owner, 'Coin', 2147483647)); "
+                                "assert(not Inventory.Use(owner, -2147483648)); "
+                                "assert(Inventory.Add(owner, 'Coin', 1.75) == 1); "
+                                "assert(Inventory.Add(owner, 'Coin') == 1)");
+    CHECK(valid.ok && r.sys.Count(r.e, "Coin") == 4);
 }
 
 AETHER_TEST(Inventory_LuauTableActsOnTheSystem) {

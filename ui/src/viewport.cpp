@@ -74,6 +74,16 @@ Widget* Viewport::Find(const std::string& name) const {
     return nullptr;
 }
 
+void Viewport::LayoutForDisplay(std::shared_ptr<const Font> font) {
+    if (!font) return;
+    // Keep the old font alive until the widgets have finished arranging
+    // against the new one (text inputs cache the layout font).
+    Layout(*font);
+    display_font_ = std::move(font);
+}
+
+void Viewport::LayoutForInput(const Font& fallback) { Layout(display_font_ ? *display_font_ : fallback); }
+
 void Viewport::Layout(const Font& font) {
     LayoutContext ctx{&font, fonts_};
     const Rect area = SafeRect();

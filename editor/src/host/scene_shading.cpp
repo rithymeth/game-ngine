@@ -135,16 +135,22 @@ bool LiveSceneShading::Advance(SceneDocument& document, const SceneViewCamera& c
         wanted_height_ = want_height;
         size_still_ = 0.0f;
     }
+    const bool editing = document.PlayState() == PlaySession::State::Editing;
+    if (!editing) {
+        // Play and single-step follow the host clock, not the capped picture rate.
+        const f32 play_dt = document.PlayDelta(dt, PlaySession::StepTarget::SceneView);
+        if (play_dt > 0.0f) viewport_.Advance(play_dt);
+    }
     since_frame_ += dt;
     if (since_frame_ < 1.0f / std::max(max_fps, 1.0f)) return texture_.Valid();
     since_frame_ = 0.0f;
     const bool ortho = camera.projection == SceneViewProjection::Orthographic;
-    // While the document plays, the game runs: the frame's own time (or one frame after Step) goes to the running scene, so physics,
-    // scripts and animation advance. Paused -- and while editing -- nothing moves in the picture. Simulate borrows the camera for the
-    // picture only, so the running game keeps its own.
-    if (!viewport_.Frame(document.PlayDelta(dt), camera.Eye(), camera.Rotation(), camera.fov_degrees,
+    // Authoring only syncs component lifecycle. A play or paused picture
+    // only draws: any gameplay update was already run above.
+    const auto frame_mode = editing ? LiveViewport::FrameMode::SyncAndDraw : LiveViewport::FrameMode::DrawOnly;
+    if (!viewport_.Frame(0.0f, camera.Eye(), camera.Rotation(), camera.fov_degrees,
                          ortho ? Projection::Orthographic : Projection::Perspective, ortho ? camera.ortho_height : 0.0f,
-                         document.IsSimulating())) {
+                         document.IsSimulating(), frame_mode)) {
         return texture_.Valid();
     }
     return texture_.Set(viewport_.Width(), viewport_.Height(), viewport_.Pixels());

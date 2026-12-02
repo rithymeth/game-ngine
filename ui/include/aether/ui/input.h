@@ -21,6 +21,7 @@ public:
     bool PointerMove(Vec2 pixel, u32 pointer = 0);
     bool PointerDown(Vec2 pixel, int button = 0, u32 pointer = 0);
     bool PointerUp(Vec2 pixel, int button = 0, u32 pointer = 0);
+    void CancelPointer(Vec2 pixel, u32 pointer = 0); // drop capture without a click or a hit test
     bool Wheel(Vec2 pixel, f32 delta); // + is away from the user (scroll up)
     bool Navigate(NavDirection direction);
     bool Accept();
@@ -38,8 +39,8 @@ public:
     // Where focus would go from `from` (tests and the designer's preview).
     Widget* NavigationTarget(Widget* from, NavDirection direction) const;
 
-    // A popup (a dropdown's list): `content` sits just below `below` (above it
-    // if there's no room), over everything, until closed, a click lands
+    // A popup (a dropdown's list): `content` is placed near `below` and
+    // constrained to the safe area, over everything, until closed, a click lands
     // outside it, or Cancel. Focus stays inside it while it's open.
     Widget* OpenPopup(std::unique_ptr<Widget> content, const Rect& below, Widget* owner);
     void ClosePopup(); // deferred to the end of the event when called from a handler
@@ -57,20 +58,26 @@ public:
 private:
     Vec2 ToLayout(Vec2 pixel) const;
     bool Alive(const Widget* w) const;
-    void Sanitize(); // forget widgets that are gone
+    void Sanitize(); // forget widgets that are hidden, gone, or rebound
+    static u64 InputBinding(const Widget* w);
     static Widget* InteractiveOf(Widget* w);
     static bool Within(const Widget* w, const Widget* root);
     std::vector<Widget*> Candidates() const; // focusable widgets in scope, in tree order
     void SetHovered(Widget* w);
     void HideTooltip();
     void Finish(); // deferred work after a handler
-    void Relayout() { viewport_.Layout(font_); }
+    void Relayout() { viewport_.LayoutForInput(font_); }
 
     Viewport& viewport_;
     const Font& font_;
     Widget* hovered_ = nullptr;
     Widget* focused_ = nullptr;
-    std::map<u32, Widget*> captured_;
+    struct Capture {
+        Widget* widget;
+        u64 binding;
+    };
+    u64 hovered_binding_ = 0, focused_binding_ = 0;
+    std::map<u32, Capture> captured_;
     Widget* popup_ = nullptr;
     Widget* popup_owner_ = nullptr;
     bool close_popup_ = false;
@@ -91,6 +98,11 @@ class UIInputBridge {
 public:
     explicit UIInputBridge(UIInputRouter& router) : router_(router) {}
     void Update(const input::InputState& state, f32 dt);
+    // Hosts replay ordered platform keyboard edges before updating the
+    // remaining snapshot controls and repeat timers.
+    void ReplayOrderedKey(input::Key key, bool down, bool shift = false);
+    void Update(const input::InputState& state, f32 dt, bool key_edges_replayed);
+    void CancelOrderedKeys();
     f32 repeat_delay = 0.4f, repeat_interval = 0.08f;
     f32 stick_threshold = 0.5f;
 
@@ -103,6 +115,7 @@ private:
     bool Fire(Pad pad, bool down, f32 dt, bool repeats);
     bool held_[kCount] = {};
     f32 timer_[kCount] = {};
+    bool other_accept_down_ = false;
     UIInputRouter& router_;
 };
 

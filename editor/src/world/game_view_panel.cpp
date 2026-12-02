@@ -6,7 +6,27 @@
 
 namespace aether::editor {
 
+void GameViewPanel::SyncSession(const SceneDocument& document) {
+    const u64 session_id = document.PlaySessionId();
+    if (session_id_ == session_id) return;
+    if (running_ && surface != nullptr) surface->Stop();
+    running_ = false;
+    start_failed_ = false;
+    start_error_.clear();
+    session_id_ = session_id;
+}
+
+void GameViewPanel::EndHostFrame(SceneDocument& document, f32 frame_dt) {
+    SyncSession(document);
+    const bool drew = drew_this_frame_;
+    drew_this_frame_ = false;
+    if (drew || !running_ || !surface) return;
+    const f32 play_dt = document.PlayDelta(frame_dt, PlaySession::StepTarget::GameView);
+    if (play_dt > 0.0f) surface->AdvanceWithoutDrawing(play_dt);
+}
+
 void GameViewPanel::Draw(SceneDocument& document, f32 frame_dt) {
+    SyncSession(document);
     const PlaySession::State play_state = document.PlayState();
     const bool playing = play_state != PlaySession::State::Editing;
     state_ = State{};
@@ -26,14 +46,9 @@ void GameViewPanel::Draw(SceneDocument& document, f32 frame_dt) {
         }
     }
     if (start_failed_ && playing) state_.note = start_error_; // the failure stands for the whole session
-    if (!playing && (running_ || start_failed_)) { // Stop: this session's game is let go (the next Play starts a fresh one)
-        if (running_ && surface != nullptr) surface->Stop();
-        running_ = false;
-        start_failed_ = false;
-        start_error_.clear();
-    }
     if (running_ && surface != nullptr) {
-        surface->Frame(document.PlayDelta(frame_dt)); // paused: zero, and the last picture stands; Step: exactly one frame
+        drew_this_frame_ = true;
+        surface->Frame(document.PlayDelta(frame_dt, PlaySession::StepTarget::GameView)); // paused: zero, and the last picture stands; Step: exactly one frame
         if (surface->Picture().Valid()) state_.has_picture = true;
         else state_.note = surface->Note();
     }

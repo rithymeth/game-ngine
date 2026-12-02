@@ -364,6 +364,46 @@ AETHER_TEST(AI_BtDecorators) {
     CHECK(inv.logs == std::vector<std::string>{"ok"});
 }
 
+AETHER_TEST(AI_BtLoopRestartsWait) {
+    Runner r(Tree(With(Wait(1.0f), Deco(BtDecoratorType::Loop, 0, 2))));
+    CHECK(r.Tick(0.0f) == BtStatus::Running);
+    CHECK(r.Tick(1.0f) == BtStatus::Running); // end of the first wait
+    CHECK(r.Tick(0.25f) == BtStatus::Running); // enter the second wait
+    CHECK(r.Tick(0.75f) == BtStatus::Running);
+    CHECK(r.Tick(0.25f) == BtStatus::Success);
+    CHECK(r.inst->RootRuns() == 1);
+}
+
+AETHER_TEST(AI_BtLoopRestartsBlueprint) {
+    BtNode bp = With(N(BtNodeType::RunBlueprint), Deco(BtDecoratorType::Loop, 0, 2));
+    bp.event = "Dance";
+    BtService ping;
+    ping.type = BtServiceType::Blueprint;
+    ping.interval = 1.0f;
+    bp.services = {ping};
+    Runner r(Tree(bp));
+    int dispatches = 0, pings = 0;
+    r.hooks.run_blueprint = [&](Entity, const std::string& event) {
+        CHECK(event == "Dance");
+        ++dispatches;
+        return true;
+    };
+    r.hooks.blueprint_service = [&](Entity, const std::string&) { ++pings; };
+
+    CHECK(r.Tick(0.0f) == BtStatus::Running);
+    CHECK(dispatches == 1 && pings == 1);
+    CHECK(r.inst->FinishLatent(BtStatus::Success, "Dance"));
+    CHECK(r.Tick(0.25f) == BtStatus::Running);
+    CHECK(!r.inst->FinishLatent(BtStatus::Success, "Dance")); // not dispatched yet
+    CHECK(r.Tick(0.25f) == BtStatus::Running);
+    CHECK(dispatches == 2 && pings == 1); // loop restarts the task, not its service
+    CHECK(r.Tick(0.5f) == BtStatus::Running);
+    CHECK(dispatches == 2 && pings == 2);
+    CHECK(r.inst->FinishLatent(BtStatus::Success, "Dance"));
+    CHECK(r.Tick(0.25f) == BtStatus::Success);
+    CHECK(r.inst->RootRuns() == 1);
+}
+
 AETHER_TEST(AI_BtParallel) {
     BtNode one = N(BtNodeType::Parallel, {N(BtNodeType::Sequence, {Wait(1), Log("fast")}), N(BtNodeType::Sequence, {Wait(3), Log("slow")})});
     one.succeed_on_one = true;
@@ -569,7 +609,10 @@ AETHER_TEST(AI_BtComponentAndWorld) {
         if (i == 0) before = bt.InstanceOf(s) != nullptr ? 1 : 0;
     }
     CHECK(before == 1);
-    CHECK(Near(static_cast<f32>(bt.InstanceOf(s)->Time()), 2.0f, 0.11f)); // time still adds up
+    // The first frame ticks immediately, then the interval clock advances only on ticks.
+    CHECK(Near(static_cast<f32>(bt.InstanceOf(s)->Time()), 1.6f, 1e-5f));
+    bt.Update(0.1f);
+    CHECK(Near(static_cast<f32>(bt.InstanceOf(s)->Time()), 2.1f, 1e-5f));
     // Not auto-starting, a missing tree, and removal.
     BehaviorTreeComponent manual;
     manual.tree = "Guard";
@@ -586,6 +629,70 @@ AETHER_TEST(AI_BtComponentAndWorld) {
     world.DestroyEntity(e);
     bt.Update(0.1f);
     CHECK(bt.InstanceOf(e) == nullptr);
+}
+
+AETHER_TEST(AI_BtImmediateStartAndRestartUseOnlyElapsedTime) {
+    Library lib;
+    BtNode task = N(BtNodeType::RunLuau);
+    task.event = "Tick";
+    lib.trees["Timed"] = Tree(std::move(task));
+    World world;
+    BehaviorTreeWorld bt(world, lib.Lookup());
+    struct Call {
+        f32 dt;
+        bool first;
+    };
+    std::vector<Call> calls;
+    bt.hooks.run_luau = [&](Entity, const std::string&, f32 dt, bool first) {
+        calls.push_back({dt, first});
+        return BtStatus::Running;
+    };
+    BehaviorTreeComponent component;
+    component.tree = "Timed";
+    component.tick_interval = 0.5f;
+    const Entity actor = world.CreateEntity(component);
+    bt.Update(0.125f);
+    CHECK(calls.size() == 1 && calls.back().first && Near(calls.back().dt, 0.125f, 1e-6f));
+
+    for (int i = 0; i < 3; ++i) bt.Update(0.125f);
+    CHECK(calls.size() == 1);
+    bt.Update(0.125f);
+    CHECK(calls.size() == 2 && !calls.back().first && Near(calls.back().dt, 0.5f, 1e-6f));
+
+    bt.Update(0.125f); // accumulated on the old instance
+    world.GetComponent<BehaviorTreeComponent>(actor)->Restart();
+    bt.Update(0.125f);
+    CHECK(calls.size() == 3 && calls.back().first && Near(calls.back().dt, 0.125f, 1e-6f));
+}
+
+AETHER_TEST(AI_BtTickIntervalChangePreservesPendingTime) {
+    Library lib;
+    lib.trees["Timed"] = Tree(N(BtNodeType::RunLuau));
+    World world;
+    BehaviorTreeWorld bt(world, lib.Lookup());
+    std::vector<f32> steps;
+    bt.hooks.run_luau = [&](Entity, const std::string&, f32 dt, bool) {
+        steps.push_back(dt);
+        return BtStatus::Running;
+    };
+    BehaviorTreeComponent component;
+    component.tree = "Timed";
+    component.tick_interval = 0.5f;
+    const Entity actor = world.CreateEntity(component);
+
+    bt.Update(0.125f); // immediate start
+    CHECK(steps.size() == 1 && steps.back() == 0.125f);
+    bt.Update(0.125f);
+    bt.Update(0.125f);
+    CHECK(steps.size() == 1);
+
+    world.GetComponent<BehaviorTreeComponent>(actor)->tick_interval = 0.0f;
+    bt.Update(0.125f);
+    CHECK(steps.size() == 2 && steps.back() == 0.375f);
+    bt.Update(0.125f);
+    CHECK(steps.size() == 3 && steps.back() == 0.125f);
+    const auto* instance = bt.InstanceOf(actor);
+    CHECK(instance != nullptr && instance->Time() == 0.625);
 }
 
 AETHER_TEST(AI_BtMoveToWithAgents) {
@@ -645,6 +752,98 @@ AETHER_TEST(AI_BtMoveToWithAgents) {
     world.GetComponent<BehaviorTreeComponent>(lonely)->SetVector("Goal", Vec3(1, 0, 1));
     step(1);
     CHECK(logs.back() == "halted");
+}
+
+AETHER_TEST(AI_BtRemovingComponentAbortsLiveTasks) {
+    World world;
+    ModelRenderer floor;
+    SetModelPath(floor, "floor");
+    world.CreateEntity(Transform{}, floor);
+    nav::NavWorld nav(world, FloorMesh);
+    CHECK(nav.Bake({}));
+    nav::NavCrowd crowd(world, nav);
+
+    Library lib;
+    BlackboardAsset bb;
+    bb.Add("Goal", BlackboardType::Vector);
+    BtNode move = N(BtNodeType::MoveTo);
+    move.key = "Goal";
+    BtNode blueprint = N(BtNodeType::RunBlueprint);
+    blueprint.event = "Patrol";
+    lib.trees["Patrol"] = Tree(N(BtNodeType::Parallel, {move, blueprint}), bb);
+    BehaviorTreeWorld bt(world, lib.Lookup());
+    std::vector<Entity> started, aborted;
+    bt.hooks.run_blueprint = [&](Entity e, const std::string& event) {
+        CHECK(event == "Patrol");
+        started.push_back(e);
+        return true;
+    };
+    bt.hooks.abort_blueprint = [&](Entity e, const std::string& event) {
+        CHECK(event == "Patrol");
+        aborted.push_back(e);
+    };
+
+    BehaviorTreeComponent c;
+    c.tree = "Patrol";
+    const Entity survivor = world.CreateEntity(Transform{Vec3(-6, 0, 0), Quaternion::Identity()}, NavAgent{}, c);
+    const Entity destroyed = world.CreateEntity(Transform{Vec3(-6, 0, 3), Quaternion::Identity()}, NavAgent{}, c);
+    CHECK(world.GetComponent<BehaviorTreeComponent>(survivor)->SetVector("Goal", Vec3(6, 0, 0)));
+    CHECK(world.GetComponent<BehaviorTreeComponent>(destroyed)->SetVector("Goal", Vec3(6, 0, 3)));
+    bt.Update(0.1f);
+    crowd.Update(0.1f);
+    CHECK(started.size() == 2);
+    CHECK(world.GetComponent<NavAgent>(survivor)->IsMoving());
+
+    world.RemoveComponent<BehaviorTreeComponent>(survivor);
+    world.DestroyEntity(destroyed);
+    bt.Update(0.1f);
+    CHECK(world.IsAlive(survivor) && bt.InstanceOf(survivor) == nullptr && bt.InstanceOf(destroyed) == nullptr);
+    CHECK(aborted == std::vector<Entity>{survivor});
+    const NavAgent* agent = world.GetComponent<NavAgent>(survivor);
+    CHECK(agent != nullptr && agent->commands.size() == 1 && agent->commands.back().kind == NavAgentCommand::Kind::Stop);
+    crowd.Update(0.1f);
+    CHECK(world.GetComponent<NavAgent>(survivor)->status == NavMoveStatus::Idle);
+    bt.Update(0.1f);
+    CHECK(world.GetComponent<NavAgent>(survivor)->commands.empty());
+    CHECK(aborted == std::vector<Entity>{survivor});
+}
+
+AETHER_TEST(AI_BtMoveToFollowsBlackboardTargetChanges) {
+    World world;
+    const Entity walker = world.CreateEntity(Transform{}, NavAgent{});
+    const Entity first = world.CreateEntity(Transform{});
+    const Entity second = world.CreateEntity(Transform{});
+    BlackboardAsset keys;
+    keys.Add("Target", BlackboardType::Entity);
+    BtNode move = N(BtNodeType::MoveTo);
+    move.key = "Target";
+    const BehaviorTreeAsset tree = Tree(std::move(move), keys);
+    BehaviorTreeInstance instance(tree);
+    Blackboard bb;
+    bb.Adopt(keys);
+    BtContext ctx{&world, walker, &bb, nullptr};
+    NavAgent* agent = world.GetComponent<NavAgent>(walker);
+    CHECK(agent != nullptr);
+    if (!agent) return;
+    CHECK(bb.Set("Target", first));
+    CHECK(instance.Tick(ctx, 0.1f) == BtStatus::Running);
+    CHECK(agent->commands.size() == 1 && agent->commands.back().kind == NavAgentCommand::Kind::MoveToEntity &&
+          agent->commands.back().target == first);
+    agent->commands.clear(); // The next navigation update would consume the queued command.
+    agent->status = NavMoveStatus::Moving;
+
+    CHECK(bb.Set("Target", second));
+    CHECK(instance.Tick(ctx, 0.1f) == BtStatus::Running);
+    CHECK(agent->commands.size() == 1 && agent->commands.back().kind == NavAgentCommand::Kind::MoveToEntity &&
+          agent->commands.back().target == second);
+    agent->commands.clear();
+    CHECK(instance.Tick(ctx, 0.1f) == BtStatus::Running && agent->commands.empty()); // do not reissue an unchanged target
+
+    CHECK(bb.Clear("Target"));
+    CHECK(instance.Tick(ctx, 0.1f) == BtStatus::Failure);
+    CHECK(agent->commands.size() == 1 && agent->commands.back().kind == NavAgentCommand::Kind::Stop);
+    agent->commands.clear();
+    CHECK(instance.Tick(ctx, 0.1f) == BtStatus::Failure && agent->commands.empty());
 }
 
 AETHER_TEST(AI_BtBlueprintNodes) {

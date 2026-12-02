@@ -8,11 +8,13 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace aether { class PhysicsScene; }
+namespace aether::audio { class AudioSystem; }
 
 namespace aether::script {
 
@@ -102,6 +104,10 @@ public:
     // outlive the binding. UI-consumed clicks are removed from the matching
     // action mapping before scripts observe them.
     void BindInputState(const input::InputState* state) { input_state_ = state; }
+    // Routes the Audio table to this scene's mixer. The system must outlive
+    // the binding. Null disables audio; unbound standalone scripts keep the
+    // active-system behavior.
+    void BindAudioSystem(audio::AudioSystem* system) { audio_system_ = system; }
     // Makes the current scene's ray queries and rigid-body controls available to Luau.
     void BindPhysicsScene(::aether::PhysicsScene* scene) { physics_scene_ = scene; }
     ::aether::PhysicsScene* BoundPhysicsScene() const { return physics_scene_; }
@@ -265,6 +271,7 @@ private:
     input::InputSystem* input_ = nullptr;
     const input::InputState* input_state_ = nullptr;
     ::aether::PhysicsScene* physics_scene_ = nullptr;
+    std::optional<audio::AudioSystem*> audio_system_;
     SceneHooks scene_hooks_;
     std::function<void(f32)> add_camera_trauma_;
     std::vector<u32> input_subscriptions_;

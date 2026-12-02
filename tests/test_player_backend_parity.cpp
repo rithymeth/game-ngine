@@ -1,14 +1,25 @@
+#include "aether/assets/png_writer.h"
 #include "aether/core/log.h"
 #include "aether/cook/cooker.h"
 #include "aether/gfx/rhi/command_list.h"
 #include "aether/gfx/rhi/device.h"
 #include "aether/player/game.h"
+#include "aether/platform/window.h"
+#include "aether/pak/pak.h"
+#include "aether/ui/basic.h"
+#include "aether/ui/controls.h"
+#include "aether/ui/font.h"
+#include "aether/ui/layout_file.h"
+#include "aether/ui/panels.h"
+#include "aether/ui/viewport.h"
 #include "aether/player/scene_renderer.h"
 #include "aether/player/user_paths.h"
+#include "aether/project/project.h"
 #include "aether/reflection/serialize.h"
 #include "test_framework.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -278,4 +289,430 @@ AETHER_TEST(Player_ACookedSkyLooksTheSameAsOnePrefilteredAtLoad) {
     }
     std::error_code ignored;
     fs::remove_all(root, ignored);
+}
+
+AETHER_TEST(Player_PackagedHudUploadsNewGlyphsAndKeepsEarlierQuadsAfterAtlasGrowth) {
+    const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("Vulkan and D3D12 are not built");
+
+    const auto dir = fs::temp_directory_path() / "aether_dynamic_hud" / assets::ToString(assets::NewAssetGuid());
+    fs::create_directories(dir);
+    const auto font_path = fs::path(AETHER_REPO_ASSETS_DIR) / "fonts/Roboto-Medium.ttf";
+    auto font = ui::SdfFont::FromFile(font_path.string());
+    if (!font || !font->HasGlyph(0x03A9)) { AETHER_CHECK(false); return; }
+    for (u32 cp = 32; cp <= 126; ++cp) (void)font->GlyphOf(cp, 48);
+    (void)font->GlyphOf(0xFFFD, 48); // startup may also rasterize the replacement glyph
+    const std::string new_glyph = "\xCE\xA9"; // Omega, covered by the fixture but not the ASCII seed
+    const int before = font->AtlasHeight();
+    font->Prewarm(new_glyph);
+    AETHER_CHECK(font->AtlasHeight() == before); // exercise an upload without resizing first
+    std::string growth;
+    for (u32 cp = 0x00A1; cp <= 0x0513; ++cp) {
+        if (cp == 0x03A9 || !font->HasGlyph(cp)) continue;
+        growth.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        growth.push_back(static_cast<char>(0x80 | (cp & 63)));
+    }
+    font->Prewarm(growth);
+    AETHER_CHECK(font->AtlasHeight() > before); // the hint introduces enough new glyphs to grow the atlas
+
+    ui::Canvas hud;
+    auto* original = hud.Add<ui::Text>("A");
+    original->slot.position = {12, 12};
+    original->slot.size = {56, 44};
+    original->size = 32;
+    original->color = {1, 1, 1, 1};
+    auto* dynamic = hud.Add<ui::Text>("");
+    dynamic->name = "Dynamic";
+    dynamic->slot.position = {76, 12};
+    dynamic->slot.size = {60, 44};
+    dynamic->size = 32;
+    dynamic->color = {1, 1, 1, 1};
+    auto* input = hud.Add<ui::TextInput>();
+    input->name = "LateHint";
+    input->slot.position = {12, 62};
+    input->slot.size = {126, 26};
+    input->slot.z = 1; // its hint first rasterizes during paint, after both labels have emitted their quads
+    const reflect::Json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", {SceneEntity({
+        {"WidgetComponent", {{"layout", "UI/Probe.aui"}, {"z", 0}, {"visible", true}}}})}}};
+    const reflect::Json manifest = {{"$type", "CookManifest"}, {"$version", 1}, {"project", "FontProbe"},
+        {"configuration", "Shipping"}, {"startup_scene", "Scenes/Probe.ascene"}, {"fixed_timestep_hz", 60.0},
+        {"gravity", {0.0, -9.81, 0.0}}, {"layers", {"Default"}}, {"collision_matrix", reflect::Json::array()},
+        {"assets", reflect::Json::array()}, {"files", reflect::Json::array()}};
+    pak::PakWriter writer;
+    const auto pak_file = dir / "Game.apak";
+    if (!writer.Add("Manifest.json", manifest.dump()) || !writer.Add("Content/Scenes/Probe.ascene", scene.dump()) ||
+        !writer.Add("Content/UI/Probe.aui", ui::SaveLayout(hud)) || !writer.AddFile("Content/fonts/Roboto-Medium.ttf", font_path.string()) ||
+        !writer.Write(pak_file.string())) { AETHER_CHECK(false); return; }
+
+    player::GamePackage package;
+    if (!package.Mount(pak_file.string()) || !package.LoadManifest()) { AETHER_CHECK(false); return; }
+    player::Game game(package);
+    if (!game.LoadStartupScene()) { AETHER_CHECK(false); return; }
+    game.BeginPlay();
+    game.Tick(1.0f / 60.0f);
+    auto* label = game.Ui() ? dynamic_cast<ui::Text*>(game.Ui()->Find("Dynamic")) : nullptr;
+    auto* hint = game.Ui() ? dynamic_cast<ui::TextInput*>(game.Ui()->Find("LateHint")) : nullptr;
+    if (!label || !hint) { AETHER_CHECK(false); return; }
+
+    game.Ui()->scale_settings.rule = ui::ScaleSettings::Rule::None;
+    hint->style.hint = {1, 1, 1, 1};
+
+    constexpr u32 w = 160, h = 96;
+    auto device = rhi::CreateDevice(backend, false);
+    auto target = device->CreateSwapChain(nullptr, w, h, 2);
+    player::SceneRenderer renderer(*device, *target, package);
+    auto cmd = device->CreateCommandList();
+    const auto render = [&](u32 frame) {
+        std::vector<u8> pixels;
+        target->AcquireNextImage();
+        cmd->Reset();
+        renderer.Draw(game, *cmd, frame % 2);
+        cmd->Close();
+        device->WaitForFence(device->Submit(*cmd, target.get()));
+        AETHER_CHECK(target->ReadBack(pixels) && pixels.size() == w * h * 4);
+        target->Present(false);
+        return pixels;
+    };
+    const auto ink = [](const std::vector<u8>& data, u32 x0, u32 x1, u32 y0 = 0, u32 y1 = 58) {
+        std::vector<u32> mask;
+        if (data.size() != w * h * 4) return mask;
+        for (u32 y = y0; y < y1; ++y) {
+            for (u32 x = x0; x < x1; ++x) {
+                const u32 pixel = y * w + x;
+                const u8* p = data.data() + pixel * 4;
+                if (p[0] > 170 && p[1] > 170 && p[2] > 170) mask.push_back(pixel);
+            }
+        }
+        return mask;
+    };
+    const auto initial = render(0);
+    const auto old_ink = ink(initial, 0, 68);
+    AETHER_CHECK(old_ink.size() > 30 && ink(initial, 68, w).empty());
+    label->text = new_glyph;
+    const auto updated = render(1);
+    const auto new_ink = ink(updated, 68, w);
+    AETHER_CHECK(new_ink.size() > 30 && ink(updated, 0, 68) == old_ink);
+    hint->hint = growth;
+    const auto grown = render(2);
+    std::printf("    HUD atlas probe: original=%zu, new=%zu, grown hint=%zu white pixels\n",
+                old_ink.size(), new_ink.size(), ink(grown, 0, w, 62, h).size());
+    AETHER_CHECK(ink(updated, 0, w, 62, h).empty() && ink(grown, 0, w, 62, h).size() > 10);
+    AETHER_CHECK(ink(grown, 0, 68) == old_ink && ink(grown, 68, w) == new_ink);
+    const auto settled = render(3);
+    AETHER_CHECK(ink(settled, 0, 68) == old_ink && ink(settled, 68, w) == new_ink);
+    AETHER_CHECK(ink(settled, 0, w, 62, h) == ink(grown, 0, w, 62, h));
+}
+
+AETHER_TEST(Player_PackagedHudKeepsPaintedHitBoundsBetweenDraws) {
+    const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("Vulkan and D3D12 are not built");
+
+    const auto dir = fs::temp_directory_path() / "aether_hud_hit_metrics" / assets::ToString(assets::NewAssetGuid());
+    fs::create_directories(dir);
+    const auto font_path = fs::path(AETHER_REPO_ASSETS_DIR) / "fonts/Roboto-Medium.ttf";
+    ui::Canvas hud;
+    auto* play = hud.Add<ui::Button>();
+    play->name = "Play";
+    play->slot.position = {12, 12};
+    play->slot.auto_size = true;
+    play->Add<ui::Text>("WWWWWW")->size = 32;
+    const reflect::Json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", {SceneEntity({
+        {"WidgetComponent", {{"layout", "UI/Probe.aui"}, {"z", 0}, {"visible", true}}}})}}};
+    const reflect::Json manifest = {{"$type", "CookManifest"}, {"$version", 1}, {"project", "HitMetrics"},
+        {"configuration", "Shipping"}, {"startup_scene", "Scenes/Probe.ascene"}, {"fixed_timestep_hz", 60.0},
+        {"gravity", {0.0, -9.81, 0.0}}, {"layers", {"Default"}}, {"collision_matrix", reflect::Json::array()},
+        {"assets", reflect::Json::array()}, {"files", reflect::Json::array()}};
+    pak::PakWriter writer;
+    const auto pak_file = dir / "Game.apak";
+    if (!writer.Add("Manifest.json", manifest.dump()) || !writer.Add("Content/Scenes/Probe.ascene", scene.dump()) ||
+        !writer.Add("Content/UI/Probe.aui", ui::SaveLayout(hud)) || !writer.AddFile("Content/fonts/Roboto-Medium.ttf", font_path.string()) ||
+        !writer.Write(pak_file.string())) { AETHER_CHECK(false); return; }
+
+    player::GamePackage package;
+    if (!package.Mount(pak_file.string()) || !package.LoadManifest()) { AETHER_CHECK(false); return; }
+    int clicks = 0;
+    player::Game game(package);
+    if (!game.LoadStartupScene()) { AETHER_CHECK(false); return; }
+    game.BeginPlay();
+    constexpr f32 dt = 1.0f / 60.0f;
+    constexpr u32 width = 320, height = 120;
+    game.Tick(dt);
+    auto* viewport = game.Ui();
+    auto* button = viewport ? dynamic_cast<ui::Button*>(viewport->Find("Play")) : nullptr;
+    if (!button) { AETHER_CHECK(false); return; }
+    viewport->scale_settings.rule = ui::ScaleSettings::Rule::None;
+    viewport->SetSize({width, height});
+    game.Tick(dt);
+    const ui::Rect headless = button->Geometry();
+    const auto on_click = button->on_clicked;
+    button->on_clicked = [on_click, &clicks] { if (on_click) on_click(); ++clicks; };
+
+    ui::Rect painted;
+    const auto click_edge = [&] {
+        const f32 x = (headless.Right() + painted.Right()) * 0.5f;
+        const f32 y = (painted.y + std::min(headless.Bottom(), painted.Bottom())) * 0.5f;
+        auto& in = game.Input();
+        in.SetPointer(0, x, y, true, true);
+        in.SetButton(input::Key::MouseLeft, true);
+        game.Tick(dt);
+        in.SetPointer(0, x, y, false, true);
+        in.SetButton(input::Key::MouseLeft, false);
+        game.Tick(dt);
+    };
+    {
+        auto device = rhi::CreateDevice(backend, false);
+        if (!device) { AETHER_CHECK(false); return; }
+        auto target = device->CreateSwapChain(nullptr, width, height, 2);
+        if (!target) { AETHER_CHECK(false); return; }
+        player::SceneRenderer renderer(*device, *target, package);
+        auto cmd = device->CreateCommandList();
+        target->AcquireNextImage();
+        cmd->Reset();
+        renderer.Draw(game, *cmd, 0);
+        cmd->Close();
+        device->WaitForFence(device->Submit(*cmd, target.get()));
+        target->Present(false);
+        painted = button->Geometry();
+        AETHER_CHECK(painted.Right() > headless.Right() + 20);
+        game.Tick(dt); // no draw: mouse input will hit the retained layout on the following tick
+        std::printf("    HUD button right edge: headless %.1f, rendered %.1f, next tick %.1f\n",
+                    headless.Right(), painted.Right(), button->Geometry().Right());
+        AETHER_CHECK(button->Geometry().Right() == painted.Right());
+        click_edge();
+        AETHER_CHECK(clicks == 1);
+
+        // Even a wheel notch not handled by the button asks the router
+        // to relayout before the next pointer transition in the batch.
+        const WindowEvent move{.type = WindowEventType::MouseMove,
+            .x = (headless.Right() + painted.Right()) * 0.5f, .y = painted.y + 10.0f};
+        const WindowEvent wheel{.type = WindowEventType::Scroll, .dy = -1};
+        const WindowEvent down{.type = WindowEventType::Key, .key = input::Key::MouseLeft, .down = true};
+        const WindowEvent up{.type = WindowEventType::Key, .key = input::Key::MouseLeft};
+        const WindowEvent batch[] = {move, wheel, down, up};
+        ApplyWindowEvents(batch, game.Input());
+        game.Tick(dt);
+        AETHER_CHECK(clicks == 2 && button->Geometry().Right() == painted.Right());
+    }
+    // The last displayed metrics remain usable even after the renderer and the GPU atlas have gone away.
+    game.Tick(dt);
+    click_edge();
+    AETHER_CHECK(clicks == 3);
+    game.EndPlay();
+}
+
+AETHER_TEST(Player_PackagedHudUsesFallbackGlyphsWithBothFacesPresent) {
+    const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("Vulkan and D3D12 are not built");
+
+    const auto assets = fs::path(AETHER_REPO_ASSETS_DIR);
+    const auto primary = assets / "fonts/Roboto-Medium.ttf";
+    // The repository fixture has two useful glyphs Roboto lacks. An explicit
+    // probe can also use the real Noto face without requiring system fonts in CI.
+    const char* khmer_font = std::getenv("AETHER_HUD_TEST_KHMER_FONT");
+    const fs::path fallback = khmer_font ? fs::path(khmer_font) : assets.parent_path() / "games/LANTERNWAKE/assets/title.ttf";
+    const u32 cp1 = khmer_font ? 0x17E3 : 0x0E3F;
+    const u32 cp2 = khmer_font ? 0x17E4 : 0x052E;
+    const auto utf8 = [](u32 cp) {
+        if (cp < 0x800) return std::string{static_cast<char>(0xC0 | cp >> 6), static_cast<char>(0x80 | (cp & 63))};
+        return std::string{static_cast<char>(0xE0 | cp >> 12), static_cast<char>(0x80 | ((cp >> 6) & 63)), static_cast<char>(0x80 | (cp & 63))};
+    };
+    const auto glyph1 = utf8(cp1), glyph2 = utf8(cp2);
+    const auto regular = ui::SdfFont::FromFile(primary.string()), other = ui::SdfFont::FromFile(fallback.string());
+    if (!regular || !other || regular->HasGlyph(cp1) || regular->HasGlyph(cp2) ||
+        !other->HasGlyph(cp1) || !other->HasGlyph(cp2)) { AETHER_CHECK(false); return; }
+
+    const auto dir = fs::temp_directory_path() / "aether_hud_fallback" / aether::assets::ToString(aether::assets::NewAssetGuid());
+    fs::create_directories(dir);
+    ui::Canvas hud;
+    auto* latin = hud.Add<ui::Text>("A");
+    latin->slot.position = {12, 12};
+    latin->slot.size = {52, 50};
+    latin->size = 36;
+    auto* foreign = hud.Add<ui::Text>(glyph1);
+    foreign->name = "Foreign";
+    foreign->slot.position = {78, 12};
+    foreign->slot.size = {62, 50};
+    foreign->size = 36;
+    const reflect::Json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", {SceneEntity({
+        {"WidgetComponent", {{"layout", "UI/Probe.aui"}, {"z", 0}, {"visible", true}}}})}}};
+    const reflect::Json manifest = {{"$type", "CookManifest"}, {"$version", 1}, {"project", "FallbackProbe"},
+        {"configuration", "Shipping"}, {"startup_scene", "Scenes/Probe.ascene"}, {"fixed_timestep_hz", 60.0},
+        {"gravity", {0.0, -9.81, 0.0}}, {"layers", {"Default"}}, {"collision_matrix", reflect::Json::array()},
+        {"assets", reflect::Json::array()}, {"files", reflect::Json::array()}};
+
+    constexpr u32 w = 160, h = 80;
+    auto device = rhi::CreateDevice(backend, false);
+    const auto draw = [&](const char* name, bool with_primary, bool invalid_primary, bool with_fallback) {
+        std::array<std::vector<u8>, 2> frames;
+        pak::PakWriter writer;
+        const auto file = dir / name;
+        if (!writer.Add("Manifest.json", manifest.dump()) || !writer.Add("Content/Scenes/Probe.ascene", scene.dump()) ||
+            !writer.Add("Content/UI/Probe.aui", ui::SaveLayout(hud)) ||
+            (with_primary && !writer.AddFile("Content/fonts/Roboto-Medium.ttf", primary.string())) ||
+            (invalid_primary && !writer.Add("Content/fonts/Roboto-Medium.ttf", std::string("invalid font"))) ||
+            (with_fallback && !writer.AddFile("Content/Fonts/NotoSansKhmer-Regular.ttf", fallback.string())) ||
+            !writer.Write(file.string())) { AETHER_CHECK(false); return frames; }
+        player::GamePackage package;
+        if (!package.Mount(file.string()) || !package.LoadManifest()) { AETHER_CHECK(false); return frames; }
+        player::Game game(package);
+        if (!game.LoadStartupScene()) { AETHER_CHECK(false); return frames; }
+        game.BeginPlay();
+        game.Tick(1.0f / 60.0f);
+        auto* label = game.Ui() ? dynamic_cast<ui::Text*>(game.Ui()->Find("Foreign")) : nullptr;
+        if (!label) { AETHER_CHECK(false); return frames; }
+        game.Ui()->scale_settings.rule = ui::ScaleSettings::Rule::None;
+        auto target = device->CreateSwapChain(nullptr, w, h, 2);
+        player::SceneRenderer renderer(*device, *target, package);
+        auto cmd = device->CreateCommandList();
+        for (u32 frame = 0; frame < frames.size(); ++frame) {
+            if (frame == 1) label->text = glyph2;
+            target->AcquireNextImage();
+            cmd->Reset();
+            renderer.Draw(game, *cmd, frame);
+            cmd->Close();
+            device->WaitForFence(device->Submit(*cmd, target.get()));
+            AETHER_CHECK(target->ReadBack(frames[frame]) && frames[frame].size() == w * h * 4);
+            target->Present(false);
+        }
+        return frames;
+    };
+
+    // Compare glyph shapes independent of the line baseline. The two faces
+    // use different ascent metrics, and subpixel edge rounding can differ.
+    const auto shape = [](const std::vector<u8>& pixels, u32 x0, u32 x1) {
+        std::vector<u32> mask;
+        if (pixels.size() != w * h * 4) return mask;
+        u32 min_x = w, min_y = h;
+        for (u32 y = 0; y < h; ++y) for (u32 x = x0; x < x1; ++x) {
+            const u32 i = y * w + x;
+            const u8* p = pixels.data() + i * 4;
+            if (p[0] <= 170 || p[1] <= 170 || p[2] <= 170) continue;
+            mask.push_back(i);
+            min_x = std::min(min_x, x);
+            min_y = std::min(min_y, y);
+        }
+        for (u32& i : mask) i -= min_y * w + min_x;
+        return mask;
+    };
+    const auto overlap = [](const std::vector<u32>& a, const std::vector<u32>& b) {
+        if (a.empty() || b.empty()) return 0.0;
+        usize count = 0;
+        for (u32 i : a) if (std::binary_search(b.begin(), b.end(), i)) ++count;
+        return 2.0 * count / (a.size() + b.size());
+    };
+
+    const auto mixed = draw("mixed.apak", true, false, true);
+    const auto only_primary = draw("primary.apak", true, false, false);
+    const auto only_fallback = draw("fallback.apak", false, false, true);
+    const auto corrupt_primary = draw("corrupt.apak", false, true, true);
+    for (u32 frame = 0; frame < 2; ++frame) {
+        const auto main = shape(only_primary[frame], 0, 71);
+        const auto expected = shape(only_fallback[frame], 71, w);
+        const auto observed = shape(mixed[frame], 71, w);
+        const double agreement = overlap(observed, expected);
+        const double replacement = overlap(observed, shape(only_primary[frame], 71, w));
+        std::printf("    HUD fallback U+%04X: mixed/fallback %.3f, mixed/replacement %.3f\n", frame == 0 ? cp1 : cp2, agreement, replacement);
+        AETHER_CHECK(main.size() > 35 && expected.size() > 20);
+        AETHER_CHECK(shape(mixed[frame], 0, 71) == main);
+        AETHER_CHECK(agreement > 0.83 && agreement > replacement + 0.20);
+        AETHER_CHECK(shape(corrupt_primary[frame], 71, w) == expected);
+    }
+}
+
+AETHER_TEST(Player_ShippingHudUsesLocalizedImageOnLiveLanguageSwitch) {
+    const rhi::Backend backend = rhi::IsBackendAvailable(rhi::Backend::Vulkan) ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("Vulkan and D3D12 are not built");
+
+    const auto root = fs::temp_directory_path() / "aether_localized_hud_art" / assets::ToString(assets::NewAssetGuid());
+    ProjectPaths paths;
+    std::string error;
+    if (!CreateProject(root, "LocalizedHud", &paths, &error)) { AETHER_CHECK(false); return; }
+    fs::create_directories(paths.content / "UI");
+    fs::create_directories(paths.content / "Scenes");
+    fs::create_directories(paths.content / "fonts");
+    fs::copy_file(fs::path(AETHER_REPO_ASSETS_DIR) / "fonts/Roboto-Medium.ttf", paths.content / "fonts/Roboto-Medium.ttf");
+
+    const auto write_image = [&](const char* path, std::array<u8, 3> rgb) {
+        std::vector<u8> pixels;
+        for (u32 i = 0; i < 16; ++i) pixels.insert(pixels.end(), rgb.begin(), rgb.end());
+        const auto png = assets::EncodePngRgb8(4, 4, pixels);
+        std::ofstream out(paths.content / path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        return !png.empty() && out.good();
+    };
+    if (!write_image("UI/logo.png", {255, 8, 8}) || !write_image("UI/logo.km-KH.png", {8, 255, 8}) ||
+        !write_image("UI/plain.png", {8, 8, 255})) { AETHER_CHECK(false); return; }
+    ui::Canvas hud;
+    const auto image = [&](const char* path, f32 x) {
+        auto* control = hud.Add<ui::Image>();
+        control->brush.kind = ui::Brush::Kind::Image;
+        control->brush.image = path;
+        control->slot.position = {x, 16};
+        control->slot.size = {32, 32};
+    };
+    image("UI/logo.png", 12);
+    image("UI/plain.png", 56);
+    std::ofstream(paths.content / "UI/Hud.aui") << ui::SaveLayout(hud);
+    const reflect::Json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", {SceneEntity({
+        {"WidgetComponent", {{"layout", "UI/Hud.aui"}, {"z", 0}, {"visible", true}}}})}}};
+    std::ofstream(paths.content / "Scenes/Main.ascene") << scene.dump();
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { AETHER_CHECK(false); return; }
+    settings.startup_scene = "Scenes/Main.ascene";
+    if (!SaveProject(paths.file, settings, &error)) { AETHER_CHECK(false); return; }
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.output_dir = root / "Shipping";
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    options.strip_source_textures = true;
+    options.always_cook = {"UI/Hud.aui", "UI/logo.png", "UI/logo.km-KH.png", "UI/plain.png", "fonts/Roboto-Medium.ttf"};
+    const auto cooked = cook::Cook(options);
+    if (!cooked.ok) { AETHER_CHECK(false); return; }
+
+    player::GamePackage package;
+    if (!package.Mount(cooked.pak_file.string()) || !package.LoadManifest()) { AETHER_CHECK(false); return; }
+    std::vector<u8> source;
+    AETHER_CHECK(package.FindAsset("UI/logo.km-KH.png") != nullptr);
+    AETHER_CHECK(!package.ReadContent("UI/logo.png", source) && !package.ReadContent("UI/logo.km-KH.png", source));
+    player::Game game(package);
+    if (!game.LoadStartupScene()) { AETHER_CHECK(false); return; }
+    game.BeginPlay();
+    game.Tick(1.0f / 60.0f);
+    if (!game.Ui() || game.Ui()->LayerCount() != 1) { AETHER_CHECK(false); return; }
+    game.Ui()->scale_settings.rule = ui::ScaleSettings::Rule::None;
+    constexpr u32 w = 100, h = 64;
+    auto device = rhi::CreateDevice(backend, false);
+    auto target = device->CreateSwapChain(nullptr, w, h, 2);
+    player::SceneRenderer renderer(*device, *target, package);
+    auto cmd = device->CreateCommandList();
+    const auto frame = [&](const char* language, u32 n) {
+        game.Localization().SetLanguage(language);
+        target->AcquireNextImage();
+        cmd->Reset();
+        renderer.Draw(game, *cmd, n % 2);
+        cmd->Close();
+        device->WaitForFence(device->Submit(*cmd, target.get()));
+        std::vector<u8> pixels;
+        AETHER_CHECK(target->ReadBack(pixels) && pixels.size() == w * h * 4);
+        target->Present(false);
+        return pixels;
+    };
+    const auto color = [](const std::vector<u8>& pixels, u32 x, u32 channel) {
+        if (pixels.size() != w * h * 4) return false;
+        for (u32 y = 24; y < 36; ++y) for (u32 sx = x; sx < x + 12; ++sx) {
+            const u8* p = pixels.data() + (y * w + sx) * 4;
+            if (p[channel] < 200 || p[(channel + 1) % 3] > 50 || p[(channel + 2) % 3] > 50) return false;
+        }
+        return true;
+    };
+    const auto english = frame("en", 0);
+    const auto khmer = frame("km-KH-u-nu-latn", 1);
+    const auto unsupported = frame("fr", 2);
+    const auto english_again = frame("en", 3);
+    AETHER_CHECK(color(english, 20, 0));
+    AETHER_CHECK(color(khmer, 20, 1));
+    AETHER_CHECK(color(unsupported, 20, 0));
+    AETHER_CHECK(color(english_again, 20, 0));
+    for (const auto* pixels : {&english, &khmer, &unsupported, &english_again}) AETHER_CHECK(color(*pixels, 64, 2));
 }

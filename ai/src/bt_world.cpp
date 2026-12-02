@@ -81,10 +81,20 @@ const BehaviorTreeInstance* BehaviorTreeWorld::InstanceOf(Entity e) const {
 }
 
 void BehaviorTreeWorld::Update(f32 dt) {
-    // Entities that went: drop their trees (their world is gone, so no aborts reach them).
     for (auto it = live_.begin(); it != live_.end();) {
-        if (!world_.IsAlive(it->second.entity) || world_.GetComponent<BehaviorTreeComponent>(it->second.entity) == nullptr) it = live_.erase(it);
-        else ++it;
+        Live& live = it->second;
+        const bool alive = world_.IsAlive(live.entity);
+        if (alive && world_.GetComponent<BehaviorTreeComponent>(live.entity) != nullptr) {
+            ++it;
+            continue;
+        }
+        // A surviving entity still needs its running tasks stopped. Abort does not use the blackboard.
+        if (alive && live.instance) {
+            BtContext ctx{&world_, live.entity, nullptr, &hooks};
+            live.instance->Abort(ctx);
+        }
+        // Destroyed entities have no recipients for aborts.
+        it = live_.erase(it);
     }
     std::vector<Entity> entities;
     world_.ForEachArchetype([&](Archetype& archetype) {
@@ -110,19 +120,23 @@ void BehaviorTreeWorld::Update(f32 dt) {
             if (live.asset == nullptr) Report("tree:" + c.tree, "behavior tree '" + c.tree + "' couldn't be found");
             else c.Board().Adopt(live.asset->blackboard);
         }
+        bool started = false;
         for (const BehaviorTreeCommand& cmd : c.commands) {
             if (cmd.kind == BehaviorTreeCommand::Kind::Stop || cmd.kind == BehaviorTreeCommand::Kind::Restart) StopLive(live, c);
             if ((cmd.kind == BehaviorTreeCommand::Kind::Start || cmd.kind == BehaviorTreeCommand::Kind::Restart) && !live.instance && live.asset != nullptr) {
                 live.instance = std::make_unique<BehaviorTreeInstance>(*live.asset, static_cast<u64>(e.index) + 1);
-                live.accumulated = c.tick_interval; // tick at once
+                live.accumulated = 0.0f;
+                started = true;
                 c.running = true;
             }
         }
         c.commands.clear();
         if (!live.instance) continue;
         live.accumulated += dt;
-        if (live.accumulated + 1e-6f < c.tick_interval) continue;
-        const f32 step = c.tick_interval > 0.0f ? live.accumulated : dt;
+        // Start immediately without charging an interval that has not elapsed.
+        if (!started && live.accumulated + 1e-6f < c.tick_interval) continue;
+        // Keep any time already queued if the component switches to per-frame ticking.
+        const f32 step = live.accumulated;
         live.accumulated = 0.0f;
         BtContext ctx{&world_, e, &c.Board(), &hooks};
         live.instance->Tick(ctx, step);

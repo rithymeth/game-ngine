@@ -41,18 +41,25 @@ constexpr usize kMaxPackThreads = 16;
 // practical ceiling for one asset; large content belongs in several entries.
 constexpr u64 kMaxEntrySize = 1ull << 30; // 1 GiB
 
-const std::array<u32, 256>& CrcTable() {
-    static const std::array<u32, 256> table = [] {
-        std::array<u32, 256> t{};
-        for (u32 i = 0; i < 256; ++i) {
-            u32 c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            t[i] = c;
+// Reflected IEEE CRC-32. Each higher slice is the byte's contribution
+// after passing through one more zero byte.
+constexpr auto MakeCrcTables() {
+    std::array<std::array<u32, 256>, 8> tables{};
+    for (u32 i = 0; i < 256; ++i) {
+        u32 crc = i;
+        for (int bit = 0; bit < 8; ++bit) crc = (crc & 1u) ? 0xedb88320u ^ (crc >> 1) : crc >> 1;
+        tables[0][i] = crc;
+    }
+    for (usize slice = 1; slice < tables.size(); ++slice) {
+        for (usize i = 0; i < tables[slice].size(); ++i) {
+            const u32 crc = tables[slice - 1][i];
+            tables[slice][i] = tables[0][crc & 0xffu] ^ (crc >> 8);
         }
-        return t;
-    }();
-    return table;
+    }
+    return tables;
 }
+
+constexpr auto kCrcTables = MakeCrcTables();
 
 void Put16(std::vector<u8>& out, u16 v) {
     out.push_back(static_cast<u8>(v));
@@ -247,9 +254,19 @@ const char* CompressionName(Compression c) {
 }
 
 u32 Crc32(std::span<const u8> bytes, u32 crc) {
-    const auto& table = CrcTable();
     crc = ~crc;
-    for (u8 b : bytes) crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8);
+    // Fold eight bytes at once, using unaligned-safe little-endian loads.
+    // The polynomial and seed stay identical to the byte-at-a-time tail.
+    while (bytes.size() >= 8) {
+        const u32 lo = crc ^ Load32(bytes.data());
+        const u32 hi = Load32(bytes.data() + 4);
+        crc = kCrcTables[7][lo & 0xffu] ^ kCrcTables[6][(lo >> 8) & 0xffu] ^
+              kCrcTables[5][(lo >> 16) & 0xffu] ^ kCrcTables[4][lo >> 24] ^
+              kCrcTables[3][hi & 0xffu] ^ kCrcTables[2][(hi >> 8) & 0xffu] ^
+              kCrcTables[1][(hi >> 16) & 0xffu] ^ kCrcTables[0][hi >> 24];
+        bytes = bytes.subspan(8);
+    }
+    for (u8 byte : bytes) crc = kCrcTables[0][(crc ^ byte) & 0xffu] ^ (crc >> 8);
     return ~crc;
 }
 

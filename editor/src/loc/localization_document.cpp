@@ -4,28 +4,34 @@
 #include "aether/loc/po.h"
 #include "aether/platform/filesystem.h"
 
+#include <algorithm>
+
 namespace aether::editor {
 
 namespace stdfs = std::filesystem;
 
 bool LocalizationDocument::Open(const stdfs::path& file) {
-    file_ = file;
-    table_.Clear();
     errors_.clear();
-    dirty_ = false;
-    ++revision_;
     std::string text;
     if (!fs::ReadFileText(file.string(), text)) {
         errors_.push_back("Couldn't read " + file.string());
         return false;
     }
-    const bool ok = table_.ImportCsv(text, &errors_);
+    loc::StringTable loaded;
+    if (!loaded.ImportCsv(text, &errors_)) {
+        errors_.insert(errors_.begin(), "Couldn't open " + file.string());
+        return false;
+    }
+    if (file_ != file) last_gather_ = {};
+    file_ = file;
+    table_ = std::move(loaded);
+    dirty_ = false;
+    ++revision_;
     const std::vector<std::string> languages = table_.Languages();
-    const std::string en = loc::NormalizeLanguage(source_language_);
-    bool has_source = false;
-    for (const std::string& l : languages) has_source = has_source || l == en;
-    if (!has_source && !languages.empty()) source_language_ = languages.front();
-    return ok;
+    const bool has_preferred =
+        std::find(languages.begin(), languages.end(), preferred_source_language_) != languages.end();
+    source_language_ = languages.empty() || has_preferred ? preferred_source_language_ : languages.front();
+    return true;
 }
 
 void LocalizationDocument::Close() {
@@ -52,7 +58,9 @@ bool LocalizationDocument::Save() {
 
 void LocalizationDocument::SetSourceLanguage(const std::string& language) {
     const std::string l = loc::NormalizeLanguage(language);
-    if (l.empty() || l == source_language_) return;
+    if (l.empty()) return;
+    preferred_source_language_ = l;
+    if (l == source_language_) return;
     source_language_ = l;
     ++revision_;
 }
@@ -132,10 +140,23 @@ bool LocalizationDocument::ImportPo(const std::string& language, const std::stri
         return false;
     }
     std::vector<std::string> errors;
-    const bool ok = loc::ImportPo(table_, target, po_text, &errors);
+    // The low-level importer keeps entries read before a parse error. Stage
+    // those entries separately so a failed editor import cannot change the table.
+    loc::StringTable incoming;
+    const bool ok = loc::ImportPo(incoming, target, po_text, &errors);
     for (std::string& e : errors) errors_.push_back("po: " + e);
-    Touch();
-    return ok;
+    if (!ok) return false;
+    bool changed = false;
+    for (const std::string& key : incoming.Keys()) {
+        if (const std::string* text = incoming.Find(target, key)) {
+            const std::string* current = table_.Find(target, key);
+            if (current != nullptr && *current == *text) continue;
+            table_.Set(target, key, *text);
+            changed = true;
+        }
+    }
+    if (changed) Touch();
+    return true;
 }
 
 bool LocalizationDocument::ExportPo(const std::string& language, const stdfs::path& file) const {
@@ -148,6 +169,7 @@ bool LocalizationDocument::ExportPo(const std::string& language, const stdfs::pa
 bool LocalizationDocument::Gather(const stdfs::path& content_dir, bool check) {
     if (!IsOpen()) return false;
     if (!check && dirty_) {
+        last_gather_ = {};
         errors_.push_back("Save the table before gathering: the gather rewrites the file");
         return false;
     }

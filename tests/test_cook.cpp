@@ -2,6 +2,7 @@
 #include "aether/assets/image.h"
 #include "aether/assets/png_writer.h"
 #include "aether/cook/cooker.h"
+#include "aether/cook/mesh_cook.h"
 #include "aether/core/log.h"
 #include "aether/cook/texture_cook.h"
 #include "aether/pak/pak.h"
@@ -225,6 +226,65 @@ AETHER_TEST(Cook_CooksWhatTheGameReaches) {
 // importer claims. A font's licence, a readme, a data file a script opens by
 // name: none of those is an asset, and every one of them used to be left out of
 // the package without a word.
+AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
+    const auto root = stdfs::temp_directory_path() / "aether_cook_tilemap_layer_sizes";
+    ProjectPaths paths;
+    std::string error;
+    if (!CreateProject(root, "Tiles", &paths, &error)) { CHECK(false); return; }
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Start.ascene";
+    settings.always_cook = {"Damaged.atilemap"};
+    WriteText(paths.content / settings.startup_scene, R"({"$type":"Scene","$version":1,"entities":[]})");
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+
+    const auto write_map = [&](json layer, int width = 2, int height = 2) {
+        WriteText(paths.content / "Damaged.atilemap",
+                  json({{"$type", "Tilemap"}, {"$version", 1}, {"size", {width, height}},
+                        {"layers", json::array({std::move(layer)})}}).dump());
+    };
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.output_dir = root / "Strict";
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    const auto check_rejected = [&](const std::string& problem) {
+        const auto report = cook::Cook(options);
+        CHECK(!report.ok && report.error.find("Damaged.atilemap: " + problem) != std::string::npos);
+        CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+    };
+
+    write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1}}});
+    check_rejected("layer 'Bridge' has 3 cells, expected 4 for a 2x2 map");
+    write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1, -1, 2}}});
+    check_rejected("layer 'Bridge' has 5 cells, expected 4 for a 2x2 map");
+    write_map({{"name", "Bridge"}});
+    check_rejected("layer 'Bridge' has 0 cells, expected 4 for a 2x2 map");
+    write_map({{"name", "Bridge"}, {"cells", "not a cell array"}});
+    check_rejected("layer 'Bridge' needs a cells array");
+
+    options.strict_validation = false;
+    options.output_dir = root / "Non-strict";
+    write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1}}});
+    const auto warning = cook::Cook(options);
+    CHECK(warning.ok && warning.warnings.size() == 1);
+    if (warning.warnings.size() == 1)
+        CHECK(warning.warnings.front() == "Damaged.atilemap: layer 'Bridge' has 3 cells, expected 4 for a 2x2 map");
+
+    options.strict_validation = true;
+    options.output_dir = root / "Valid";
+    write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1, -1}}});
+    const auto repaired = cook::Cook(options);
+    CHECK(repaired.ok && repaired.warnings.empty());
+    pak::PakReader pak;
+    CHECK(pak.Open(repaired.pak_file.string(), &error) && pak.Contains("Content/Damaged.atilemap"));
+
+    // Zero-area maps are valid at runtime, and absent cells default to an empty array.
+    write_map({{"name", "Unused"}}, 0, 2);
+    const auto empty = cook::Cook(options);
+    CHECK(empty.ok && empty.warnings.empty());
+}
+
 AETHER_TEST(Cook_RejectsTilesetsThatDisagreeWithCookedTextureDimensions) {
     const auto root = stdfs::temp_directory_path() / "aether_cook_tileset_dimensions";
     ProjectPaths paths;
@@ -957,6 +1017,84 @@ u32 EnvCount(const char* name, u32 fallback) {
 }
 
 } // namespace
+
+AETHER_TEST(Cook_ClusterBakeIsOptInAndSeparatesWarmMeshCache) {
+    const stdfs::path project = MakeScaleProject("ClusterBake", 0, 1, 33);
+    const auto root = project.parent_path();
+    cook::CookOptions options;
+    options.project_file = project;
+    options.configuration = cook::BuildConfiguration::Shipping;
+    const auto run = [&](const char* name) {
+        options.output_dir = root / name;
+        auto report = cook::Cook(options);
+        CHECK(report.ok);
+        return report;
+    };
+    const auto mesh_payload = [](const cook::CookReport& report) {
+        pak::PakReader reader;
+        const bool opened = reader.Open(report.pak_file.string());
+        CHECK(opened && reader.Verify().empty());
+        if (!opened) return std::vector<u8>{};
+        std::vector<u8> payload;
+        usize meshes = 0;
+        for (const auto& entry : reader.Entries()) {
+            if (!entry.path.starts_with("Cooked/") || !entry.path.ends_with(".amesh")) continue;
+            ++meshes;
+            CHECK(reader.Read(entry.path, payload));
+        }
+        CHECK(meshes == 1 && !payload.empty());
+        return payload;
+    };
+
+    const auto off = run("Off");
+    CHECK(off.mesh_cache_hits == 0 && off.mesh_cache_misses == 1);
+    const auto plain_bytes = mesh_payload(off);
+    cook::CookedMesh plain;
+    const bool plain_loaded = cook::LoadAmesh(plain_bytes, plain);
+    CHECK(plain_loaded && plain.primitives.size() == 1);
+    if (!plain_loaded || plain.primitives.size() != 1) return;
+    CHECK(plain.primitives.front().clusters.clusters.empty());
+
+    options.cook_clusters = true;
+    const auto on = run("On");
+    CHECK(on.mesh_cache_hits == 0 && on.mesh_cache_misses == 1);
+    CHECK(on.import_cache_hits == off.import_cache_misses);
+    const auto baked_bytes = mesh_payload(on);
+    CHECK(baked_bytes != plain_bytes);
+    cook::CookedMesh baked;
+    const bool baked_loaded = cook::LoadAmesh(baked_bytes, baked);
+    CHECK(baked_loaded && baked.primitives.size() == 1);
+    if (!baked_loaded || baked.primitives.size() != 1) return;
+    const auto& prim = baked.primitives.front();
+    CHECK(!prim.clusters.clusters.empty() && prim.clusters.level_count > 1);
+    CHECK(!prim.lods.empty() && prim.lods.front().indices.size() == 32 * 32 * 6);
+    cook::ClusterSelection cut;
+    CHECK(cook::SelectClusters(prim.clusters, {}, 0.0f, cut) && cut.triangles == 32 * 32 * 2);
+
+    const auto warm_on = run("WarmOn");
+    CHECK(warm_on.mesh_cache_hits == 1 && warm_on.mesh_cache_misses == 0);
+    CHECK(mesh_payload(warm_on) == baked_bytes);
+    options.cook_clusters = false;
+    const auto warm_off = run("WarmOff");
+    CHECK(warm_off.mesh_cache_hits == 1 && warm_off.mesh_cache_misses == 0);
+    CHECK(mesh_payload(warm_off) == plain_bytes);
+}
+
+AETHER_TEST(Cook_ClusterBakeRequiresImportedAndCookedMeshes) {
+    cook::CookOptions options;
+    options.project_file = MakeScaleProject("ClusterBakeDisabled", 0, 1, 5);
+    options.output_dir = options.project_file.parent_path() / "Invalid";
+    options.cook_clusters = true;
+    options.include_imported = false;
+    const auto no_import = cook::Cook(options);
+    CHECK(!no_import.ok && no_import.error.find("Cluster baking requires") != std::string::npos);
+    CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+    options.include_imported = true;
+    options.cook_meshes = false;
+    const auto no_mesh = cook::Cook(options);
+    CHECK(!no_mesh.ok && no_mesh.error.find("Cluster baking requires") != std::string::npos);
+    CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+}
 
 // The numbers in docs/design/PERFORMANCE.md ("Cooking at scale") come from this; it does nothing unless a size is given:
 //   AETHER_TEST_FILTER=Cook_ScaleMeasure AETHER_COOK_SCALE_TEXTURES=2000 AETHER_COOK_SCALE_MODELS=1000 aether_tests

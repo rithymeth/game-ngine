@@ -14,14 +14,21 @@ bool NeedString(NativeCall& c, usize i, const char* what) {
 
 // The entity whose layout holds `widget`, or kNullEntity (also when no UI system is running).
 Entity Owner(const std::string& widget) {
-    const ui::UISystem* system = ui::UISystem::Active();
+    const ui::UISystem* system = ui::ScreenUILibraryScope::Current();
     return system != nullptr ? system->EntityShowing(widget) : kNullEntity;
 }
 
-} // namespace
-
-void InstallUiApi(LuauHost& host) {
-    const auto def = [&](const char* name, NativeFunction fn) { host.RegisterNative("UI", name, std::move(fn)); };
+void Install(LuauHost& host, ui::UISystem* system) {
+    const auto def = [&](const char* name, NativeFunction fn) {
+        if (system == nullptr) {
+            host.RegisterNative("UI", name, std::move(fn));
+            return;
+        }
+        host.RegisterNative("UI", name, [system, fn = std::move(fn)](NativeCall& c) {
+            ui::ScreenUILibraryScope scope(*system);
+            fn(c);
+        });
+    };
 
     def("SetText", [](NativeCall& c) {
         if (!NeedString(c, 0, "the widget name") || !NeedString(c, 1, "the text")) return;
@@ -64,7 +71,7 @@ void InstallUiApi(LuauHost& host) {
     });
     def("WasClicked", [](NativeCall& c) {
         if (!NeedString(c, 0, "the widget name")) return;
-        const ui::UISystem* system = ui::UISystem::Active();
+        const ui::UISystem* system = ui::ScreenUILibraryScope::Current();
         bool clicked = false;
         if (system != nullptr) {
             for (const ui::WidgetEvent& e : system->Events()) clicked = clicked || (e.kind == ui::WidgetEvent::Kind::Clicked && e.widget == c.String(0));
@@ -73,7 +80,7 @@ void InstallUiApi(LuauHost& host) {
     });
     def("ValueChanged", [](NativeCall& c) {
         if (!NeedString(c, 0, "the widget name")) return;
-        const ui::UISystem* system = ui::UISystem::Active();
+        const ui::UISystem* system = ui::ScreenUILibraryScope::Current();
         if (system != nullptr) {
             for (const ui::WidgetEvent& e : system->Events()) {
                 const bool changed = e.kind == ui::WidgetEvent::Kind::ValueChanged || e.kind == ui::WidgetEvent::Kind::CheckChanged || e.kind == ui::WidgetEvent::Kind::SelectionChanged;
@@ -86,5 +93,10 @@ void InstallUiApi(LuauHost& host) {
         if (NeedString(c, 0, "the widget name")) c.Return(!Owner(c.String(0)).IsNull());
     });
 }
+
+} // namespace
+
+void InstallUiApi(LuauHost& host) { Install(host, nullptr); }
+void InstallUiApi(LuauHost& host, ui::UISystem& system) { Install(host, &system); }
 
 } // namespace aether::script

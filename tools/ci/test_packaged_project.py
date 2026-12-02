@@ -9,9 +9,11 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 MOTION = {
     "platformer_2d": ("Right", 0, 1),
@@ -48,7 +50,8 @@ def verify_jump_envelope(baseline, changed, route, press_frame, root, cwd, *, lo
     result = subprocess.run([sys.executable, envelope, "--player", baseline, "--candidate", changed,
                              "--route", route, "--key", "Space", "--press-frame", str(press_frame),
                              "--radius", "1", "--require-preserved-offsets", "--capture-evidence",
-                             "--output", output], cwd=cwd, capture_output=True, text=True, timeout=260)
+                             "--include-tilemap-overlay", "--output", output],
+                            cwd=cwd, capture_output=True, text=True, timeout=260)
     if result.returncode != 5 or not output.is_file():
         raise RuntimeError(f"timing gate did not publish the expected loss: {result.stdout}{result.stderr}")
     report = json.loads(output.read_text(encoding="utf-8"))
@@ -70,7 +73,90 @@ def verify_jump_envelope(baseline, changed, route, press_frame, root, cwd, *, lo
                     for line in result.stdout.splitlines() if line.startswith("Jump Proof: ")]
         if result.returncode != exit_code or verdicts != [expected]:
             raise RuntimeError(f"exported replay disagreed with {label} build: {result.stderr}")
-    print(f"Jump Envelope: verified and reproduced the A/B loss at offset {lost_offset}", flush=True)
+    # Exercise the offline designer outputs on evidence from real packaged players.
+    timing_map = envelope.with_name("jump_envelope_map.py")
+    svg = root / "Jump Envelope timing.svg"
+    overlay_path = root / "Jump Envelope overlay.json"
+    run(Path(sys.executable), timing_map, output, "--output", svg, cwd=cwd)
+    run(Path(sys.executable), timing_map, output, "--tilemap-overlay", "--output", overlay_path, cwd=cwd)
+    rows = {int(row.get("data-offset")): row.get("data-result")
+            for row in ET.parse(svg).findall(".//{http://www.w3.org/2000/svg}g[@data-offset]")}
+    if rows.get(lost_offset) != "lost" or rows.get(0) != ("lost" if lost_offset == 0 else "kept"):
+        raise RuntimeError("timing map misreported the lost offset or the original timing")
+    lost = evidence["nearest_lost_replay"]
+    overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
+    if (overlay["frames"] != lost["route"]["frames"]
+            or any(len(overlay[key]) != overlay["frames"] for key in ("before_path", "after_path"))
+            or overlay["before_status"] != "pass" or overlay["after_status"] != "missed"
+            or overlay["verdict_changed"] is not True
+            or overlay["first_difference_frame"] != lost["divergence"]["first_frame"]):
+        raise RuntimeError("Tilemap overlay did not preserve the lost replay evidence")
+    print(f"Jump Envelope: verified A/B loss and review exports at offset {lost_offset}", flush=True)
+
+
+def verify_compression_options(tools, project, root):
+    raw_dir = root / "Archive Input"
+    raw_dir.mkdir()
+    (raw_dir / "Payload.txt").write_bytes(b"Aether compression smoke\n" * 2048)
+    pack = root / "Compression Package"
+    cook = root / "Compression Cook"
+    archive = root / "Compression.apak"
+    commands = (
+        (tools["aether_package"], (project, "--out", pack), pack),
+        (tools["aether_cook"], (project, "--out", cook), cook),
+        (tools["aether_pak"], ("create", archive, raw_dir), archive),
+    )
+    errors = []
+    for tool, args, output in commands:
+        for value in (["lz44"], []):
+            # Use a different fresh output path on each attempt.
+            target = output.with_name(("Bad value " if value else "Missing value ") + output.name)
+            invocation = [target if x == output else x for x in args]
+            result = subprocess.run([tool, *invocation, "--compression", *value], cwd=root,
+                                    capture_output=True, text=True, timeout=30)
+            if (result.returncode != 2 or target.exists()
+                    or (value and "expected auto, lz4, zstd, or none" not in result.stderr)):
+                errors.append((tool.name, value, result.returncode, target.exists()))
+    if errors:
+        raise RuntimeError(f"invalid compression options reached the output stage: {errors}")
+
+    run(tools["aether_package"], project, "--out", pack, "--config", "shipping", "--strict",
+        "--compression", "none", "--smoke", cwd=root)
+    run(tools["aether_cook"], project, "--out", cook, "--config", "shipping", "--strict",
+        "--compression", "none", cwd=root)
+    for pak in (pack / "Paks" / "Game.apak", cook / "Game.apak"):
+        listing = run(tools["aether_pak"], "list", pak, cwd=root, capture=True)
+        if not re.search(r"^\s*\d+ +\d+ +none +[0-9a-f]+ +Content/Scenes/Main.ascene$", listing, re.MULTILINE):
+            raise RuntimeError("explicit 'none' compressed the starter's startup scene")
+    for mode in ("auto", "lz4", "zstd", "none"):
+        run(tools["aether_pak"], "create", archive, raw_dir, "--compression", mode, cwd=root)
+        listing = run(tools["aether_pak"], "list", archive, cwd=root, capture=True)
+        actual = r"(?:lz4|zstd)" if mode == "auto" else mode
+        if not re.search(rf"^\s*\d+ +\d+ +{actual} +[0-9a-f]+ +Payload.txt$", listing, re.MULTILINE):
+            raise RuntimeError(f"archive did not honor explicit {mode} compression")
+        run(tools["aether_pak"], "verify", archive, cwd=root)
+
+
+def verify_offscreen_pixels(path):
+    data = path.read_bytes()
+    width, height = 320, 180
+    if (len(data) != 54 + width * height * 4 or data[:2] != b"BM"
+            or struct.unpack_from("<I", data, 10) != (54,)
+            or struct.unpack_from("<IiiHHI", data, 14) != (40, width, -height, 1, 32, 0)):
+        raise RuntimeError("packaged player did not produce the expected 320x180 BGRA capture")
+    tiles = hero = dark = 0
+    for blue, green, red, _ in struct.iter_unpack("BBBB", data[54:]):
+        low, high = min(blue, green, red), max(blue, green, red)
+        if low > 110 and high - low < 40:
+            tiles += 1
+        elif high > 140 and high - low > 60:
+            hero += 1
+        elif high < 50:
+            dark += 1
+    total = width * height
+    if not (tiles > total / 20 and hero > 20 and dark > total / 3):
+        raise RuntimeError(f"packaged platformer capture lacked its scene: {tiles} tile, {hero} hero, {dark} dark pixels")
+    print(f"Offscreen Shipping capture: {tiles} tile, {hero} hero, {dark} dark pixels of {total}")
 
 
 def main():
@@ -82,7 +168,11 @@ def main():
     parser.add_argument("--editor-runner", type=Path, help="Also exercise the editor's packaging command layer")
     parser.add_argument("--jump-envelope", action="store_true",
                         help="Also verify the Jump Envelope experiment on the two packaged 2D builds")
+    parser.add_argument("--offscreen-pixels", action="store_true",
+                        help="Require Vulkan pixel evidence from the relocated Shipping 2D package")
     args = parser.parse_args()
+    if args.offscreen_pixels and (args.template != "platformer_2d" or not args.headless_build_tools):
+        parser.error("--offscreen-pixels requires --template platformer_2d and --headless-build-tools")
     if args.jump_envelope and args.template != "platformer_2d":
         parser.error("--jump-envelope requires --template platformer_2d")
     if args.jump_envelope and not (Path(__file__).resolve().parents[1] / "jump_envelope.py").is_file():
@@ -135,6 +225,17 @@ def main():
         if not matching:
             raise RuntimeError("aether_new did not print shell-ready commands for the packaged player:\n"
                                f"{package_line}\n{launch_line}")
+        if args.template == "blank":
+            verify_compression_options(tools, project, root)
+            for option, value in (("--smoke-frames", "5"), ("--smoke-timeout", "20")):
+                rejected = subprocess.run(
+                    [tools["aether_package"], str(project), "--out", str(packaged), option, value],
+                    cwd=root, capture_output=True, text=True, timeout=30)
+                if rejected.returncode != 2 or f"{option} requires --smoke" not in rejected.stderr:
+                    raise RuntimeError(f"{option} did not reject an unchecked package:\n"
+                                       f"{rejected.stdout}{rejected.stderr}")
+                if packaged.exists():
+                    raise RuntimeError("invalid smoke arguments created a package")
         run(tools["aether_loc"], project, "--check", cwd=root)
         if args.editor_runner:
             editor_env = dict(os.environ, AETHER_USER_DIR=str(root / "Editor Player Data"))
@@ -152,8 +253,11 @@ def main():
         (occupied_slot / "untouched").write_text("another smoke run", encoding="utf-8")
         package_env = dict(os.environ, TEMP=str(package_temp), TMP=str(package_temp), TMPDIR=str(package_temp))
         release_config = ["--config", "shipping", "--strict"] if args.headless_build_tools else ["--config", "development"]
+        smoke_options = ["--smoke-frames", "5", "--smoke-timeout", "20"] if args.template == "blank" else []
         package_output = run(tools["aether_package"], project.relative_to(root), "--out", packaged.relative_to(root),
-                             *release_config, "--smoke", cwd=root, env=package_env, capture=True)
+                             *release_config, *smoke_options, "--smoke", cwd=root, env=package_env, capture=True)
+        if args.template == "blank" and "smoke test: the packaged game ran 5 frame(s)" not in package_output:
+            raise RuntimeError("the packager did not run the requested five smoke frames")
         if args.template in MODELS and "Skipping unknown" in package_output:
             raise RuntimeError("the valid 3D template generated misleading preflight component warnings")
         if (not sentinel.is_file() or not (occupied_slot / "untouched").is_file()
@@ -172,6 +276,36 @@ def main():
                 if f"Content/Models/{model}.gltf" not in listing:
                     raise RuntimeError(f"the packaged 3D starter is missing {model}.gltf")
         if args.headless_build_tools and args.template == "blank":
+            # A process can exit cleanly without ever running the simulation.
+            noop = root / "No Simulation Player"
+            noop.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            noop.chmod(0o755)
+            unchecked = root / "Unchecked Distribution"
+            incomplete = subprocess.run(
+                [tools["aether_package"], str(project), "--out", str(unchecked), "--player", str(noop),
+                 "--config", "shipping", "--strict", "--smoke"],
+                cwd=root, env=package_env, capture_output=True, text=True, timeout=12)
+            if (incomplete.returncode != 1 or "expected exactly 3 simulation frames" not in incomplete.stderr
+                    or "smoke test: the packaged game ran" in incomplete.stdout):
+                raise RuntimeError("smoke accepted exit zero without simulation evidence:\n"
+                                   + incomplete.stdout + incomplete.stderr)
+            run(tools["aether_pak"], "verify-package", unchecked, cwd=root)
+            short_player = root / "Short Simulation Player"
+            short_package = root / "Short Distribution"
+            short_player.write_text(
+                f'#!/bin/sh\nexec {shlex.quote(str(tools["aether_player"]))} "$@" '
+                f'--pak {shlex.quote(str(short_package / "Paks"))} --frames 1\n', encoding="utf-8")
+            short_player.chmod(0o755)
+            incomplete = subprocess.run(
+                [tools["aether_package"], str(project), "--out", str(short_package), "--player", str(short_player),
+                 "--config", "shipping", "--strict", "--smoke"],
+                cwd=root, env=package_env, capture_output=True, text=True, timeout=12)
+            if (incomplete.returncode != 1 or "Simulation frames: 1" not in incomplete.stdout
+                    or "expected exactly 3 simulation frames" not in incomplete.stderr
+                    or "smoke test: the packaged game ran" in incomplete.stdout):
+                raise RuntimeError("smoke accepted a short simulation:\n" + incomplete.stdout + incomplete.stderr)
+            if set(package_temp.iterdir()) != {existing_scratch, occupied_slot}:
+                raise RuntimeError("a failed smoke left temporary files behind")
             original_package = {p: p.read_bytes() for p in
                                 (packaged / "PackageManifest.json", packaged / executable, packaged / "Paks" / "Game.apak")}
             other = "Other Town"
@@ -320,6 +454,21 @@ def main():
                                        capture_output=True, text=True, timeout=10)
             if no_window.returncode != 2 or "only supports --headless" not in no_window.stderr:
                 raise RuntimeError(f"headless-only player did not reject a windowed launch: {no_window.stderr}")
+        if args.template == "blank":
+            for value in (["nonsense"], ["2oops"], ["0"], ["-1"], ["9223372036854775808"], [""], []):
+                profile = root / "Invalid Frame Count Data"
+                rejected = subprocess.run([game, "--headless", "--report", "--user-dir", profile, "--frames", *value],
+                                          cwd=empty_cwd, capture_output=True, text=True, timeout=5)
+                log = rejected.stdout + rejected.stderr
+                if (rejected.returncode != 2 or "--frames requires a positive integer" not in log
+                        or "Simulation frames:" in log or profile.exists()):
+                    raise RuntimeError(f"packaged player accepted invalid frame count {value!r}: {log}")
+            record = root / "Unexpected Recording"
+            rejected = subprocess.run([game, "--frames", "9223372036854775807", "--record-dir", record],
+                                      cwd=empty_cwd, capture_output=True, text=True, timeout=5)
+            if (rejected.returncode != 2 or "recording warm-up frames" not in rejected.stdout + rejected.stderr
+                    or record.exists()):
+                raise RuntimeError("packaged player did not reject recording frame-count overflow")
         output = run(game, "--headless", "--frames", "60", "--report",
                      "--user-dir", root / "Player Data", cwd=empty_cwd, capture=True)
         if not SIXTY_FRAMES.search(output):
@@ -348,6 +497,30 @@ def main():
                     or direction * (float(moved_position[axis + 1]) - float(idle_position[axis + 1])) <= .1):
                 raise RuntimeError(f"the packaged {args.template} did not respond to {key} input")
 
+
+        if args.offscreen_pixels:
+            shot = root / "Packaged Offscreen.bmp"
+            env = os.environ.copy()
+            env.pop("DISPLAY", None)
+            env.pop("WAYLAND_DISPLAY", None)
+            env.pop("AETHER_PLAYER_HEADLESS", None)
+            for invalid in (["--frames", "12"], ["--screenshot", shot],
+                            ["--frames", "12", "--screenshot", shot, "--headless"]):
+                rejected = subprocess.run([game, "--offscreen", *invalid], cwd=empty_cwd,
+                                          env=env, capture_output=True, text=True, timeout=10)
+                if rejected.returncode != 2 or "--offscreen requires --frames and --screenshot" not in rejected.stderr or shot.exists():
+                    raise RuntimeError(f"packaged player accepted invalid offscreen options {invalid!r}: {rejected.stderr}")
+            hardware = subprocess.run(
+                [game, "--offscreen", "--frames", "12", "--screenshot", shot,
+                 "--require-hardware-gpu", "--user-dir", root / "Offscreen Hardware Data"],
+                cwd=empty_cwd, env=env, capture_output=True, text=True, timeout=10)
+            if (hardware.returncode != 2 or "requires a windowed run" not in hardware.stderr
+                    or shot.exists() or (root / "Offscreen Hardware Data").exists()):
+                raise RuntimeError("hardware validation accepted offscreen mode: "
+                                   + hardware.stdout + hardware.stderr)
+            run(game, "--offscreen", "--frames", "12", "--size", "320x180", "--screenshot", shot,
+                "--user-dir", root / "Offscreen Player Data", cwd=empty_cwd, env=env)
+            verify_offscreen_pixels(shot)
 
         if args.template == "platformer_2d":
             route = root / "Jump Proof route.json"

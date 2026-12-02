@@ -21,6 +21,7 @@ public:
     std::optional<u32> InsertAfter(u32 index);            // halfway to the next point
     bool RemovePoint(u32 index);
     bool MovePoint(u32 index, const Vec3& position, bool merge = false); // merge: part of a drag (one undo step)
+    void FinishMoveGesture() { merging_ = false; }
     bool SetWidth(u32 index, f32 width);
     bool SetRoll(u32 index, f32 roll_degrees);
 
@@ -40,8 +41,13 @@ public:
 private:
     void Record(bool merge = false);
 
+    struct Snapshot {
+        std::vector<terrain::SplinePoint> points;
+        std::optional<u32> selection;
+    };
+
     terrain::Spline spline_;
-    std::vector<std::vector<terrain::SplinePoint>> undo_, redo_;
+    std::vector<Snapshot> undo_, redo_;
     bool merging_ = false;
     u64 revision_ = 1;
 };

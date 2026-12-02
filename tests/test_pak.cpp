@@ -2,6 +2,7 @@
 #include "aether/pak/vfs.h"
 #include "test_framework.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -93,6 +94,43 @@ AETHER_TEST(Pak_PathsAndCrc) {
     const std::string check = "123456789";
     CHECK(Crc32(std::span<const u8>(reinterpret_cast<const u8*>(check.data()), check.size())) == 0xCBF43926u);
     CHECK(Crc32({}) == 0);
+}
+
+AETHER_TEST(Pak_CrcMatchesBitwiseReferenceForUnalignedAndSplitInput) {
+    // Reference the IEEE polynomial a bit at a time, with no reliance on
+    // the optimized lookup table, load order, or previous CRC implementation.
+    const auto reference = [](std::span<const u8> bytes, u32 seed) {
+        u32 crc = ~seed;
+        for (u8 byte : bytes) {
+            crc ^= byte;
+            for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ ((crc & 1u) ? 0xedb88320u : 0u);
+        }
+        return ~crc;
+    };
+    const std::vector<u8> data = Noise(262144 + 32);
+    const std::span<const u8> bytes(data);
+    for (const u32 seed : {0u, 0xffffffffu, 0x31415926u}) {
+        for (usize offset = 0; offset < 16; ++offset) {
+            for (usize len = 0; len <= 33; ++len) {
+                // Exercise odd tails and every alignment, including the buffer end.
+                const auto input = bytes.last(len + offset).first(len);
+                const u32 expected = reference(input, seed);
+                CHECK(Crc32(input, seed) == expected);
+                for (usize split = 0; split <= len; ++split) {
+                    CHECK(Crc32(input.subspan(split), Crc32(input.first(split), seed)) == expected);
+                }
+            }
+        }
+        const auto bulk = bytes.subspan(3, 262143);
+        const u32 expected = reference(bulk, seed);
+        u32 crc = seed;
+        for (usize offset = 0; offset < bulk.size();) {
+            const usize take = std::min<usize>((offset % 29) + 7937, bulk.size() - offset);
+            crc = Crc32(bulk.subspan(offset, take), crc);
+            offset += take;
+        }
+        CHECK(Crc32(bulk, seed) == expected && crc == expected);
+    }
 }
 
 AETHER_TEST(Pak_RoundTripWithEveryCompression) {

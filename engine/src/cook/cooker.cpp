@@ -5,6 +5,7 @@
 #include "aether/assets/gltf_references.h"
 #include "aether/assets/image.h"
 #include "aether/assets/importer.h"
+#include "aether/assets/tileset_format.h"
 #include "aether/cook/mesh_cook.h"
 #include "aether/cook/texture_cook.h"
 #include "aether/core/log.h"
@@ -243,6 +244,31 @@ std::string CheckTilesetGridRefs(const json& document, u64 count) {
     return {};
 }
 
+std::string CheckTilemapLayerSizes(const json& document) {
+    const auto size = document.find("size"), layers = document.find("layers");
+    if (size == document.end() || !size->is_array() || size->size() != 2 ||
+        layers == document.end() || !layers->is_array()) return {};
+    const auto width = SheetPixels((*size)[0]), height = SheetPixels((*size)[1]);
+    if (!width || !height) return {};
+    const u64 expected = static_cast<u64>(*width) * *height;
+    for (usize i = 0; i < layers->size(); ++i) {
+        const auto& layer = (*layers)[i];
+        if (!layer.is_object()) continue;
+        const auto cells = layer.find("cells");
+        const bool not_array = cells != layer.end() && !cells->is_array();
+        // Like the runtime loader, an absent field means no cells.
+        const usize actual = cells == layer.end() ? 0 : cells->size();
+        if (!not_array && actual == expected) continue;
+        const auto name = layer.find("name");
+        const std::string label = name != layer.end() && name->is_string() && !name->get_ref<const std::string&>().empty()
+            ? "layer '" + name->get<std::string>() + "'" : "layer #" + std::to_string(i + 1);
+        if (not_array) return label + " needs a cells array";
+        return label + " has " + std::to_string(actual) + " cells, expected " + std::to_string(expected) +
+               " for a " + std::to_string(*width) + "x" + std::to_string(*height) + " map";
+    }
+    return {};
+}
+
 void CollectTilemapCells(const json& document, const AssetRecord& record,
                          const AssetRecord& tileset, Cook2DChecks& checks) {
     const auto size = document.find("size"), layers = document.find("layers");
@@ -292,12 +318,23 @@ std::string Check2DReference(const AssetRecord& record, const std::vector<u8>& b
     const auto type = document.find("$type");
     if (!document.is_object() || type == document.end() || *type != record.importer)
         return "expected a " + record.importer + " JSON object";
-    if (record.importer == "SpriteAtlas") {
+    if (tilemap) {
+        const auto layer_problem = CheckTilemapLayerSizes(document);
+        if (!layer_problem.empty()) return layer_problem;
+    } else if (record.importer == "SpriteAtlas") {
         StoredAtlasNames names{record.path, CollectAtlasNames(document, "frames"), CollectAtlasNames(document, "clips")};
         const auto& stored = checks.atlases.emplace(record.guid, std::move(names)).first->second;
         const auto clip_problem = CheckSpriteClipFrames(document, stored.frames);
         if (!clip_problem.empty()) return clip_problem;
-    } else if (!tilemap) {
+    } else {
+        // The file limit applies even to tilesets with no texture grid.
+        if (const auto solid = document.find("solid"); solid != document.end() && solid->is_array()) {
+            for (const auto& value : *solid) {
+                if (value.is_number_integer() && (value.is_number_unsigned() || value.get<i64>() >= 0) &&
+                    value.get<u64>() >= assets::kTilesetSolidIdLimit)
+                    return "solid tile index " + std::to_string(value.get<u64>()) + " exceeds the tileset format limit";
+            }
+        }
         const auto rules = document.find("autotiles");
         if (rules == document.end() || rules->is_array())
             checks.tileset_rule_counts.emplace(record.guid, rules == document.end() ? 0 : rules->size());
@@ -574,7 +611,7 @@ constexpr u32 kMeshCookCacheVersion = 1;
 
 // Everything in MeshCookSettings that decides the cooked bytes, for the derived data cache key.
 std::string MeshCookSettingsKey(const MeshCookSettings& s) {
-    return json{{"max_vertices", s.meshlets.max_vertices},
+    json key{{"max_vertices", s.meshlets.max_vertices},
                 {"max_triangles", s.meshlets.max_triangles},
                 {"cone_weight", s.meshlets.cone_weight},
                 {"ratios", s.lods.ratios},
@@ -583,8 +620,22 @@ std::string MeshCookSettingsKey(const MeshCookSettings& s) {
                 {"build_lods", s.build_lods},
                 {"build_meshlets", s.build_meshlets},
                 {"build_hlod", s.build_hlod},
-                {"hlod_cluster_radius", s.hlod_cluster_radius}}
-        .dump();
+                {"hlod_cluster_radius", s.hlod_cluster_radius}};
+    // Preserve the existing cache keys when clusters are disabled. Enabled
+    // cooks use a separate key containing every hierarchy parameter.
+    if (s.build_clusters) {
+        const auto& c = s.clusters;
+        // Revision 3 restores original corner indices at the leaves.
+        key["clusters"] = {{"algorithm", 3},
+                           {"max_vertices", c.meshlets.max_vertices},
+                           {"max_triangles", c.meshlets.max_triangles},
+                           {"cone_weight", c.meshlets.cone_weight},
+                           {"group_size", c.group_size},
+                           {"reduction", c.reduction},
+                           {"min_progress", c.min_progress},
+                           {"max_levels", c.max_levels}};
+    }
+    return key.dump();
 }
 
 } // namespace
@@ -609,6 +660,10 @@ CookReport Cook(const CookOptions& options) {
     if (options.pak_name.empty() || options.pak_name.find_first_of("/\\:") != std::string::npos ||
         options.pak_name.find('\0') != std::string::npos) {
         return fail("Invalid pak name: expected a single filename stem without path separators, ':' or NUL");
+    }
+
+    if (options.cook_clusters && (!options.include_imported || !options.cook_meshes)) {
+        return fail("Cluster baking requires imported and cooked meshes");
     }
 
     progress(0.0f, "Scanning the project");
@@ -767,6 +822,7 @@ CookReport Cook(const CookOptions& options) {
                         // cook's time when they are redone (docs/design/PERFORMANCE.md), so they go through the derived data cache.
                         MeshCookSettings mesh_settings;
                         mesh_settings.build_hlod = options.cook_hlod;
+                        mesh_settings.build_clusters = options.cook_clusters;
                         const std::string key = assets::DerivedDataCache::MakeKey(
                             "CookedMesh", kMeshCookCacheVersion,
                             std::string_view(reinterpret_cast<const char*>(sub.data.data()), sub.data.size()),

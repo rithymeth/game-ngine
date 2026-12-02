@@ -80,6 +80,19 @@ AETHER_TEST(Spline_ClosestPoint) {
     AETHER_CHECK(dist2 < 10.0f);
 }
 
+AETHER_TEST(Spline_ClosestPointIsNotLimitedToSampleGridOrShortDistances) {
+    Spline spline;
+    spline.AddPoint({0, 0, 0});
+    spline.AddPoint({100, 0, 0});
+    const auto [t, distance_squared] = spline.ClosestPoint({17.34f, 2, 0});
+    AETHER_CHECK(NearEqual(spline.Evaluate(t), Vec3(17.34f, 0, 0), 0.02f));
+    AETHER_CHECK(NearEqual(distance_squared, 4.0f, 0.001f));
+
+    const auto [far_t, far_distance_squared] = spline.ClosestPoint({50'000, 0, 0});
+    AETHER_CHECK(far_t == 1.0f);
+    AETHER_CHECK(NearEqual(far_distance_squared, 49'900.0f * 49'900.0f, 1024.0f));
+}
+
 AETHER_TEST(Spline_UniformSample) {
     Spline sp;
     sp.AddPoint({0, 0, 0});
@@ -89,6 +102,20 @@ AETHER_TEST(Spline_UniformSample) {
     auto samples = sp.SampleUniform(1.0f);
     AETHER_CHECK(samples.size() > 2); // should have multiple samples
     AETHER_CHECK(samples[0].x < samples.back().x + 0.1f); // roughly increasing x
+}
+
+AETHER_TEST(Spline_UniformSamplesUseWorldDistanceAcrossUnevenSegments) {
+    Spline spline;
+    for (float x : {0.0f, 8.0f, 32.0f, 40.0f}) spline.AddPoint({x, 0, 0});
+    const auto samples = spline.SampleUniform(3.0f);
+    AETHER_CHECK(samples.size() == 15);
+    if (samples.size() != 15) return;
+    for (usize i = 0; i + 1 < samples.size(); ++i)
+        AETHER_CHECK(NearEqual(samples[i], Vec3(3.0f * static_cast<f32>(i), 0, 0), 0.02f));
+    AETHER_CHECK(NearEqual(samples.back(), Vec3(40, 0, 0), 1e-4f));
+
+    const auto exact_end = spline.SampleUniform(10.0f);
+    AETHER_CHECK(exact_end.size() == 5 && NearEqual(exact_end.back(), Vec3(40, 0, 0), 1e-4f));
 }
 
 AETHER_TEST(Spline_WidthInterpolation) {
@@ -134,6 +161,27 @@ AETHER_TEST(Spline_MeshAndRoadMask) {
     bool gap = false;
     for (usize i = 0; i < mask.size(); i += 4) gap = gap || mask[i] == 0.0f;
     AETHER_CHECK(gap);
+}
+
+AETHER_TEST(Spline_RoadNormalsFollowTheGradeAndBank) {
+    Spline road;
+    road.AddPoint({0, 0, 0});
+    road.AddPoint({10, 4, 0});
+    road.SetRoll(0, 30.0f);
+    road.SetRoll(1, 30.0f);
+    const auto mesh = BuildRoadMesh(road, 4);
+    AETHER_CHECK(mesh.size() == 5u * 2u * 8u);
+    if (mesh.size() != 5u * 2u * 8u) return;
+    for (usize i = 0; i < 5; ++i) {
+        Vec3 tangent, up, right;
+        road.Frame(static_cast<f32>(i) / 4.0f, &tangent, &up, &right);
+        for (usize side = 0; side < 2; ++side) {
+            const usize n = (i * 2 + side) * 8 + 3;
+            const Vec3 normal(mesh[n], mesh[n + 1], mesh[n + 2]);
+            AETHER_CHECK(NearEqual(normal, up, 1e-5f));
+            AETHER_CHECK(std::fabs(normal.Dot(tangent)) < 1e-5f && std::fabs(normal.Dot(right)) < 1e-5f);
+        }
+    }
 }
 
 AETHER_TEST(Spline_TangentFollowsCurve) {

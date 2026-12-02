@@ -9,6 +9,7 @@
 #include "aether/save/save_system.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <filesystem>
 #include <fstream>
@@ -30,6 +31,7 @@ public:
     HeadlessImGui() {
         context_ = ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
         io.ConfigMacOSXBehaviors = false;
         io.IniFilename = nullptr;
         io.DisplaySize = ImVec2(1400, 900);
@@ -76,6 +78,29 @@ stdfs::path MakeBagSave(const stdfs::path& dir) {
     AETHER_CHECK(saves.Save("slot1", bag).ok);
     AETHER_CHECK(saves.Save("slot1", bag).ok);
     return dir / "slot1.asav";
+}
+
+// Exercise the actual ImGui controls rather than calling the document actions.
+bool ClickSaveControl(HeadlessImGui& ui, const std::function<void()>& draw,
+                       const char* window_name, const char* button) {
+    auto* window = ImGui::FindWindowByName(window_name);
+    if (!window) return false;
+    const ImGuiID id = window->GetID(button);
+    const auto clip = window->InnerClipRect;
+    auto& io = ImGui::GetIO();
+    for (float y = clip.Min.y + 3; y < std::min(clip.Min.y + 72.0f, clip.Max.y); y += 6) {
+        for (float x = clip.Min.x + 4; x < std::min(clip.Min.x + 330.0f, clip.Max.x); x += 10) {
+            io.AddMousePosEvent(x, y);
+            ui.Frame(draw);
+            if (ImGui::GetHoveredID() != id) continue;
+            io.AddMouseButtonEvent(0, true);
+            ui.Frame(draw);
+            io.AddMouseButtonEvent(0, false);
+            ui.Frame(draw);
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -143,6 +168,40 @@ AETHER_TEST(SaveInspector_TreeIsCapped) {
     CHECK(CountJsonNodes(big, SaveInspectorPanel::kMaxTreeNodes) == SaveInspectorPanel::kMaxTreeNodes);
     reflect::Json small = {{"a", 1}, {"b", {1, 2}}};
     CHECK(CountJsonNodes(small, 100) == 5);
+}
+
+AETHER_TEST(SaveInspector_TreeOnlyReportsTruncationWhenNodesWereSkipped) {
+    HeadlessImGui ui;
+    const auto file = Dir("tree_cap_notice") / "slot.asav";
+    SaveInspectorDocument doc;
+    SaveInspectorPanel panel(doc);
+    std::string rendered;
+    auto& platform = ImGui::GetPlatformIO();
+    platform.Platform_ClipboardUserData = &rendered;
+    platform.Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+        *static_cast<std::string*>(ImGui::GetPlatformIO().Platform_ClipboardUserData) = text;
+    };
+
+    // Root object and its array consume two of the visible node slots.
+    const usize values = SaveInspectorPanel::kMaxTreeNodes - 2;
+    for (bool over : {false, true}) {
+        reflect::Json data = reflect::Json::array();
+        for (usize i = 0; i < values + (over ? 1 : 0); ++i) data.push_back(i);
+        reflect::Json envelope = {{"$type", "aether.save"}, {"format", 1}, {"type", "UnknownTreeFixture"},
+                                  {"data", {{"items", std::move(data)}}}};
+        Spit(file, envelope.dump());
+        if (!doc.Open(file)) { CHECK(false); return; }
+        ui.Frame([&] { panel.Draw(); });
+        ui.Frame([&] {
+            ImGui::LogToClipboard();
+            panel.Draw();
+            ImGui::LogFinish();
+        });
+        const std::string last_visible = "[" + std::to_string(values - 1) + "]: ";
+        const std::string first_hidden = "[" + std::to_string(values) + "]: ";
+        CHECK(rendered.find(last_visible) != std::string::npos && rendered.find(first_hidden) == std::string::npos);
+        CHECK((rendered.find("truncated") != std::string::npos) == over);
+    }
 }
 
 AETHER_TEST(SaveInspector_DeleteRemovesFileAndBackup) {
@@ -294,6 +353,56 @@ AETHER_TEST(SaveInspector_RescuesAnOrphanedBackupThroughCopyAs) {
     CHECK(doc.IsOpen() && doc.File() == orphan && Slurp(orphan) == original);
 }
 
+AETHER_TEST(SaveInspector_OpensPairedBackupOfADamagedPrimary) {
+    const auto dir = Dir("panel_paired_backup");
+    SaveSystem saves(dir);
+    SaveBag bag;
+    bag.SetInt("coins", 17);
+    CHECK(saves.Save("paired", bag).ok);
+    bag.SetInt("coins", 99);
+    CHECK(saves.Save("paired", bag).ok);
+    const auto primary = dir / "paired.asav";
+    const auto backup = dir / "paired.asav.bak";
+    const auto original = Slurp(backup);
+    CHECK(!original.empty());
+    Spit(primary, "damaged primary");
+
+    HeadlessImGui ui;
+    SaveInspectorDocument doc;
+    SaveInspectorPanel panel(doc);
+    panel.SetDirectory(dir);
+    CHECK(!doc.Open(primary));
+    ImVec2 button{};
+    const auto draw = [&] {
+        // Open backup follows Refresh and Reload on the toolbar.
+        const auto origin = ImGui::GetCursorScreenPos();
+        const auto& style = ImGui::GetStyle();
+        const auto width = [&](const char* label) {
+            return ImGui::CalcTextSize(label).x + 2 * style.FramePadding.x;
+        };
+        button = {origin.x + width("Refresh") + width("Reload") + 2 * style.ItemSpacing.x + width("Open backup") / 2,
+                  origin.y + ImGui::GetFrameHeight() / 2};
+        panel.Draw();
+    };
+    ui.Frame(draw);
+    auto& io = ImGui::GetIO();
+    io.AddMousePosEvent(button.x, button.y);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(0, true);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(0, false);
+    ui.Frame(draw);
+    if (doc.File() != backup) { CHECK(doc.File() == backup); return; }
+    CHECK(doc.IsBackupFile() && doc.Info().checksum_ok);
+    CHECK(panel.CopyOpen("rescued"));
+    CHECK(!stdfs::exists(dir / "rescued.asav.bak"));
+    CHECK(!panel.DeleteOpen());
+    CHECK(Slurp(primary) == "damaged primary" && Slurp(backup) == original);
+    SaveBag recovered;
+    const auto loaded = saves.Load("rescued", recovered);
+    CHECK(loaded.ok && loaded.warnings.empty() && recovered.GetInt("coins") == 17);
+}
+
 AETHER_TEST(SaveInspector_CopyErrorIsVisibleInsideTheModal) {
     HeadlessImGui ui;
     const auto file = MakeBagSave(Dir("panel_copy_error"));
@@ -308,10 +417,9 @@ AETHER_TEST(SaveInspector_CopyErrorIsVisibleInsideTheModal) {
         *static_cast<std::string*>(ImGui::GetPlatformIO().Platform_ClipboardUserData) = text;
     };
 
-    ui.Frame([&] {
-        ImGui::OpenPopup("Copy save");
-        panel.Draw();
-    });
+    const auto draw = [&] { panel.Draw(); };
+    ui.Frame(draw);
+    if (!ClickSaveControl(ui, draw, "Test", "Copy as...")) { CHECK(false); return; }
     std::string reason;
     CHECK(!panel.CopyOpen("slot1", &reason) && !reason.empty());
     ui.Frame([&] {
@@ -324,6 +432,134 @@ AETHER_TEST(SaveInspector_CopyErrorIsVisibleInsideTheModal) {
     const auto error = rendered.find(reason);
     CHECK(input != std::string::npos && error != std::string::npos);
     CHECK(error > input); // the message was drawn inside the popup, after its input
+}
+
+AETHER_TEST(SaveInspector_ChangingTheOpenFileCancelsCopyAs) {
+    HeadlessImGui ui;
+    const auto root = Dir("panel_copy_switch");
+    const auto original = MakeBagSave(root / "first");
+    const auto replacement = MakeBagSave(root / "second");
+    SaveBag updated;
+    updated.SetInt("coins", 73);
+    CHECK(SaveSystem(replacement.parent_path()).Save("slot1", updated).ok);
+    CHECK(Slurp(original) != Slurp(replacement));
+    SaveInspectorDocument doc;
+    SaveInspectorPanel panel(doc);
+    CHECK(doc.Open(original));
+
+    const auto draw = [&] { panel.Draw(); };
+    ui.Frame(draw);
+    if (!ClickSaveControl(ui, draw, "Test", "Copy as...")) { CHECK(false); return; }
+    ui.Frame([&] {
+        draw();
+        CHECK(ImGui::IsPopupOpen("Copy save"));
+    });
+    if (!ClickSaveControl(ui, draw, "Copy save", "New name")) { CHECK(false); return; }
+    ImGui::GetIO().AddInputCharactersUTF8("old_choice");
+    ui.Frame(draw);
+
+    CHECK(doc.Open(replacement));
+    bool cancelled = false;
+    ui.Frame([&] {
+        draw();
+        cancelled = !ImGui::IsPopupOpen("Copy save");
+        CHECK(cancelled);
+    });
+    if (!cancelled) return;
+    CHECK(!stdfs::exists(original.parent_path() / "old_choice.asav"));
+    CHECK(!stdfs::exists(replacement.parent_path() / "old_choice.asav"));
+
+    if (!ClickSaveControl(ui, draw, "Test", "Copy as...")) { CHECK(false); return; }
+    ui.Frame(draw);
+    if (!ClickSaveControl(ui, draw, "Copy save", "New name")) { CHECK(false); return; }
+    ImGui::GetIO().AddInputCharactersUTF8("fresh");
+    ui.Frame(draw);
+    if (!ClickSaveControl(ui, draw, "Copy save", "Copy")) { CHECK(false); return; }
+    const auto copy = replacement.parent_path() / "fresh.asav";
+    CHECK(stdfs::exists(copy) && Slurp(copy) == Slurp(replacement));
+    CHECK(!stdfs::exists(original.parent_path() / "fresh.asav"));
+}
+
+AETHER_TEST(SaveInspector_ChangingTheOpenFileCancelsDeleteConfirmation) {
+    HeadlessImGui ui;
+    const auto original = MakeBagSave(Dir("panel_delete_switch") / "first");
+    const auto replacement = MakeBagSave(original.parent_path().parent_path() / "second");
+    SaveInspectorDocument doc;
+    SaveInspectorPanel panel(doc);
+    CHECK(doc.Open(original));
+
+    ImVec2 delete_button;
+    const auto draw = [&] {
+        delete_button = ImGui::GetCursorScreenPos();
+        const auto& style = ImGui::GetStyle();
+        for (const char* label : {"Refresh", "Reload", "Open backup"})
+            delete_button.x += ImGui::CalcTextSize(label).x + 2 * style.FramePadding.x + style.ItemSpacing.x;
+        delete_button.x += 10.0f;
+        delete_button.y += ImGui::GetFrameHeight() * 0.5f;
+        panel.Draw();
+    };
+    ui.Frame(draw);
+    auto& io = ImGui::GetIO();
+    io.AddMousePosEvent(delete_button.x, delete_button.y);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(0, true);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(0, false);
+    ui.Frame([&] {
+        draw();
+        CHECK(ImGui::IsPopupOpen("Delete save?"));
+    });
+
+    CHECK(doc.Open(replacement));
+    ui.Frame([&] {
+        draw();
+        CHECK(!ImGui::IsPopupOpen("Delete save?"));
+    });
+    CHECK(stdfs::exists(original) && stdfs::exists(replacement));
+    CHECK(stdfs::exists(original.string() + ".bak") && stdfs::exists(replacement.string() + ".bak"));
+}
+
+AETHER_TEST(SaveInspector_ConfirmDeleteRejectsACompletedSaveToTheSameSlot) {
+    for (const bool backup_only : {false, true}) {
+        HeadlessImGui ui;
+        const auto file = MakeBagSave(Dir(backup_only ? "confirm_backup_write" : "confirm_primary_write"));
+        const auto backup = stdfs::path(file.string() + ".bak");
+        SaveInspectorDocument doc;
+        SaveInspectorPanel panel(doc);
+        CHECK(doc.Open(file));
+        const auto revision = doc.Revision();
+        const auto draw = [&] { panel.Draw(); };
+        ui.Frame(draw);
+        if (!ClickSaveControl(ui, draw, "Test", "Delete...")) { CHECK(false); return; }
+        ui.Frame(draw);
+
+        SaveBag updated;
+        updated.SetInt("coins", 73); // constant-width change, so file size is not a reliable identity
+        updated.SetBool("done", true);
+        SaveSystem saves(file.parent_path());
+        if (backup_only) {
+            CHECK(saves.Save("other", updated).ok);
+            Spit(backup, Slurp(file.parent_path() / "other.asav"));
+        } else {
+            CHECK(saves.Save("slot1", updated).ok);
+        }
+        const auto primary_after_write = Slurp(file);
+        const auto backup_after_write = Slurp(backup);
+        CHECK(doc.Revision() == revision);
+        if (!ClickSaveControl(ui, draw, "Delete save?", "Delete")) { CHECK(false); continue; }
+        const bool preserved = stdfs::exists(file) && stdfs::exists(backup) &&
+                               Slurp(file) == primary_after_write && Slurp(backup) == backup_after_write;
+        CHECK(preserved);
+        if (!preserved) continue;
+
+        // The rejected confirmation closes. A fresh review can delete an unchanged pair.
+        ui.Frame([&] { draw(); CHECK(!ImGui::IsPopupOpen("Delete save?")); });
+        CHECK(doc.Reload());
+        if (!ClickSaveControl(ui, draw, "Test", "Delete...")) { CHECK(false); continue; }
+        ui.Frame(draw);
+        CHECK(ClickSaveControl(ui, draw, "Delete save?", "Delete"));
+        CHECK(!stdfs::exists(file) && !stdfs::exists(backup));
+    }
 }
 
 AETHER_TEST(SaveInspector_PanelDeleteRescans) {

@@ -111,10 +111,20 @@ and call `EndAbility`.
 The **Gameplay Debugger** (Debug tools) shows every entity that has gameplay data: its
 attributes (base, current, bounds, and the modifiers an effect is putting on them), its active
 effects with time left and stacks, its abilities (ready or running) and its tags with counts.
-Type in the filter to narrow it to an entity, attribute, effect, ability or tag. Type a number
-into an attribute's base to set it, press Remove on an effect or Cancel on a running ability,
-or add and remove tags. Edits made while the game is running go through the running systems, so
-scripts and Blueprints hear the changes.
+The filter matches entity names and numeric labels, as well as attributes, effects, abilities and tags.
+Type a number into an attribute's base to set it, press Remove on an effect or Cancel on a running
+ability, or add and remove tags.
+
+Check the source label before making changes. Press Play and open Game View to start its
+preview, then open the Gameplay Debugger. The debugger reads and edits the preview's copy,
+not the scene you're authoring. Once the preview starts, switching to the debugger doesn't
+stop it. Debugger edits use the preview's gameplay systems, so scripts and Blueprints hear
+the changes. Before Game View starts or after you press Stop, the debugger
+shows a labeled sample instead.
+
+To inspect one entity, select it in the scene hierarchy and turn on **Selected only**.
+The debugger matches the selection to its counterpart in the preview. If there's no match
+or more than one entity is selected, the checked filter shows no rows.
 
 ## Good to know
 

@@ -5,23 +5,34 @@
 
 namespace aether::editor {
 
-void GameplayDebuggerPanel::Draw() {
+void GameplayDebuggerPanel::Draw(u64 world_generation) {
     if (doc_.GetWorld() == nullptr) {
         ImGui::TextDisabled("No world to show: play the game, or open a level.");
         return;
     }
-    if (ImGui::InputTextWithHint("##filter", "Filter: entity, attribute, effect, ability, tag", &filter_)) doc_.SetFilter(filter_);
+    if (ImGui::InputTextWithHint("##filter", "Filter: entity name or ID, attribute, effect, ability, tag", &filter_)) doc_.SetFilter(filter_);
     ImGui::SameLine();
     ImGui::BeginDisabled(doc_.Selected().IsNull() && !selected_only_);
     ImGui::Checkbox("Selected only", &selected_only_);
     ImGui::EndDisabled();
-    doc_.Rebuild();
+    if (doc_.Selected().IsNull() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Select one scene entity present in the Game View preview.");
+    }
+    doc_.Rebuild(selected_only_);
     ImGui::TextDisabled("%zu of %zu entities with gameplay data", doc_.Entities().size(), doc_.TotalEntities());
     if (!message_.empty()) ImGui::TextUnformatted(message_.c_str());
     const std::vector<DebugEntityRows> entities = doc_.Entities(); // actions below rebuild next frame
+    // A stale press or text edit must not transfer to an identically numbered
+    // actor in a replacement world, or to a reused entity slot in this world.
+    ImGui::PushID(doc_.GetWorld());
+    ImGui::PushID(std::to_string(world_generation).c_str());
     for (const DebugEntityRows& rows : entities) {
         ImGui::PushID(static_cast<int>(rows.entity.index));
-        if (ImGui::CollapsingHeader(rows.label.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::PushID(static_cast<int>(rows.entity.generation));
+        // Use the unframed text path; a framed header hides literal "##" in authored names.
+        constexpr ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_NoTreePushOnOpen |
+                                             ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding;
+        if (ImGui::TreeNodeEx("entity", flags, "%s", rows.label.c_str())) {
             if (!rows.attributes.empty() && ImGui::BeginTable("attrs", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
                 for (const char* h : {"Attribute", "Base", "Current", "Min", "Max", "Modifiers"}) ImGui::TableSetupColumn(h);
                 ImGui::TableHeadersRow();
@@ -107,7 +118,10 @@ void GameplayDebuggerPanel::Draw() {
             }
         }
         ImGui::PopID();
+        ImGui::PopID();
     }
+    ImGui::PopID();
+    ImGui::PopID();
 }
 
 } // namespace aether::editor

@@ -40,6 +40,56 @@ bool Visible(const ViewRect* view, const Rect& r) {
     return !view || (r.max_x >= view->min_x && r.min_x <= view->max_x && r.max_y >= view->min_y && r.min_y <= view->max_y);
 }
 
+f32 AxisTileEdge(i32 index, f32 size, f32 origin) {
+    return static_cast<f32>(index) * size + origin;
+}
+
+struct CellRange {
+    i32 x0, y0, x1, y1;
+};
+
+CellRange TileCellsInView(const TilemapData& map, const ViewRect* view, const Vec3& origin,
+                          const PlaneRotation& rotation, f32 tw, f32 th) {
+    const CellRange all{0, 0, static_cast<i32>(map.width) - 1, static_cast<i32>(map.height) - 1};
+    if (!view || map.width == 0 || map.height == 0) return all;
+    const f64 left = static_cast<f64>(view->min_x) - origin.x;
+    const f64 right = static_cast<f64>(view->max_x) - origin.x;
+    const f64 bottom = static_cast<f64>(view->min_y) - origin.y;
+    const f64 top = static_cast<f64>(view->max_y) - origin.y;
+    const auto index = [](f64 cell, i32 last) {
+        return static_cast<i32>(std::clamp(std::floor(cell), 0.0, static_cast<f64>(last)));
+    };
+    if (rotation.s == 0.0f && rotation.c == 1.0f) {
+        // Reject views wholly outside the map before clamping indices.
+        // Strict comparisons preserve the renderer's closed edge tests.
+        if (view->max_x < origin.x || view->max_y < origin.y ||
+            view->min_x > AxisTileEdge(static_cast<i32>(map.width), tw, origin.x) ||
+            view->min_y > AxisTileEdge(static_cast<i32>(map.height), th, origin.y)) return {0, 0, -1, -1};
+        return {index(left / tw, all.x1), index(bottom / th, all.y1),
+                index(right / tw, all.x1), index(top / th, all.y1)};
+    }
+
+    const f64 c = rotation.c, s = rotation.s;
+    const f64 ac = std::abs(c), as = std::abs(s), det = c * c + s * s;
+    // A tile's world AABB may overlap the view even when its rotated quad does not.
+    // First expand the view by a tile's AABB half-extents so all such tile centers
+    // are included, then bound the inverse-transformed rectangle in grid space.
+    // The padding covers float rounding when corners are built in world space.
+    const f64 rounding = 8.0 * (std::numeric_limits<f32>::epsilon() *
+        (std::abs(static_cast<f64>(origin.x)) + std::abs(static_cast<f64>(origin.y)) +
+         static_cast<f64>(map.width) * tw + static_cast<f64>(map.height) * th) +
+        std::numeric_limits<f32>::min());
+    const f64 cx = (left + right) * 0.5, cy = (bottom + top) * 0.5;
+    const f64 rx = (right - left + ac * tw + as * th) * 0.5 + rounding;
+    const f64 ry = (top - bottom + as * tw + ac * th) * 0.5 + rounding;
+    const f64 tx = (c * cx + s * cy) / det, ty = (-s * cx + c * cy) / det;
+    const f64 hx = (ac * rx + as * ry) / det, hy = (as * rx + ac * ry) / det;
+    const f64 x0 = (tx - hx) / tw - 0.5, x1 = (tx + hx) / tw - 0.5;
+    const f64 y0 = (ty - hy) / th - 0.5, y1 = (ty + hy) / th - 0.5;
+    if (x1 < 0 || y1 < 0 || x0 > all.x1 || y0 > all.y1) return {0, 0, -1, -1};
+    return {index(x0, all.x1), index(y0, all.y1), index(x1, all.x1), index(y1, all.y1)};
+}
+
 bool FiniteColor(const SpriteColor& color) {
     return std::isfinite(color.r) && std::isfinite(color.g) && std::isfinite(color.b) && std::isfinite(color.a);
 }
@@ -179,25 +229,22 @@ static std::vector<SpriteBatch> BuildSpriteBatchesImpl(const World& world, const
         const f32 th = static_cast<f32>(tileset->tile_height) / renderer->pixels_per_unit;
         if (!std::isfinite(tw) || !std::isfinite(th) || tw <= 0.0f || th <= 0.0f) return;
         const PlaneRotation rotation(t->rotation);
+        const auto cells = TileCellsInView(*map, view, t->position, rotation, tw, th);
+        if (cells.x0 > cells.x1 || cells.y0 > cells.y1) return;
         // Each layer is one item, so layers sort with the entity's order and keep their own order.
         for (usize layer = 0; layer < map->layers.size(); ++layer) {
             Item item{renderer->sorting_layer, renderer->order, t->position.z, sequence, tileset->texture, {}};
-            // Cells in the view only (the rotation is rarely used on maps; the box handles it).
-            i32 x0 = 0, y0 = 0, x1 = static_cast<i32>(map->width) - 1, y1 = static_cast<i32>(map->height) - 1;
-            if (view && std::abs(rotation.s) < 1e-6f && rotation.c > 0.0f) {
-                const auto cell_index = [](f32 bound, f32 origin, f32 size, u32 count) {
-                    const f64 index = std::floor((static_cast<f64>(bound) - origin) / size);
-                    return static_cast<i32>(std::clamp(index, 0.0, static_cast<f64>(count - 1)));
-                };
-                if (map->width == 0 || map->height == 0) return;
-                x0 = cell_index(view->min_x, t->position.x, tw, map->width);
-                y0 = cell_index(view->min_y, t->position.y, th, map->height);
-                x1 = cell_index(view->max_x, t->position.x, tw, map->width);
-                y1 = cell_index(view->max_y, t->position.y, th, map->height);
-            }
-            for (i32 y = y0; y <= y1; ++y) {
-                for (i32 x = x0; x <= x1; ++x) {
-                    const i32 tile = ResolveTile(*map, *tileset, layer, x, y);
+            const auto& stored = map->layers[layer].cells;
+            for (i32 y = cells.y0; y <= cells.y1; ++y) {
+                const u64 start = static_cast<u64>(y) * map->width + static_cast<u32>(cells.x0);
+                if (start >= stored.size()) break; // short rows act as empty cells
+                const usize span = std::min<usize>(static_cast<usize>(cells.x1 - cells.x0) + 1,
+                                                   stored.size() - static_cast<usize>(start));
+                const i32* row = stored.data() + static_cast<usize>(start);
+                for (usize i = 0; i < span; ++i) {
+                    const i32 x = cells.x0 + static_cast<i32>(i);
+                    const i32 raw = row[i];
+                    const i32 tile = IsAutotileCell(raw) ? ResolveTile(*map, *tileset, layer, x, y) : raw;
                     f32 uv[4];
                     if (tile < 0 || !tileset->Uv(tile, uv)) continue;
                     const f32 lx[4] = {static_cast<f32>(x) * tw, static_cast<f32>(x + 1) * tw, static_cast<f32>(x + 1) * tw,
@@ -233,17 +280,31 @@ static std::vector<SpriteBatch> BuildSpriteBatchesImpl(const World& world, const
     });
 
     std::vector<SpriteBatch> batches;
-    for (Item& item : items) {
-        if (batches.empty() || batches.back().texture != item.texture) {
-            batches.emplace_back();
-            batches.back().texture = item.texture;
+    for (auto it = items.begin(); it != items.end();) {
+        auto run_end = it + 1;
+        usize vertex_count = it->vertices.size();
+        while (run_end != items.end() && run_end->texture == it->texture) {
+            vertex_count += run_end->vertices.size();
+            ++run_end;
         }
-        SpriteBatch& batch = batches.back();
-        const u32 base = static_cast<u32>(batch.vertices.size());
-        batch.vertices.insert(batch.vertices.end(), item.vertices.begin(), item.vertices.end());
-        for (u32 q = 0; q < item.vertices.size() / 4; ++q) {
-            const u32 v = base + q * 4;
-            for (u32 i : {0u, 1u, 2u, 0u, 2u, 3u}) batch.indices.push_back(v + i);
+        auto& batch = batches.emplace_back();
+        batch.texture = it->texture;
+        // Keep the first item's buffer when it already fits, but avoid
+        // repeated growth and copying when several layers share this texture.
+        batch.vertices = std::move(it->vertices);
+        batch.vertices.reserve(vertex_count);
+        batch.indices.reserve(vertex_count / 4 * 6);
+        const auto append_indices = [&](u32 base, usize quads) {
+            for (u32 q = 0; q < quads; ++q) {
+                const u32 v = base + q * 4;
+                for (u32 i : {0u, 1u, 2u, 0u, 2u, 3u}) batch.indices.push_back(v + i);
+            }
+        };
+        append_indices(0, batch.vertices.size() / 4);
+        for (++it; it != run_end; ++it) {
+            const u32 base = static_cast<u32>(batch.vertices.size());
+            batch.vertices.insert(batch.vertices.end(), it->vertices.begin(), it->vertices.end());
+            append_indices(base, it->vertices.size() / 4);
         }
     }
     return batches;

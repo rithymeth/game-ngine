@@ -18,8 +18,7 @@ namespace aether::editor {
 
 class LocalizationDocument {
 public:
-    // Reads the table; false (with Errors()) if it can't. The file stays open
-    // either way, so what was wrong with it can be read.
+    // Reads the table; false with Errors() leaves the previous file and edits unchanged.
     bool Open(const std::filesystem::path& file);
     bool Reload() { return Open(file_); }
     void Close();
@@ -32,7 +31,8 @@ public:
     const std::vector<std::string>& Errors() const { return errors_; }
 
     const loc::StringTable& Table() const { return table_; }
-    // The language the keys' source texts are in (default "en").
+    // The source language for this table. Open prefers the configured language
+    // (default "en") and otherwise uses a language present in that file.
     const std::string& SourceLanguage() const { return source_language_; }
     void SetSourceLanguage(const std::string& language);
 
@@ -54,7 +54,7 @@ public:
     bool AddLanguage(const std::string& language);
 
     // .po files for translators (§29.4). Import takes the language from the
-    // file's header, else `language`; returns how many errors it reported.
+    // file's header, else `language`. A failed import reports errors and changes no cells.
     bool ImportPo(const std::string& language, const std::string& po_text);
     bool ExportPo(const std::string& language, const std::filesystem::path& file) const;
 
@@ -72,7 +72,8 @@ private:
 
     std::filesystem::path file_;
     loc::StringTable table_;
-    std::string source_language_ = "en";
+    std::string preferred_source_language_ = "en";
+    std::string source_language_ = preferred_source_language_;
     bool dirty_ = false;
     u64 revision_ = 1;
     std::vector<std::string> errors_;

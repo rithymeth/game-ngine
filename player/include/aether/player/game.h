@@ -89,6 +89,7 @@ class PhysicsScene;
 
 namespace aether::audio {
 class AudioSystem;
+class AudioBackend;
 }
 
 namespace aether::anim {
@@ -97,6 +98,12 @@ class AnimationSystem;
 
 namespace aether::vfx {
 class ParticleWorld;
+}
+
+namespace aether::gas {
+class AttributeSystem;
+class EffectSystem;
+class AbilitySystem;
 }
 
 namespace aether::player {
@@ -110,6 +117,7 @@ struct GameManifest {
         bool imported = false;
         std::string cooked; // its cooked form in the archive (Cooked/<guid>.atex), or empty
         std::string cooked_format;
+        std::map<std::string, std::string> mesh_subassets; // importer key (mesh:<index>) to GUID
     };
     std::string project;
     cook::BuildConfiguration configuration = cook::BuildConfiguration::Development;
@@ -248,6 +256,18 @@ public:
     void EndPlay();
     bool IsPlaying() const { return lifecycle_ && lifecycle_->IsPlaying(); }
 
+    // Borrowed from this instance, never the process-global active systems. Re-query after Tick or a scene load.
+    struct GameplayDebugContext {
+        World* world = nullptr;
+        gas::AttributeSystem* attributes = nullptr;
+        gas::EffectSystem* effects = nullptr;
+        gas::AbilitySystem* abilities = nullptr;
+        const gas::EffectLibrary* effect_library = nullptr;
+        const gas::AbilityLibrary* ability_library = nullptr;
+        u64 world_generation = 0; // distinguishes replacement worlds even if their addresses are reused
+    };
+    GameplayDebugContext GameplayForDebugging() const;
+
     // One frame of `dt` seconds: PreUpdate, the fixed steps owed (physics,
     // then lifecycle FixedUpdate), Update, LateUpdate, PreRender.
     FrameContext Tick(f32 dt);
@@ -322,11 +342,12 @@ public:
     std::vector<std::string> StartedModules() const;
 
     // Saving (Phase 28 step 6, §28.7). Give the game its player folders and it
-    // opens a SaveSystem (made the active one, which SaveGames in Blueprints
-    // and Luau use) over `paths.saves`, its world context following each
-    // loaded scene, and a settings store over `paths.settings`. Without this
-    // call there is no save system (Saves() is null). The folders are made on
-    // the first write. Call before the first scene is loaded.
+    // opens a SaveSystem over `paths.saves` and a settings store over
+    // `paths.settings`. The game's Blueprints and Luau always use its own
+    // save service, whose world context follows each loaded scene. The service
+    // is also made active for standalone native callers. Without this call
+    // Saves() is null even if another game has a save service. Folders are
+    // made on the first write.
     void SetUserPaths(const UserPaths& paths);
     save::SaveSystem* Saves() { return saves_.get(); }
     // The on-screen UI (§18.4): the layouts (.aui) that WidgetComponent entities show, run by a UISystem for this scene (the active one, which
@@ -401,6 +422,8 @@ public:
     // before a scene starts.
     vfx::ParticleWorld* Particles();
     bool StartAudioOutput(std::string* error = nullptr);
+    // Use a host-provided output backend instead of discovering a system device.
+    bool StartAudioOutputWithBackend(std::unique_ptr<audio::AudioBackend> backend, std::string* error = nullptr);
 
 private:
     const PrefabData* FindPrefab(const assets::AssetGuid& guid);
@@ -546,6 +569,7 @@ private:
     void UpdateUiPointers(f32 dt);
     void ApplyVirtualControls();
     std::array<input::InputState::Pointer, input::InputState::kMaxPointers> ui_pointers_{}; // as of the last Tick
+    u64 ui_input_clear_generation_ = 0;
     std::array<bool, input::InputState::kMaxPointers> ui_pointer_used_{};                   // pressed on something the UI took
     struct HeldControl {
         const void* widget = nullptr; // identity only: the widget may be gone

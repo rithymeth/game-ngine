@@ -53,9 +53,16 @@ SoundStats AnalyzeSound(const audio::SoundWave& s) {
 void WaveformView::SetSound(const audio::SoundWave* sound) {
     Stop();
     sound_ = sound;
-    playhead_ = sel_from_ = sel_to_ = 0.0f;
+    playhead_ = sel_from_ = sel_to_ = selection_anchor_ = 0.0f;
+    dragging_selection_ = false;
     stats_ = sound != nullptr ? AnalyzeSound(*sound) : SoundStats{};
     ShowAll();
+}
+
+void WaveformView::SetMixer(audio::Mixer* mixer) {
+    if (mixer_ == mixer) return;
+    Stop();
+    mixer_ = mixer;
 }
 
 void WaveformView::ShowAll() {
@@ -113,13 +120,12 @@ bool WaveformView::Playing() const { return mixer_ != nullptr && voice_ != 0 && 
 
 void WaveformView::Tick() {
     if (voice_ == 0 || mixer_ == nullptr) return;
-    if (!mixer_->IsPlaying(voice_)) {
-        voice_ = 0;
-        return;
-    }
-    playhead_ = std::max(0.0f, mixer_->PlaybackTime(voice_));
-    if (HasSelection() && playhead_ >= sel_to_) {
-        // Round again from the selection's start.
+    const f32 position = mixer_->PlaybackTime(voice_);
+    if (position < 0.0f) voice_ = 0;
+    else playhead_ = position;
+    if (HasSelection() && (voice_ == 0 || playhead_ >= sel_to_)) {
+        // The mixer may already have retired the voice at the clip's end.
+        // Loop from the selection start even when that happened between ticks.
         playhead_ = sel_from_;
         Play();
     }
@@ -170,10 +176,10 @@ void WaveformView::Draw(f32 height) {
     const f32 at = static_cast<f32>(view_start_ + (io.MousePos.x - origin.x) / width * static_cast<f32>(view_frames_)) / rate;
     if (ImGui::IsItemActivated()) {
         SetPlayhead(at);
-        sel_from_ = sel_to_ = playhead_;
+        selection_anchor_ = sel_from_ = sel_to_ = playhead_;
         dragging_selection_ = true;
     }
-    if (ImGui::IsItemActive() && dragging_selection_ && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) SetSelection(playhead_, at);
+    if (ImGui::IsItemActive() && dragging_selection_ && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) SetSelection(selection_anchor_, at);
     if (!ImGui::IsItemActive()) dragging_selection_ = false;
     if (ImGui::IsItemHovered() && io.MouseWheel != 0.0f) {
         if (io.KeyShift) ScrollBy(static_cast<i64>(-io.MouseWheel * static_cast<f32>(view_frames_) * 0.1f));

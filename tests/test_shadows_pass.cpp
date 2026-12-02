@@ -28,7 +28,6 @@ std::unique_ptr<rhi::IDevice> MakeDevice(rhi::Backend backend) {
         } catch (const std::exception&) {
         }
     }
-    if (!device) std::printf("    (no %s device: skipping)\n", backend == rhi::Backend::Vulkan ? "Vulkan" : "D3D12");
     return device;
 }
 
@@ -144,7 +143,7 @@ AETHER_TEST(Shadows_SceneShaderReadsTheAtlas) {
 
 static void Shadows_DepthTextures(rhi::Backend backend) {
     std::unique_ptr<rhi::IDevice> device = MakeDevice(backend);
-    if (!device) return;
+    if (!device) AETHER_SKIP("could not create a graphics device for this shadow test");
     const rhi::SampledTextureHandle depth = device->CreateDepthTexture(64, 32);
     const rhi::SampledTextureHandle color = device->CreateRenderTexture(64, 32);
     AETHER_CHECK(depth.IsValid() && color.IsValid());
@@ -179,7 +178,7 @@ static void Shadows_DepthTextures(rhi::Backend backend) {
 
 static void Shadows_PassDrawsOpaqueAndAlphaTestedCasters(rhi::Backend backend) {
     std::unique_ptr<rhi::IDevice> device = MakeDevice(backend);
-    if (!device) return;
+    if (!device) AETHER_SKIP("could not create a graphics device for this shadow test");
     constexpr u32 kRes = 64;
     std::unique_ptr<rhi::ISwapChain> target = device->CreateSwapChain(nullptr, kRes, kRes, 2);
     player::ShadowPass shadows(*device, *target);

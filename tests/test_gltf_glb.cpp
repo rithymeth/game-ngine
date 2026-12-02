@@ -1,4 +1,5 @@
 #include "aether/assets/gltf_loader.h"
+#include "aether/assets/glb_view.h"
 #include "test_framework.h"
 
 #include <cstring>
@@ -106,6 +107,30 @@ AETHER_TEST(GltfGlb_LoadsFromMemory) {
     AETHER_CHECK(IsTheTriangle(scene));
 }
 
+AETHER_TEST(GltfGlb_BinaryAndOwnedBuffersRemainCorrectAfterInputDies) {
+    std::string json = TriangleJson();
+    const auto buffers = json.find(R"({"byteLength": 102})");
+    const auto normals = json.find(R"({"buffer": 0, "byteOffset": 36, "byteLength": 36})");
+    AETHER_CHECK(buffers != std::string::npos && normals != std::string::npos);
+    if (buffers == std::string::npos || normals == std::string::npos) return;
+    // Positions, UVs, indices use BIN; normals use an owned read-only
+    // data-URI buffer containing three (0, 0, 1) little-endian float triples.
+    json.replace(normals, sizeof(R"({"buffer": 0, "byteOffset": 36, "byteLength": 36})") - 1,
+                 R"({"buffer": 1, "byteOffset": 0, "byteLength": 36})");
+    json.replace(buffers, sizeof(R"({"byteLength": 102})") - 1,
+                 R"({"byteLength": 102}, {"byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/"})");
+    GltfScene scene;
+    {
+        std::vector<u8> bin = TriangleBin();
+        std::memset(bin.data() + 36, 0, 36); // different from the normals in buffer 1
+        const auto glb = MakeGlb(json, bin);
+        std::vector<u8> unaligned(glb.size() + 1);
+        std::memcpy(unaligned.data() + 1, glb.data(), glb.size());
+        AETHER_CHECK(LoadGltfFromMemory(std::span<const u8>(unaligned).subspan(1), scene));
+    }
+    AETHER_CHECK(IsTheTriangle(scene));
+}
+
 AETHER_TEST(GltfGlb_ReadGlbChunksSplitsJsonAndBin) {
     const std::vector<u8> glb = MakeGlb(TriangleJson(), TriangleBin());
     std::string json;
@@ -116,6 +141,20 @@ AETHER_TEST(GltfGlb_ReadGlbChunksSplitsJsonAndBin) {
     // Not a GLB at all: refused.
     const std::string text = TriangleJson();
     AETHER_CHECK(!ReadGlbChunks(std::span<const u8>(reinterpret_cast<const u8*>(text.data()), text.size()), json, bin));
+}
+
+AETHER_TEST(GltfGlb_ViewBorrowsBoundedBinAndClearsFailedOutput) {
+    const std::vector<u8> glb = MakeGlb(TriangleJson(), TriangleBin());
+    std::string text;
+    std::span<const u8> bin;
+    const bool ok = ViewGlbChunks(glb, text, bin);
+    AETHER_CHECK(ok && bin.size() == 104 && bin.data() == glb.data() + glb.size() - 104);
+    AETHER_CHECK(text.starts_with(TriangleJson()));
+    const auto no_bin = MakeGlb(R"({"asset":{"version":"2.0"}})", {}, false);
+    AETHER_CHECK(ViewGlbChunks(no_bin, text, bin) && bin.empty());
+    AETHER_CHECK(ViewGlbChunks(glb, text, bin) && !bin.empty());
+    AETHER_CHECK(!ViewGlbChunks(std::span<const u8>(glb).first(glb.size() - 1), text, bin));
+    AETHER_CHECK(text.empty() && bin.empty());
 }
 
 AETHER_TEST(GltfGlb_MalformedContainersAreRefused) {

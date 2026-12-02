@@ -33,6 +33,8 @@ public:
     explicit UIDesigner(UILayoutDocument& document);
 
     void Draw();
+    // Clear layout-specific interaction state after a successful replacement.
+    void ResetForLoadedLayout();
 
     // --- Selection ----------------------------------------------------------------------
     const std::vector<WidgetPath>& Selection() const { return selection_; }
@@ -91,6 +93,7 @@ public:
 private:
     enum class Drag : u8 { None, Move, Resize, Pan, Key, Scrub };
     void Refresh(); // rebuild the preview when the document or the playhead changed
+    void NavigateHistory(bool redo);
     void DrawToolbar();
     void DrawPalette();
     void DrawHierarchy();

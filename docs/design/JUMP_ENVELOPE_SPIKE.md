@@ -126,16 +126,28 @@ two timings: frame 225, which passes only on the baseline, and frame 226,
 which passes on both packages but loses the one-frame-earlier baseline
 timing. In both cases the report must identify the loss, tie it to different
 cooked archives, and reproduce it by replaying the exported route directly
-on both players. This option does not change the default smoke or turn on
-a workflow.
+on both players.
+
+Headless desktop builds on non-Windows hosts with tests, Python and
+scripting enabled also run the native timing check as part of the
+`packaged_project_headless_platformer_2d` CTest:
+
+~~~sh
+ctest --test-dir build -R '^packaged_project_headless_platformer_2d$' --output-on-failure
+~~~
+
+This verifies cooked Shipping packages and replay in real players, not
+graphical rendering. It does not enable any CI workflow; the installed
+distribution command above is still opt-in.
 
 ## Evidence and next gate
 
-Run python3 tools/ci/test_jump_envelope.py on POSIX. The test player has a
-deliberately narrower candidate window. It exercises the CLI, process
-invocation, independent profiles, status/landing checks and report handling;
-it does not emulate Aether physics. Next, run the same experiment on two
-actual packaged 2D starter builds and verify the output against their
-traces. Before a production merge, also validate the desired platform(s).
-Automatic CI wiring, editor UI, multi-input perturbations, player skill and general
-level playability are outside the spike.
+CTest runs the Jump Envelope and map-tool suites when Python is available
+in a supported desktop build. The stand-in player suite uses POSIX executable
+scripts, so CTest reports it as skipped if none of its cases can run.
+Run it directly on POSIX with `python3 tools/ci/test_jump_envelope.py`.
+The stand-in has a deliberately narrower candidate window and tests the CLI,
+independent profiles, verdict checks and reports, not Aether physics. Use the
+separate native package smoke above to verify replay against actual players
+on the platforms you intend to ship. Multi-input perturbations, player skill
+and general level playability are outside the spike.

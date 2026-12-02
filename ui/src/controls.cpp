@@ -7,6 +7,7 @@
 #include "aether/ui/panels.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace aether::ui {
@@ -441,7 +442,7 @@ void Dropdown::Open(UIInputRouter& router) {
     panel->padding = Margin::All(2);
     auto* size = panel->Add<SizeBox>();
     size->min_width = Geometry().w - 4;
-    auto* list = size->Add<VerticalBox>();
+    auto* list = size->Add<ScrollBox>()->Add<VerticalBox>();
     Button* focus = nullptr;
     for (usize i = 0; i < options.size(); ++i) {
         auto* b = list->Add<Button>();
@@ -494,6 +495,7 @@ i64 ListView::ItemOfRow(const Widget* row) const {
 
 void ListView::ArrangeChildren(const LayoutContext& ctx) {
     const Rect& g = Geometry();
+    if (selected >= 0 && static_cast<usize>(selected) >= item_count) selected = -1;
     offset_ = std::clamp(offset_, 0.0f, MaxOffset());
     if (item_height <= 0.0f || item_count == 0 || !make_row) {
         children_.clear();
@@ -505,14 +507,20 @@ void ListView::ArrangeChildren(const LayoutContext& ctx) {
     const usize last = std::min(item_count, static_cast<usize>(std::ceil((offset_ + g.h) / item_height)));
     const usize count = last > first ? last - first : 0;
     while (children_.size() < count) {
-        if (AddChild(make_row()) == nullptr) return; // make_row gave nothing
+        if (AddChild(make_row()) == nullptr) break; // make_row gave nothing
     }
     while (children_.size() > count) children_.pop_back();
-    row_items_.assign(count, -1);
-    for (usize i = 0; i < count; ++i) {
+    row_items_.resize(children_.size(), -1);
+    static std::atomic<u64> next_binding{1};
+    for (usize i = 0; i < children_.size(); ++i) {
         const usize item = first + i;
         Widget& row = *children_[i];
-        row_items_[i] = static_cast<i64>(item);
+        if (row_items_[i] != static_cast<i64>(item)) {
+            // A new stamp on each reassignment also invalidates a gesture
+            // if a row is recycled away and back before the next input event.
+            row.input_binding_ = next_binding.fetch_add(1, std::memory_order_relaxed);
+            row_items_[i] = static_cast<i64>(item);
+        }
         if (bind_row) bind_row(row, item, static_cast<i64>(item) == selected);
         row.Measure(ctx);
         row.Arrange({g.x, g.y + item_height * static_cast<f32>(item) - offset_, g.w, item_height}, ctx);
@@ -545,6 +553,7 @@ bool ListView::OnWheel(f32 delta, UIInputRouter&) {
 }
 
 bool ListView::OnNavigate(NavDirection d, UIInputRouter&) {
+    if (selected >= 0 && static_cast<usize>(selected) >= item_count) selected = -1;
     if (item_count == 0) return false;
     if (d == NavDirection::Down && selected + 1 < static_cast<i64>(item_count)) return Select(selected + 1), true;
     if (d == NavDirection::Up && selected > 0) return Select(selected - 1), true;
@@ -553,6 +562,10 @@ bool ListView::OnNavigate(NavDirection d, UIInputRouter&) {
 
 bool ListView::OnAccept(UIInputRouter&) {
     if (selected < 0) return false;
+    if (static_cast<usize>(selected) >= item_count) {
+        selected = -1;
+        return false;
+    }
     if (on_activated) on_activated(selected);
     return true;
 }

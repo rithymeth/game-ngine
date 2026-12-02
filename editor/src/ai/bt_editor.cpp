@@ -3,6 +3,7 @@
 #include "core/json_edit.h"
 
 #include <imgui.h>
+#include <imgui_internal.h> // Close the palette by ID if the editor changes host window
 #include <misc/cpp/imgui_stdlib.h>
 
 #include <algorithm>
@@ -152,16 +153,29 @@ GraphViewModel BuildBehaviorTreeView(const BehaviorTreeAsset& tree, const std::v
     return m;
 }
 
-std::vector<std::string> ApplyBehaviorTreeEdits(BehaviorTreeDocument& doc, const std::vector<BtLayoutNode>& layout, const GraphViewResult& e) {
+namespace {
+
+struct BtNodeMove {
+    BtPath from;
+    BtPath to;
+};
+
+std::vector<std::string> ApplyGraphEdits(BehaviorTreeDocument& doc, const std::vector<BtLayoutNode>& layout, const GraphViewResult& e,
+                                        std::optional<BtNodeMove>& moved) {
     std::vector<std::string> messages;
     std::string error;
+    const auto move = [&](const BtPath& path, const BtPath& parent, usize index) {
+        const auto destination = doc.MoveNode(path, parent, index, &error);
+        if (!destination) messages.push_back(error);
+        else if (*destination != path) moved = BtNodeMove{path, *destination};
+    };
     // A wire from a composite's out to a node's in: the node moves under it (at the end).
     if (e.connect) {
         const BtLayoutNode* from = ById(layout, e.connect_from.node);
         const BtLayoutNode* to = ById(layout, e.connect_to.node);
         if (from != nullptr && to != nullptr) {
             const BtNode* parent = doc.Node(from->path);
-            if (!doc.MoveNode(to->path, from->path, parent != nullptr ? parent->children.size() : 0, &error)) messages.push_back(error);
+            move(to->path, from->path, parent != nullptr ? parent->children.size() : 0);
         }
         return messages; // the layout is stale now
     }
@@ -175,7 +189,7 @@ std::vector<std::string> ApplyBehaviorTreeEdits(BehaviorTreeDocument& doc, const
             for (const BtLayoutNode& s : layout)
                 if (s.parent == n->parent && s.id != n->id && s.x < pos.first) ++index;
             const BtPath parent(n->path.begin(), n->path.end() - 1);
-            if (!doc.MoveNode(n->path, parent, index, &error)) messages.push_back(error);
+            move(n->path, parent, index);
             return messages;
         }
     }
@@ -201,7 +215,28 @@ std::vector<std::string> ApplyBehaviorTreeEdits(BehaviorTreeDocument& doc, const
     return messages;
 }
 
+} // namespace
+
+std::vector<std::string> ApplyBehaviorTreeEdits(BehaviorTreeDocument& doc, const std::vector<BtLayoutNode>& layout, const GraphViewResult& e) {
+    std::optional<BtNodeMove> moved;
+    return ApplyGraphEdits(doc, layout, e, moved);
+}
+
 BehaviorTreeEditor::BehaviorTreeEditor(BehaviorTreeDocument& document) : doc_(document) { view_.request_fit = true; }
+
+void BehaviorTreeEditor::ResetForLoadedTree() {
+    // Index paths and graph IDs are local to the old tree.
+    selected_.reset();
+    view_ = {};
+    view_.request_fit = true;
+    layout_.clear();
+    layout_revision_ = 0;
+    palette_open_ = palette_needs_popup_ = false;
+    palette_parent_.clear();
+    name_edit_.clear();
+    status_.clear();
+    SetLiveInstance(nullptr);
+}
 
 const std::vector<BtLayoutNode>& BehaviorTreeEditor::Layout() {
     if (layout_revision_ != doc_.Revision()) {
@@ -310,11 +345,11 @@ void BehaviorTreeEditor::DrawToolbar() {
     if (ImGui::Button("Save")) SaveNow();
     ImGui::SameLine();
     ImGui::BeginDisabled(!doc_.CanUndo());
-    if (ImGui::Button("Undo")) doc_.Undo();
+    if (ImGui::Button("Undo") && doc_.Undo()) ClearSelection();
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!doc_.CanRedo());
-    if (ImGui::Button("Redo")) doc_.Redo();
+    if (ImGui::Button("Redo") && doc_.Redo()) ClearSelection();
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (ImGui::Button("Fit")) view_.request_fit = true;
@@ -387,7 +422,8 @@ void BehaviorTreeEditor::DrawBlackboard() {
 void BehaviorTreeEditor::DrawTree() {
     const GraphViewModel model = BuildBehaviorTreeView(doc_.Get(), Layout(), doc_.Diagnostics(), live_);
     const GraphViewResult r = DrawGraphView("##bt_graph", model, view_);
-    if (r.selection_changed) {
+    // Delete clears the canvas selection but is reported separately by the graph widget.
+    if (r.selection_changed || !r.deleted.empty()) {
         if (view_.selection.size() == 1) {
             if (const BtLayoutNode* n = ById(layout_, *view_.selection.begin())) selected_ = n->path;
         } else {
@@ -409,12 +445,30 @@ void BehaviorTreeEditor::DrawTree() {
         else status_ = error;
     }
     const std::vector<BtLayoutNode> layout = layout_; // edits refresh the layout
-    for (const std::string& m : ApplyBehaviorTreeEdits(doc_, layout, r)) status_ = m;
+    std::optional<BtNodeMove> moved;
+    for (const std::string& m : ApplyGraphEdits(doc_, layout, r, moved)) status_ = m;
+    if (moved) {
+        // The previous paths and graph IDs may now belong to different nodes.
+        if (selected_ && *selected_ == moved->from) Select(moved->to);
+        else ClearSelection();
+    }
 }
 
 void BehaviorTreeEditor::DrawPalette() {
-    if (!palette_open_) return;
+    if (!palette_open_) {
+        // The popup may outlive the tree. Its opening ID includes the previous host window.
+        constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
+                                           ImGuiWindowFlags_NoSavedSettings;
+        if (palette_popup_id_ != 0 && ImGui::IsPopupOpen(palette_popup_id_, ImGuiPopupFlags_None) &&
+            ImGui::BeginPopupEx(palette_popup_id_, flags)) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        palette_popup_id_ = 0;
+        return;
+    }
     if (palette_needs_popup_) {
+        palette_popup_id_ = ImGui::GetID("##bt_palette");
         ImGui::OpenPopup("##bt_palette");
         palette_needs_popup_ = false;
     }
@@ -612,8 +666,11 @@ void BehaviorTreeEditor::DrawDebugger() {
 void BehaviorTreeEditor::HandleKeys() {
     ImGuiIO& io = ImGui::GetIO();
     if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) || io.WantTextInput) return;
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) io.KeyShift ? (void)doc_.Redo() : (void)doc_.Undo();
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) doc_.Redo();
+    // History restores index paths, which can now refer to different nodes.
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
+        if (io.KeyShift ? doc_.Redo() : doc_.Undo()) ClearSelection();
+    }
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false) && doc_.Redo()) ClearSelection();
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) SaveNow();
 }
 

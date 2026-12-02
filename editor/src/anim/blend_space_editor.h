@@ -14,6 +14,7 @@ public:
     explicit BlendSpaceEditor(BlendSpaceDocument& document) : doc_(document) {}
 
     void Draw();
+    void ResetForLoadedSpace();
 
     // The clips offered when adding a sample.
     void SetClipNames(std::vector<std::string> names) { clip_names_ = std::move(names); }
@@ -26,6 +27,7 @@ public:
     const BlendSpaceCanvas& Canvas() const { return canvas_; }
 
 private:
+    void ClearSampleInteraction();
     void DrawGrid();
     void DrawSampleList();
     BlendSpaceDocument& doc_;
@@ -33,7 +35,10 @@ private:
     BlendSpaceCanvas canvas_;
     i32 selected_ = -1;
     i32 dragging_ = -1;
+    u64 drag_id_ = 0;
     bool dragging_preview_ = false;
+    bool drag_moved_ = false;
+    f32 drag_start_x_ = 0, drag_start_y_ = 0;
 };
 
 } // namespace aether::editor

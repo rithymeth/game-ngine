@@ -26,6 +26,11 @@
 #include <string>
 #include <vector>
 
+namespace aether::assets {
+struct GltfPrimitive;
+struct MeshPrimitiveData;
+}
+
 namespace aether::cook {
 
 struct ClusterParams {
@@ -75,6 +80,19 @@ struct ClusterHierarchy {
 bool BuildClusterHierarchy(std::span<const Vec3> positions, std::span<const u32> indices, const ClusterParams& params, ClusterHierarchy& out,
                            std::string* error = nullptr);
 
+// Identical position/normal/UV corner copies may share a representative;
+// UV seams and hard normals do not. Coarse clusters use the first referenced
+// copy for tangent-only differences, but leaves retain every original corner.
+// Output indices address the original vertex stream.
+bool BuildWeldedClusterHierarchy(const assets::MeshPrimitiveData& primitive, const ClusterParams& params, ClusterHierarchy& out,
+                                 std::string* error = nullptr);
+bool BuildWeldedClusterHierarchy(const assets::GltfPrimitive& primitive, const ClusterParams& params, ClusterHierarchy& out,
+                                 std::string* error = nullptr);
+
+// Used before adopting a baked hierarchy. Checks the complete oriented
+// source triangle multiset by index, ignoring triangle order and cyclic rotations.
+bool ClusterLeavesMatch(const ClusterHierarchy& hierarchy, std::span<const u32> source_indices);
+
 // What the viewer is: where it is, how tall the picture is and how wide it sees, and optionally its frustum as six inward-facing planes (a point is inside
 // when dot(normal, p) + d >= 0 for all of them).
 struct ClusterPlane {
@@ -90,10 +108,13 @@ struct ClusterView {
     bool cull_backfaces = false;   // drop clusters whose triangles all face away: dot(normalize(centre - position), cone axis) >= cone cutoff + radius / distance
     bool has_frustum = false;
     std::array<ClusterPlane, 6> frustum{};
+    // Zero selects perspective. Positive selects an orthographic view with
+    // a constant pixel scale per object-space unit and no positional cone test.
+    f32 orthographic_pixels_per_unit = 0.0f;
 };
 
 // How many pixels an object-space error of `error` at a sphere of `radius` around `center` covers, for the nearest point of that sphere. A bigger
-// error or a closer sphere is a bigger number. Infinite for a +FLT_MAX error, 0 for an error of 0.
+// error is a bigger number; a closer sphere is bigger only in perspective. Infinite for a +FLT_MAX error, 0 for an error of 0.
 f32 ProjectedError(const Vec3& center, f32 radius, f32 error, const ClusterView& view);
 
 struct ClusterSelection {

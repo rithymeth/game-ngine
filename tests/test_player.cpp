@@ -2,7 +2,9 @@
 #include "aether/core/log.h"
 #include "aether/sprite2d/components.h"
 #include "aether/audio/sound.h"
+#include "aether/audio/backend.h"
 #include "aether/audio/audio_system.h"
+#include "aether/blueprint/system.h"
 #include "aether/cook/cooker.h"
 #include "aether/pak/pak.h"
 #include "aether/player/game.h"
@@ -21,6 +23,8 @@
 #include "../player/src/package_textures.h"
 #include "../player/src/normal_transform.h"
 #include "../player/src/render_pose.h"
+#include "../player/src/subtitle_hud.h"
+#include "../player/src/pause_menu_layout.h"
 #include "aether/cook/texture_cook.h"
 #include "aether/scene/script_component.h"
 #include "aether/sequencer/sequence.h"
@@ -34,6 +38,8 @@
 #include "aether/reflection/serialize.h"
 #include "test_framework.h"
 #include <limits>
+#include <initializer_list>
+#include <memory>
 #include <vector>
 #include <algorithm>
 #include <functional>
@@ -135,7 +141,15 @@ Entity FindTagged(World& world, const std::string& tag) {
 } // namespace
 
 namespace {
-stdfs::path MakeAudioPak(const stdfs::path& dir, bool sequence = false, bool bound = false, bool bad_wave = false) {
+struct AudioFixtureAsset {
+    const char* path;
+    const char* importer;
+    assets::AssetGuid guid;
+    std::string content;
+};
+
+stdfs::path MakeAudioPak(const stdfs::path& dir, bool sequence = false, bool bound = false, bool bad_wave = false,
+                        std::initializer_list<AudioFixtureAsset> extra_assets = {}) {
     const EntityGuid emitter{0xA001, 0xB002};
     AudioSource source;
     source.cue = "Audio/tone.acue";
@@ -169,6 +183,10 @@ stdfs::path MakeAudioPak(const stdfs::path& dir, bool sequence = false, bool bou
     for (const auto* path : {"Scenes/start.ascene", "Audio/tone.wav", "Audio/tone.acue", "Sequences/audio.asequence"})
         manifest["assets"].push_back({{"guid", assets::ToString(assets::NewAssetGuid())}, {"path", path}, {"importer", "Test"}});
     pak::PakWriter writer;
+    for (const auto& asset : extra_assets) {
+        manifest["assets"].push_back({{"guid", assets::ToString(asset.guid)}, {"path", asset.path}, {"importer", asset.importer}});
+        CHECK(writer.Add(std::string("Content/") + asset.path, asset.content));
+    }
     CHECK(writer.Add("Manifest.json", manifest.dump()));
     CHECK(writer.Add("Content/Scenes/start.ascene", scene.dump()));
     CHECK(writer.Add("Content/Audio/tone.acue", audio::SaveCue(cue)));
@@ -296,6 +314,81 @@ AETHER_TEST(Player_CookedAudioSourceListenerSettingsAndSceneReload) {
     CHECK(game.AudioSystem()->GetMixer().BusVolume(audio::kMasterBus) == -80);
     CHECK(game.AudioSystem()->Problems().empty() && game.Warnings().empty());
 }
+
+AETHER_TEST(Player_BlueprintAudioStaysInItsOwnMixer) {
+    const auto id = assets::NewAssetGuid();
+    bp::Blueprint graph;
+    graph.graphs.emplace_back().name = "EventGraph";
+    bp::GraphBuilder build(graph.graphs.back());
+    const auto begin = build.Add("Event.BeginPlay");
+    const auto play = build.Add("Call.Native:Audio.PlaySound2D");
+    const auto volume = build.Add("Call.Native:Audio.SetBusVolume");
+    build.Connect(begin, "then", play, "exec").Connect(play, "then", volume, "exec");
+    build.Default(play, "cue", "Audio/tone.acue").Default(play, "pitch", 1.0);
+    build.Default(volume, "bus", "SFX").Default(volume, "volume_db", -9.0);
+
+    GamePackage package;
+    const auto pak = MakeAudioPak(TestDir("ScopedBlueprintAudio"), true, false, false,
+                                  {{"Blueprints/Audio.abp", "Blueprint", id, bp::BlueprintToJson(graph).dump()}});
+    if (!package.Mount(pak.string())) { CHECK(false); return; }
+    Game a(package), b(package);
+    if (!a.LoadStartupScene() || !b.LoadStartupScene()) { CHECK(false); return; }
+    bp::BlueprintInstance instance;
+    instance.blueprint.guid = id;
+    a.GetWorld().CreateEntity(IdComponent{NewEntityGuid()}, instance);
+    a.BeginPlay();
+    CHECK(a.BlueprintErrors().empty());
+    auto& mix_a = a.AudioSystem()->GetMixer();
+    auto& mix_b = b.AudioSystem()->GetMixer();
+    CHECK(a.AudioSystem()->Player().ActiveCount() == 1 && b.AudioSystem()->Player().ActiveCount() == 0);
+    CHECK(mix_a.BusVolume(mix_a.FindBus("SFX")) == -9.0f && mix_b.BusVolume(mix_b.FindBus("SFX")) == 0.0f);
+}
+
+#if AETHER_TEST_HAS_SCRIPTING
+AETHER_TEST(Player_LuauAudioStaysInItsOwnMixerAndSurvivesOtherGameClosing) {
+    const auto id = assets::NewAssetGuid();
+    const auto pak = MakeAudioPak(TestDir("ScopedLuauAudio"), true, false, false,
+                                  {{"Scripts/Audio.luau", "Script", id, R"(
+local Tone = {}
+function Tone:OnStart()
+    self.handle = Audio.Play2D("Audio/tone.acue")
+    assert(type(self.handle) == "number")
+end
+function Tone:OnUpdate()
+    if not self.stopped then
+        assert(Audio.IsPlaying(self.handle))
+        assert(Audio.Stop(self.handle))
+        assert(not Audio.IsPlaying(self.handle))
+        self.stopped = true
+    else
+        assert(Audio.PlaySound2D("Audio/tone.acue"))
+    end
+end
+return Tone
+)"}});
+    GamePackage package;
+    if (!package.Mount(pak.string())) { CHECK(false); return; }
+    Game a(package);
+    auto b = std::make_unique<Game>(package);
+    if (!a.LoadStartupScene() || !b->LoadStartupScene()) { CHECK(false); return; }
+    ScriptComponent script;
+    script.script.guid = id;
+    a.GetWorld().CreateEntity(IdComponent{NewEntityGuid()}, script);
+    const auto b_handle = b->AudioSystem()->PlaySound2D("Audio/tone.acue");
+    CHECK(b_handle != 0);
+    a.BeginPlay();
+    // Both mixers allocate the same first handle, but they are unrelated voices.
+    CHECK(a.AudioSystem()->Player().IsPlaying(b_handle));
+    CHECK(b->AudioSystem()->Player().IsPlaying(b_handle) && b->AudioSystem()->Player().ActiveCount() == 1);
+    a.Tick(1.0f / 60.0f);
+    CHECK(!a.AudioSystem()->Player().IsPlaying(b_handle));
+    CHECK(b->AudioSystem()->Player().IsPlaying(b_handle));
+    b.reset();
+    a.Tick(1.0f / 60.0f);
+    CHECK(a.AudioSystem()->Player().ActiveCount() == 1);
+    CHECK(a.ScriptErrors().empty());
+}
+#endif
 
 AETHER_TEST(Player_SequenceAudioFadeInAndFadeOutBoundAndUnbound) {
     for (bool bound : {false, true}) {
@@ -720,6 +813,77 @@ AETHER_TEST(Player_InventoriesFollowTheirEntityThroughASceneChange) {
 }
 #endif
 
+AETHER_TEST(Player_RejectsMalformedSceneWithoutEndingPlay) {
+    const stdfs::path pak = TestDir("RejectSceneLoad") / "Game.apak";
+    const json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", json::array({
+        {{"components", {{"EntityName", {{"$v", 1}, {"value", "Still here"}}}}}}})}};
+    pak::PakWriter writer;
+    CHECK(writer.Add("Manifest.json", Manifest("Scenes/start.ascene", "unused").dump()));
+    CHECK(writer.Add("Content/Scenes/start.ascene", scene.dump()));
+    CHECK(writer.Add("Content/Scenes/broken-json.ascene", std::string("{ incomplete")));
+    CHECK(writer.Add("Content/Scenes/broken-binary.ascene", std::string("AESC")));
+    CHECK(writer.Write(pak.string()));
+
+    GamePackage package;
+    std::string error;
+    if (!package.Mount(pak.string(), 0, &error)) { CHECK(false); return; }
+    Game game(package);
+    if (!game.LoadStartupScene(&error)) { CHECK(false); return; }
+    game.BeginPlay();
+    game.Tick(1.0f / 60.0f);
+    World& original = game.GetWorld();
+    const auto* physics = game.Physics2D();
+    CHECK(physics != nullptr && original.EntityCount() == 1);
+
+    for (const char* path : {"Scenes/broken-json.ascene", "Scenes/broken-binary.ascene"}) {
+        CHECK(!game.LoadScene(path, &error));
+        CHECK(error.find(path) != std::string::npos);
+        CHECK(game.SceneName() == "Scenes/start.ascene");
+        CHECK(&game.GetWorld() == &original);
+        CHECK(game.GetWorld().EntityCount() == 1);
+        CHECK(game.IsPlaying());
+        CHECK(game.Physics2D() != nullptr && game.Physics2D() == physics);
+        if (game.IsPlaying()) {
+            const auto before = game.Stats().frames;
+            game.Tick(1.0f / 60.0f);
+            CHECK(game.Stats().frames == before + 1);
+        }
+    }
+}
+
+AETHER_TEST(Player_AnExplicitSceneLoadSupersedesAQueuedTransition) {
+    const stdfs::path pak = TestDir("ReplaceQueuedSceneLoad") / "Game.apak";
+    const std::string scene = R"({"$type":"Scene","$version":1,"entities":[]})";
+    pak::PakWriter writer;
+    CHECK(writer.Add("Manifest.json", Manifest("Scenes/start.ascene", "unused").dump()));
+    CHECK(writer.Add("Content/Scenes/start.ascene", scene));
+    CHECK(writer.Add("Content/Scenes/queued.ascene", scene));
+    CHECK(writer.Add("Content/Scenes/explicit.ascene", scene));
+    CHECK(writer.Add("Content/Scenes/broken.ascene", std::string("{ incomplete")));
+    CHECK(writer.Write(pak.string()));
+
+    GamePackage package;
+    std::string error;
+    if (!package.Mount(pak.string(), 0, &error)) { CHECK(false); return; }
+    Game game(package);
+    if (!game.LoadStartupScene(&error)) { CHECK(false); return; }
+    game.BeginPlay();
+
+    CHECK(game.RequestScene("Scenes/queued.ascene"));
+    CHECK(game.LoadScene("Scenes/explicit.ascene", &error));
+    game.BeginPlay();
+    game.Tick(1.0f / 60.0f);
+    CHECK(game.SceneName() == "Scenes/explicit.ascene");
+    CHECK(game.IsPlaying());
+
+    // A rejected replacement does not supersede the pending transition.
+    CHECK(game.RequestScene("Scenes/queued.ascene"));
+    CHECK(!game.LoadScene("Scenes/broken.ascene", &error));
+    game.Tick(1.0f / 60.0f);
+    CHECK(game.SceneName() == "Scenes/queued.ascene");
+    CHECK(game.IsPlaying());
+}
+
 // A script can move the game to another scene (a door, a fast-travel point): Scene.Load asks, the game swaps at the start of the next frame, the new
 // scene's scripts run, and a scene that is missing or does not parse leaves the current one running.
 AETHER_TEST(Player_ScriptsCanLoadAnotherScene) {
@@ -913,6 +1077,125 @@ AETHER_TEST(Player_ShowsADataDrivenUiThatScriptsChange) {
     game.EndPlay();
 }
 
+AETHER_TEST(Player_LuauMenusUseTheirOwnGameWidgetsAndEvents) {
+    if (!Game::HasScripting()) return;
+    const stdfs::path dir = TestDir("UiOwners");
+    ui::Canvas root;
+    auto* play = root.Add<ui::Button>();
+    play->name = "Play";
+    play->slot.anchors = ui::Anchors::Point(0, 0);
+    play->slot.position = {100, 100};
+    play->slot.size = {200, 80};
+    play->Add<ui::Text>("Play");
+    auto* ready = root.Add<ui::Toggle>();
+    ready->name = "Ready";
+    ready->slot.anchors = ui::Anchors::Point(0, 0);
+    ready->slot.position = {400, 100};
+    ready->slot.size = {200, 80};
+    root.Add<ui::Text>("idle")->name = "Status";
+    root.Add<ui::Text>("none")->name = "Click";
+    root.Add<ui::Text>("none")->name = "Change";
+    const std::string layout = ui::SaveLayout(root);
+    const assets::AssetGuid script_id = assets::NewAssetGuid();
+    ScriptComponent component;
+    component.script.guid = script_id;
+    const json scene = {{"$type", "Scene"}, {"$version", 1},
+        {"entities", json::array({{{"components", {{"WidgetComponent", {{"layout", "UI/Hud.aui"}, {"z", 0}, {"visible", true}}}}}},
+                                  {{"components", {{"ScriptComponent", reflect::ToJson(component)}}}}})}};
+    json manifest = Manifest("Scenes/start.ascene", "unused");
+    manifest["assets"] = json::array({{{"guid", assets::ToString(assets::NewAssetGuid())}, {"path", "Scenes/start.ascene"}, {"importer", "Scene"}},
+                                      {{"guid", assets::ToString(script_id)}, {"path", "Scripts/Hud.luau"}, {"importer", "Script"}},
+                                      {{"guid", assets::ToString(assets::NewAssetGuid())}, {"path", "UI/Hud.aui"}, {"importer", "Test"}}});
+    const auto mount = [&](GamePackage& package, const std::string& id) {
+        const std::string script = "local id = '" + id + "'\n" + R"(
+            local Hud = {}
+            function Hud:OnUpdate(dt)
+                if not UI.Exists('Status') then return end
+                self.tick = (self.tick or 0) + 1
+                UI.SetText('Status', id .. self.tick)
+                assert(UI.GetText('Status') == id .. self.tick)
+                if UI.WasClicked('Play') then UI.SetText('Click', id) end
+                local changed = UI.ValueChanged('Ready')
+                if changed ~= nil then UI.SetText('Change', id .. changed) end
+            end
+            return Hud
+        )";
+        pak::PakWriter writer;
+        CHECK(writer.Add("Manifest.json", manifest.dump()));
+        CHECK(writer.Add("Content/Scenes/start.ascene", scene.dump()));
+        CHECK(writer.Add("Content/Scripts/Hud.luau", script));
+        CHECK(writer.Add("Content/UI/Hud.aui", layout));
+        const stdfs::path pak = dir / (id + ".apak");
+        CHECK(writer.Write(pak.string()));
+        std::string error;
+        CHECK(package.Mount(pak.string(), 0, &error) && package.LoadManifest(&error));
+    };
+    const auto start = [](Game& game) {
+        std::string error;
+        CHECK(game.LoadStartupScene(&error));
+        game.BeginPlay();
+        CHECK(game.Ui() != nullptr);
+        if (game.Ui() == nullptr) return;
+        game.Ui()->scale_settings.rule = ui::ScaleSettings::Rule::None;
+        game.Ui()->SetSize({1280, 720});
+        for (int i = 0; i < 6; ++i) game.Tick(1.0f / 60.0f);
+        CHECK(game.Ui()->LayerCount() == 1);
+    };
+    const auto read = [](Game& game, const char* name) {
+        const auto* label = game.Ui() != nullptr ? dynamic_cast<const ui::Text*>(game.Ui()->Find(name)) : nullptr;
+        CHECK(label != nullptr);
+        return label != nullptr ? label->text : std::string{};
+    };
+    const auto click = [](Game& game, f32 x) {
+        auto& in = game.Input();
+        constexpr f32 y = 130;
+        in.SetPointer(0, x, y, true, true);
+        in.SetButton(input::Key::MouseLeft, true);
+        game.Tick(1.0f / 60.0f);
+        in.SetPointer(0, x, y, false, true);
+        in.SetButton(input::Key::MouseLeft, false);
+        game.Tick(1.0f / 60.0f); // the release queues an event for scripts next frame
+    };
+    GamePackage package_a, package_b;
+    mount(package_a, "A");
+    mount(package_b, "B");
+    Game a(package_a);
+    start(a);
+    auto b = std::make_unique<Game>(package_b);
+    start(*b);
+
+    const auto old_a = read(a, "Status");
+    const auto old_b = read(*b, "Status");
+    a.Tick(1.0f / 60.0f);
+    CHECK(read(a, "Status").starts_with("A") && read(a, "Status") != old_a);
+    CHECK(read(*b, "Status") == old_b);
+
+    // Poll A before B consumes its own event: cross-game delivery would run A's script.
+    click(*b, 150);
+    a.Tick(1.0f / 60.0f);
+    CHECK(read(a, "Click") == "none" && read(*b, "Click") == "none");
+    b->Tick(1.0f / 60.0f);
+    CHECK(read(*b, "Click") == "B");
+    click(*b, 450);
+    a.Tick(1.0f / 60.0f);
+    CHECK(read(a, "Change") == "none" && read(*b, "Change") == "none");
+    b->Tick(1.0f / 60.0f);
+    CHECK(read(*b, "Change") == "B1");
+    click(a, 150);
+    a.Tick(1.0f / 60.0f);
+    CHECK(read(a, "Click") == "A" && read(*b, "Click") == "B");
+    CHECK(b->ScriptErrors().empty());
+    b->EndPlay();
+    b.reset();
+
+    const auto before_close = read(a, "Status");
+    click(a, 450);
+    a.Tick(1.0f / 60.0f);
+    CHECK(read(a, "Status").starts_with("A") && read(a, "Status") != before_close);
+    CHECK(read(a, "Change") == "A1" && a.ScriptErrors().empty());
+    a.EndPlay();
+}
+
 // On-screen controls: the pointers (the mouse, each finger) press the UI's buttons and drag a virtual stick, a press the UI takes is hidden
 // from gameplay, and a button or stick writes the keys it names so the game's actions follow.
 AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
@@ -920,19 +1203,41 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     const stdfs::path dir = TestDir("UiPointers");
     auto root = std::make_unique<ui::Canvas>();
     root->name = "Hud";
-    auto* play = root->Add<ui::Button>();
+    auto* controls = root->Add<ui::Canvas>();
+    controls->name = "TouchControls";
+    controls->slot.anchors = ui::Anchors::Stretch();
+    auto* play = controls->Add<ui::Button>();
     play->name = "Play";
     play->hold_key = "GamepadA";
     play->slot.anchors = ui::Anchors::Point(0, 0);
     play->slot.position = {100, 100};
     play->slot.size = {200, 80};
     play->Add<ui::Text>("Play");
-    auto* stick = root->Add<ui::VirtualStick>();
+    auto* stick = controls->Add<ui::VirtualStick>();
     stick->name = "Stick";
     stick->radius = 60.0f;
     stick->slot.anchors = ui::Anchors::Point(0, 0);
     stick->slot.position = {400, 100};
     stick->slot.size = {200, 200};
+    auto* scroll = root->Add<ui::ScrollBox>();
+    scroll->name = "Log";
+    scroll->slot.anchors = ui::Anchors::Point(0, 0);
+    scroll->slot.position = {620, 210};
+    scroll->slot.size = {200, 100};
+    auto* rows = scroll->Add<ui::Canvas>();
+    for (int i = 0; i < 6; ++i) {
+        auto* row = rows->Add<ui::Button>();
+        row->name = "LogRow" + std::to_string(i);
+        row->slot.position = {4, i * scroll->wheel_step};
+        row->slot.size = {180, 34};
+        row->Add<ui::Text>(row->name);
+    }
+    for (int i = 0; i < 2; ++i) {
+        auto* field = root->Add<ui::TextInput>();
+        field->name = "Entry" + std::to_string(i);
+        field->slot.position = {100.0f + i * 230.0f, 410.0f};
+        field->slot.size = {200, 50};
+    }
     root->Add<ui::Text>("idle")->name = "Status";
     const std::string layout = ui::SaveLayout(*root);
     const std::string script_guid = assets::ToString(assets::NewAssetGuid());
@@ -996,12 +1301,16 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     game.Tick(1.0f / 60.0f);
     CHECK(dynamic_cast<ui::Button*>(viewport->Find("Play"))->IsPressed());
     CHECK(in.IsDown(Key::GamepadA) && !in.IsDown(Key::MouseLeft));
+    // Virtual A is for gameplay. It must not feed back into the UI as
+    // Accept and click this button before its pointer is released.
+    for (int i = 0; i < 4; ++i) game.Tick(1.0f / 60.0f);
+    auto* status = dynamic_cast<ui::Text*>(viewport->Find("Status"));
+    CHECK(status != nullptr && status->text == "idle");
     in.SetPointer(0, 150, 130, false, true);
     in.SetButton(Key::MouseLeft, false);
     game.Tick(1.0f / 60.0f);
     CHECK(!in.IsDown(Key::GamepadA)); // released with the button
     for (int i = 0; i < 4; ++i) game.Tick(1.0f / 60.0f);
-    auto* status = dynamic_cast<ui::Text*>(viewport->Find("Status"));
     CHECK(status != nullptr && status->text == "clicked");
 
     // A finger on the stick: dragging 30 pixels right of where it landed is half of the stick's 60 pixel reach.
@@ -1036,6 +1345,420 @@ AETHER_TEST(Player_PointersDriveTheUiAndVirtualControls) {
     in.SetPointer(0, 200, 173, false, true);
     in.SetButton(Key::MouseLeft, false);
     game.Tick(1.0f / 60.0f);
+
+    // Alt-tabbing during a press cancels it. Regaining focus and moving
+    // over the same button before the next tick must not turn it into a click.
+    game.SetUiPointerScale(1.0f, 1.0f);
+    auto* live_button = dynamic_cast<ui::Button*>(viewport->Find("Play"));
+    live_button->hold_key = "GamepadX"; // A is also the UI Accept key.
+    int clicks = 0;
+    live_button->on_clicked = [&] { ++clicks; };
+    const WindowEvent move{.type = WindowEventType::MouseMove, .x = 150, .y = 130};
+    const WindowEvent press{.type = WindowEventType::Key, .key = Key::MouseLeft, .down = true};
+    const WindowEvent release{.type = WindowEventType::Key, .key = Key::MouseLeft, .down = false};
+    const WindowEvent lost{.type = WindowEventType::Focus, .down = false};
+    const WindowEvent gained{.type = WindowEventType::Focus, .down = true};
+    const WindowEvent down[] = {move, press};
+    ApplyWindowEvents(down, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(live_button->IsPressed() && in.IsDown(Key::GamepadX));
+    const WindowEvent alt_tab[] = {lost, gained, move};
+    ApplyWindowEvents(alt_tab, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(!live_button->IsPressed() && !in.IsDown(Key::GamepadX));
+    CHECK(clicks == 0);
+
+    ApplyWindowEvents(down, in);
+    game.Tick(1.0f / 60.0f);
+    ApplyWindowEvents(std::span{&release, 1}, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 1);
+
+    // Collapsing the packaged HUD cancels a held touch stick and button
+    // even if there is no new device sample on the frame that hides it.
+    auto* touch_controls = viewport->Find("TouchControls");
+    CHECK(touch_controls != nullptr);
+    if (touch_controls == nullptr) return;
+    touch(WindowEventType::Touch, true, 500, 200);
+    game.Tick(1.0f / 60.0f);
+    touch(WindowEventType::TouchMove, true, 530, 200);
+    game.Tick(1.0f / 60.0f);
+    CHECK(std::fabs(in.Value(Key::GamepadLeftStickX) - 0.5f) < 1e-3f);
+    touch_controls->visibility = ui::Visibility::Collapsed;
+    game.Tick(1.0f / 60.0f);
+    CHECK(in.Value(Key::GamepadLeftStickX) == 0.0f && in.Value(Key::GamepadLeftStickY) == 0.0f);
+    touch_controls->visibility = ui::Visibility::Visible;
+    viewport->Layout(font);
+    touch(WindowEventType::TouchMove, true, 550, 200);
+    game.Tick(1.0f / 60.0f);
+    CHECK(in.Value(Key::GamepadLeftStickX) == 0.0f && in.Value(Key::GamepadLeftStickY) == 0.0f);
+    touch(WindowEventType::Touch, false, 550, 200);
+    game.Tick(1.0f / 60.0f);
+
+    ApplyWindowEvents(down, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(live_button->IsPressed() && in.IsDown(Key::GamepadX));
+    touch_controls->visibility = ui::Visibility::Collapsed;
+    game.Tick(1.0f / 60.0f);
+    CHECK(!live_button->IsPressed() && !in.IsDown(Key::GamepadX) && clicks == 1);
+    touch_controls->visibility = ui::Visibility::Visible;
+    viewport->Layout(font);
+    game.Tick(1.0f / 60.0f);
+    CHECK(!live_button->IsPressed() && !in.IsDown(Key::GamepadX));
+    ApplyWindowEvents(std::span{&release, 1}, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 1);
+
+    // The window may deliver a complete gesture between simulation ticks.
+    // Keep the original positions and releases, even when the final state is up.
+    const WindowEvent away{.type = WindowEventType::MouseMove, .x = 900, .y = 600};
+    const WindowEvent quick_mouse[] = {move, press, release, away};
+    ApplyWindowEvents(quick_mouse, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 2 && !live_button->IsPressed() && !in.IsDown(Key::GamepadX) && !in.IsDown(Key::MouseLeft));
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 2); // do not replay after the frame has consumed the gesture
+
+    const WindowEvent finger_down{.type = WindowEventType::Touch, .down = true, .x = 150, .y = 130, .pointer = 5};
+    const WindowEvent finger_up{.type = WindowEventType::Touch, .x = 150, .y = 130, .pointer = 5};
+    const WindowEvent quick_touch[] = {finger_down, finger_up, finger_down, finger_up}; // slot reused in the same batch
+    ApplyWindowEvents(quick_touch, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 4 && !live_button->IsPressed() && !in.IsDown(Key::GamepadX) && !in.IsDown(Key::MouseLeft));
+
+    const WindowEvent release_outside[] = {move, press, away, release, move};
+    ApplyWindowEvents(release_outside, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 4 && !live_button->IsPressed());
+
+    // Focus loss invalidates any earlier pending pointer input, but new
+    // input immediately after regain still reaches the menu.
+    const WindowEvent interrupted[] = {move, press, lost, gained, move, release};
+    ApplyWindowEvents(interrupted, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 4 && !live_button->IsPressed() && !in.IsDown(Key::GamepadX));
+    const WindowEvent regain_click[] = {lost, gained, move, press, release};
+    ApplyWindowEvents(regain_click, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 5 && !live_button->IsPressed() && !in.IsDown(Key::GamepadX));
+
+    const WindowEvent ui_then_gameplay[] = {move, press, release, away, press};
+    ApplyWindowEvents(ui_then_gameplay, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 6 && !live_button->IsPressed() && in.IsDown(Key::MouseLeft));
+    ApplyWindowEvents(std::span{&release, 1}, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(clicks == 6 && !in.IsDown(Key::MouseLeft));
+
+    // The wheel hits and scrolls the UI at scaled pointer coordinates. It
+    // reaches gameplay only when the hovered UI did not handle the wheel.
+    input::InputMappingContext wheel_context;
+    wheel_context.name = "WheelTest";
+    wheel_context.bindings.push_back({.action = "Zoom", .key = Key::MouseWheel});
+    game.InputActions().AddAction({"Zoom", input::ActionValueType::Axis1D});
+    game.InputActions().AddContext(wheel_context);
+    auto* log = dynamic_cast<ui::ScrollBox*>(viewport->Find("Log"));
+    CHECK(log != nullptr && log->MaxOffset() > log->wheel_step);
+    if (log == nullptr) return;
+    game.SetUiPointerScale(0.75f, 0.75f);
+    const WindowEvent wheel{.type = WindowEventType::Scroll, .dy = -1.0f};
+    const WindowEvent over_log{.type = WindowEventType::MouseMove, .x = 900, .y = 300};
+    const WindowEvent log_events[] = {over_log, wheel};
+    ApplyWindowEvents(log_events, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(log->Offset() == log->wheel_step && game.InputActions().GetAxis1D("Zoom") == 0.0f);
+    game.Tick(1.0f / 60.0f);
+    CHECK(log->Offset() == log->wheel_step); // a wheel notch is applied only once
+
+    const WindowEvent over_button{.type = WindowEventType::MouseMove, .x = 200, .y = 173};
+    const WindowEvent button_events[] = {over_button, wheel};
+    ApplyWindowEvents(button_events, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(log->Offset() == log->wheel_step && game.InputActions().GetAxis1D("Zoom") == -1.0f);
+
+    // Mouse moves after a notch must not retroactively retarget it. Also
+    // opposing notches at different targets must not cancel each other.
+    const WindowEvent end_over_button[] = {over_log, wheel, over_button};
+    ApplyWindowEvents(end_over_button, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(log->Offset() == log->wheel_step * 2.0f && game.InputActions().GetAxis1D("Zoom") == 0.0f);
+
+    const WindowEvent wheel_up{.type = WindowEventType::Scroll, .dy = 1.0f};
+    const WindowEvent split[] = {over_button, wheel, over_log, wheel_up};
+    ApplyWindowEvents(split, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(log->Offset() == log->wheel_step && game.InputActions().GetAxis1D("Zoom") == -1.0f);
+
+    auto* first_row = dynamic_cast<ui::Button*>(viewport->Find("LogRow0"));
+    auto* next_row = dynamic_cast<ui::Button*>(viewport->Find("LogRow1"));
+    CHECK(first_row != nullptr && next_row != nullptr);
+    if (first_row == nullptr || next_row == nullptr) return;
+    std::vector<int> selected;
+    first_row->on_clicked = [&] { selected.push_back(0); };
+    next_row->on_clicked = [&] { selected.push_back(1); };
+    const auto reset_rows = [&] {
+        log->ScrollTo(0);
+        viewport->Layout(font);
+        selected.clear();
+    };
+    // At this point a single notch puts row 1 exactly where row 0 was.
+    // Delivering the same ordered input over two ticks is the control.
+    reset_rows();
+    ApplyWindowEvents(log_events, in);
+    game.Tick(1.0f / 60.0f);
+    const WindowEvent row_click[] = {press, release};
+    ApplyWindowEvents(row_click, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(selected == std::vector<int>{1});
+
+    reset_rows();
+    const WindowEvent wheel_then_click[] = {over_log, wheel, press, release};
+    ApplyWindowEvents(wheel_then_click, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(selected == std::vector<int>{1} && log->Offset() == log->wheel_step &&
+          game.InputActions().GetAxis1D("Zoom") == 0.0f);
+
+    reset_rows();
+    const WindowEvent click_then_wheel[] = {over_log, press, release, wheel};
+    ApplyWindowEvents(click_then_wheel, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(selected == std::vector<int>{0} && log->Offset() == log->wheel_step &&
+          game.InputActions().GetAxis1D("Zoom") == 0.0f);
+
+    // Committed characters must go to the field focused at their point in
+    // the batch, not to the last field that happened to receive a click.
+    game.SetUiPointerScale(1.0f, 1.0f);
+    const WindowEvent field0{.type = WindowEventType::MouseMove, .x = 140, .y = 430};
+    const WindowEvent field1{.type = WindowEventType::MouseMove, .x = 365, .y = 430};
+    const auto typed = [](u32 cp) { return WindowEvent{.type = WindowEventType::Char, .codepoint = cp}; };
+    const WindowEvent writes[] = {typed('Z'), field0, press, release, typed('A'), typed(0x1780),
+        typed(0xD800), typed(0x110000), typed(0x08), field1, press, release, typed(0x1F600)};
+    ApplyWindowEvents(writes, in);
+    game.Tick(1.0f / 60.0f);
+    auto* first_entry = dynamic_cast<ui::TextInput*>(viewport->Find("Entry0"));
+    auto* second_entry = dynamic_cast<ui::TextInput*>(viewport->Find("Entry1"));
+    CHECK(first_entry != nullptr && first_entry->text == "A\xE1\x9E\x80");
+    CHECK(second_entry != nullptr && second_entry->text == "\xF0\x9F\x98\x80");
+    game.Tick(1.0f / 60.0f);
+    CHECK(first_entry != nullptr && first_entry->text == "A\xE1\x9E\x80");
+    CHECK(second_entry != nullptr && second_entry->text == "\xF0\x9F\x98\x80");
+    const WindowEvent refocus[] = {typed('X'), lost, gained, field0, press, release, typed('B')};
+    ApplyWindowEvents(refocus, in);
+    game.Tick(1.0f / 60.0f);
+    CHECK(first_entry != nullptr && first_entry->text == "A\xE1\x9E\x80" "B");
+    CHECK(second_entry != nullptr && second_entry->text == "\xF0\x9F\x98\x80");
+    if (first_entry == nullptr || second_entry == nullptr) return;
+
+    // Real editing key events, not the filtered WM_CHAR backspace byte.
+    const WindowEvent back_down{.type = WindowEventType::Key, .key = Key::Backspace, .down = true};
+    const WindowEvent back_up{.type = WindowEventType::Key, .key = Key::Backspace};
+    const WindowEvent delete_down{.type = WindowEventType::Key, .key = Key::Delete, .down = true};
+    const WindowEvent delete_up{.type = WindowEventType::Key, .key = Key::Delete};
+    const auto send = [&](std::span<const WindowEvent> events, f32 dt = 1.0f / 60.0f) {
+        ApplyWindowEvents(events, in);
+        game.Tick(dt);
+    };
+    first_entry->SetText("");
+    const WindowEvent undo_typo[] = {field0, press, release, typed('A'), typed(0x1780), back_down, back_up};
+    send(undo_typo);
+    CHECK(first_entry->text == "A");
+    const WindowEvent before_text[] = {back_down, back_up, typed('B')};
+    send(before_text);
+    CHECK(first_entry->text == "B");
+
+    first_entry->SetText("");
+    const WindowEvent split_text[] = {typed('A'), typed(0x1780)};
+    send(split_text);
+    const WindowEvent native_repeat[] = {back_down, back_down};
+    send(native_repeat); // a repeated native down and the held snapshot must not each delete
+    CHECK(first_entry->text == "A");
+    send(std::span{&back_up, 1});
+    CHECK(first_entry->text == "A");
+
+    // Delete goes to the field that owns focus at its original position.
+    first_entry->SetText("");
+    second_entry->SetText("\xF0\x9F\x98\x80" "Z");
+    const WindowEvent field1_start{.type = WindowEventType::MouseMove, .x = 332, .y = 430};
+    const WindowEvent transfer[] = {typed('X'), back_down, back_up, field1_start, press, release, delete_down, delete_up, typed('Y')};
+    send(transfer);
+    CHECK(first_entry->text.empty() && second_entry->text == "YZ");
+
+    // Keep the held-key repeat cadence and snapshot-only input path.
+    second_entry->SetText("ABCD");
+    send(std::span{&back_down, 1});
+    CHECK(second_entry->text == "ABC");
+    game.Tick(0.2f);
+    CHECK(second_entry->text == "ABC");
+    for (int i = 0; i < 17; ++i) game.Tick(1.0f / 60.0f);
+    CHECK(second_entry->text.size() < 3);
+    send(std::span{&back_up, 1});
+    second_entry->SetText("AB");
+    in.SetButton(Key::Backspace, true);
+    game.Tick(1.0f / 60.0f);
+    CHECK(second_entry->text == "A");
+    in.SetButton(Key::Backspace, false);
+    game.Tick(1.0f / 60.0f);
+
+    second_entry->SetText("AB");
+    send(std::span{&back_down, 1});
+    CHECK(second_entry->text == "A");
+    const WindowEvent field1_end{.type = WindowEventType::MouseMove, .x = 500, .y = 430};
+    const WindowEvent regain_with_edit[] = {lost, gained, field1_end, press, release, typed('X'), back_down, back_up};
+    send(regain_with_edit);
+    CHECK(second_entry->text == "A");
+
+    input::InputMappingContext raw_backspace;
+    raw_backspace.name = "RawBackspace";
+    raw_backspace.bindings.push_back({.action = "RawBackspace", .key = Key::Backspace});
+    game.InputActions().AddAction({"RawBackspace", input::ActionValueType::Bool});
+    game.InputActions().AddContext(raw_backspace);
+    const WindowEvent outside_editor[] = {move, press, release, back_down};
+    send(outside_editor);
+    CHECK(second_entry->text == "A" && game.InputActions().GetBool("RawBackspace"));
+    send(std::span{&back_up, 1});
+
+    using Commit = std::pair<int, std::string>;
+    std::vector<Commit> commits;
+    first_entry->on_committed = [&](const std::string& value) { commits.emplace_back(0, value); };
+    second_entry->on_committed = [&](const std::string& value) { commits.emplace_back(1, value); };
+    const WindowEvent enter_down{.type = WindowEventType::Key, .key = Key::Enter, .down = true};
+    const WindowEvent enter_up{.type = WindowEventType::Key, .key = Key::Enter};
+    const std::array gesture{field0, press, release, typed('A'), enter_down, enter_up, typed(0x1780)};
+    const auto replay = [&](bool split) {
+        commits.clear();
+        first_entry->SetText("");
+        if (split) {
+            send(std::span(gesture).first(4));
+            for (const auto& event : std::span(gesture).subspan(4)) send(std::span{&event, 1});
+        } else {
+            send(gesture);
+        }
+        return std::pair{commits, first_entry->text};
+    };
+    const auto split_result = replay(true);
+    CHECK(split_result.first == std::vector<Commit>{{0, "A"}} && split_result.second == "A\xE1\x9E\x80");
+    CHECK(replay(false) == split_result);
+
+    // An Enter still held at frame end shouldn't resubmit, even when a
+    // pointer click moves focus before the bridge reads its snapshot.
+    commits.clear();
+    first_entry->SetText("");
+    second_entry->SetText("");
+    const WindowEvent held_enter[] = {field0, press, release, typed('Q'), enter_down, enter_down,
+                                     field1, press, release, typed('R')};
+    send(held_enter);
+    game.Tick(1.0f / 60.0f);
+    CHECK(commits == std::vector<Commit>{{0, "Q"}} && second_entry->text == "R");
+    send(std::span{&enter_up, 1});
+
+    // Snapshot Enter and Gamepad A still accept, with no repeats.
+    const auto hold_accept = [&](Key key) {
+        in.SetButton(key, true);
+        game.Tick(1.0f / 60.0f);
+        game.Tick(1.0f / 60.0f);
+        in.SetButton(key, false);
+        game.Tick(1.0f / 60.0f);
+    };
+    hold_accept(Key::Enter);
+    hold_accept(Key::GamepadA);
+    CHECK(commits == std::vector<Commit>{{0, "Q"}, {1, "R"}, {1, "R"}});
+
+    commits.clear();
+    in.SetButton(Key::GamepadA, true);
+    game.Tick(1.0f / 60.0f);
+    const WindowEvent enter_tap[] = {enter_down, enter_up};
+    send(enter_tap); // a held alternate accept still shares the accept latch
+    CHECK(commits == std::vector<Commit>{{1, "R"}});
+    in.SetButton(Key::GamepadA, false);
+    game.Tick(1.0f / 60.0f);
+    send(std::span{&enter_down, 1});
+    const WindowEvent enter_after_regain[] = {lost, gained, enter_down, enter_up};
+    send(enter_after_regain);
+    CHECK(commits == std::vector<Commit>{{1, "R"}, {1, "R"}, {1, "R"}});
+
+    const WindowEvent tab_down{.type = WindowEventType::Key, .key = Key::Tab, .down = true};
+    const WindowEvent tab_up{.type = WindowEventType::Key, .key = Key::Tab};
+    const WindowEvent shift_down{.type = WindowEventType::Key, .key = Key::RightShift, .down = true};
+    const WindowEvent shift_up{.type = WindowEventType::Key, .key = Key::RightShift};
+    const std::array forward{field0, press, release, tab_down, tab_up, typed(0x1780), enter_down, enter_up};
+    const std::array backward{field1, press, release, shift_down, tab_down, shift_up, tab_up, typed('B'), enter_down, enter_up};
+    const auto check_navigation = [&](auto events, bool split, int target, const std::string& content) {
+        commits.clear();
+        first_entry->SetText("");
+        second_entry->SetText("");
+        if (split) {
+            for (const auto& event : events) send(std::span{&event, 1});
+        } else {
+            send(events);
+        }
+        CHECK(commits == std::vector<Commit>{{target, content}});
+        CHECK(first_entry->text == (target == 0 ? content : ""));
+        CHECK(second_entry->text == (target == 1 ? content : ""));
+    };
+    check_navigation(forward, true, 1, "\xE1\x9E\x80");
+    check_navigation(forward, false, 1, "\xE1\x9E\x80");
+    check_navigation(backward, true, 0, "B");
+    check_navigation(backward, false, 0, "B");
+    const std::array modifier_after_tab{field0, press, release, tab_down, shift_down, tab_up, shift_up,
+                                       typed('C'), enter_down, enter_up};
+    check_navigation(modifier_after_tab, false, 1, "C");
+    first_entry->SetText("B");
+    second_entry->SetText("");
+
+    // A native held Tab takes one immediate step, then repeats with the
+    // current modifier state only after the normal delay.
+    commits.clear();
+    const WindowEvent held_tab[] = {field0, press, release, tab_down, tab_down, typed('C'), enter_down, enter_up};
+    send(held_tab);
+    game.Tick(0.2f);
+    send(enter_tap);
+    CHECK(commits == std::vector<Commit>{{1, "C"}, {1, "C"}});
+    const WindowEvent reverse_repeat[] = {shift_down};
+    send(reverse_repeat);
+    for (int i = 0; i < 14; ++i) game.Tick(1.0f / 60.0f);
+    const WindowEvent stop_tab[] = {tab_up, shift_up, enter_down, enter_up};
+    send(stop_tab);
+    CHECK(commits == std::vector<Commit>{{1, "C"}, {1, "C"}, {0, "B"}});
+
+    // Losing and immediately regaining window focus resets the held
+    // Tab latch and drops the abandoned tap before replaying newer events.
+    send(std::span{&tab_down, 1});
+    commits.clear();
+    first_entry->SetText("");
+    second_entry->SetText("");
+    const WindowEvent regain_tab[] = {tab_up, tab_down, tab_up, lost, gained,
+                                     field0, press, release, tab_down, tab_up, typed('D'), enter_down, enter_up};
+    send(regain_tab);
+    CHECK(commits == std::vector<Commit>{{1, "D"}} && first_entry->text.empty());
+    game.Tick(1.0f / 60.0f);
+    CHECK(commits.size() == 1);
+
+    // Row 2 is below the viewport when row 1 has focus. Verify both
+    // navigation devices activate it and move it fully into view.
+    game.SetUiPointerScale(0.75f, 0.75f);
+    auto* third_row = dynamic_cast<ui::Button*>(viewport->Find("LogRow2"));
+    CHECK(third_row != nullptr);
+    if (third_row == nullptr) return;
+    third_row->on_clicked = [&] { selected.push_back(2); };
+    const WindowEvent row1_pos{.type = WindowEventType::MouseMove, .x = 900, .y = 380};
+    const WindowEvent focus_second_row[] = {row1_pos, press, release};
+    const auto tap_navigation = [&](Key key) {
+        in.SetButton(key, true);
+        game.Tick(1.0f / 60.0f);
+        in.SetButton(key, false);
+        game.Tick(1.0f / 60.0f);
+    };
+    for (auto [direction, accept] : {std::pair{Key::Down, Key::Enter}, std::pair{Key::GamepadDPadDown, Key::GamepadA}}) {
+        reset_rows();
+        ApplyWindowEvents(focus_second_row, in);
+        game.Tick(1.0f / 60.0f);
+        CHECK(selected == std::vector<int>{1} && third_row->Geometry().Intersect(log->Geometry()).Empty());
+        tap_navigation(direction);
+        tap_navigation(accept);
+        CHECK(selected == std::vector<int>({1, 2}) && log->Offset() == 54.0f);
+        CHECK(third_row->Geometry().Bottom() <= log->Geometry().Bottom());
+    }
+
     game.EndPlay();
 }
 
@@ -2274,4 +2997,178 @@ AETHER_TEST(Player_NormalTransformMatchesTheGeneralInverse) {
     Mat4 projective = LocalTransformMatrix(Transform{});
     projective.cols[0].w = 0.25f;
     CHECK(close(BuildNormalTransform(projective), reference(projective), 1e-6f));
+}
+
+// The host's backend, not the headless scratch mixer, must receive audio in both scenes.
+AETHER_TEST(Player_SceneTransitionKeepsHostAudioOutput) {
+    const auto dir = TestDir("SceneTransitionKeepsHostAudioOutput");
+    AudioSource source;
+    source.cue = "Audio/next.acue";
+    source.auto_play = true;
+    const json next = {{"$type", "Scene"}, {"$version", 1}, {"entities", json::array({
+        {{"components", {{"Transform", Transform3(0, 0, 0)}, {"AudioSource", reflect::ToJson(source)},
+                          {"AudioListener", reflect::ToJson(AudioListener{})}}}}
+    })}};
+    audio::SoundCue cue;
+    cue.name = "Next Tone";
+    cue.root = 1;
+    audio::CueNode wave;
+    wave.id = 1;
+    wave.sound = "Audio/next.wav";
+    cue.nodes.push_back(wave);
+    const auto wav = audio::EncodeWav(audio::GenerateTone(660, 2));
+    const auto pak = MakeAudioPak(dir, false, false, false, {
+        {"Scenes/next.ascene", "Scene", assets::NewAssetGuid(), next.dump()},
+        {"Scenes/broken.ascene", "Scene", assets::NewAssetGuid(), "{not a scene"},
+        {"Audio/next.acue", "SoundCue", assets::NewAssetGuid(), audio::SaveCue(cue)},
+        {"Audio/next.wav", "Wav", assets::NewAssetGuid(),
+         std::string(reinterpret_cast<const char*>(wav.data()), wav.size())}
+    });
+    GamePackage package;
+    std::string error;
+    CHECK(package.Mount(pak.string(), 0, &error));
+    CHECK(package.LoadManifest(&error));
+    {
+        Game silent(package);
+        CHECK(silent.LoadStartupScene(&error));
+        silent.BeginPlay();
+        CHECK(silent.RequestScene("Scenes/next.ascene"));
+        silent.Tick(1.0f / 60.0f);
+        CHECK(silent.SceneName() == "Scenes/next.ascene");
+        CHECK(!silent.AudioSystem()->GetMixer().Threaded());
+    }
+    Game game(package);
+    CHECK(game.LoadStartupScene(&error));
+    struct CaptureBackend final : audio::AudioBackend {
+        explicit CaptureBackend(std::shared_ptr<audio::NullBackend> sink) : sink(std::move(sink)) {}
+        ~CaptureBackend() override { Stop(); }
+        const char* Name() const override { return sink->Name(); }
+        bool Start(const audio::BackendConfig& cfg, audio::RenderCallback cb, std::string* error) override {
+            return sink->Start(cfg, std::move(cb), error);
+        }
+        void Stop() override { sink->Stop(); }
+        bool Running() const override { return sink->Running(); }
+        std::shared_ptr<audio::NullBackend> sink;
+    };
+    auto sink = std::make_shared<audio::NullBackend>(false, true);
+    CHECK(game.StartAudioOutputWithBackend(std::make_unique<CaptureBackend>(sink), &error));
+    game.BeginPlay();
+    game.Tick(1.0f / 60.0f);
+    const auto frequency = [](const std::vector<f32>& pcm) -> f32 {
+        constexpr usize samples = 4800 * 2;
+        if (pcm.size() < samples) return 0.0f;
+        int rising = 0;
+        for (usize i = pcm.size() - samples + 2; i < pcm.size(); i += 2) {
+            if (pcm[i - 2] <= 0 && pcm[i] > 0) ++rising;
+        }
+        return rising * 10.0f;
+    };
+    CHECK(sink->Pump(4800));
+    CHECK(std::abs(frequency(sink->Captured()) - 440.0f) <= 20.0f);
+    CHECK(game.RequestScene("Scenes/broken.ascene"));
+    game.Tick(1.0f / 60.0f);
+    CHECK(game.SceneName() == "Scenes/start.ascene");
+    CHECK(sink->Pump(480));
+    CHECK(game.RequestScene("Scenes/next.ascene"));
+    game.Tick(1.0f / 60.0f);
+    CHECK(game.SceneName() == "Scenes/next.ascene");
+    CHECK(game.IsPlaying());
+    if (!game.AudioSystem()->GetMixer().Threaded()) {
+        CHECK(false && "scene replacement dropped host audio output");
+        return;
+    }
+    CHECK(sink->Pump(4800));
+    CHECK(std::abs(frequency(sink->Captured()) - 660.0f) <= 20.0f);
+
+    platform::MockLifecycleBackend lifecycle(game.Platform());
+    lifecycle.InjectSuspend();
+    CHECK(!sink->Running());
+    CHECK(game.RequestScene("Scenes/start.ascene"));
+    game.Tick(1.0f / 60.0f);
+    CHECK(game.SceneName() == "Scenes/start.ascene");
+    CHECK(!game.AudioSystem()->GetMixer().Threaded());
+    lifecycle.InjectResume();
+    CHECK(game.AudioSystem()->GetMixer().Threaded());
+    CHECK(sink->Pump(4800));
+}
+
+AETHER_TEST(PlayerSubtitleHud_KeepsWrappedDialogueInsideShortViewport) {
+    aether::ui::BuiltinFont font;
+    aether::ui::DrawList list;
+    constexpr std::string_view line = "This installation was sacrificed to preserve the life of everyone on the planet.";
+    aether::player::DrawSubtitle(list, font, line, "AETHER", 320.0f, 180.0f);
+    bool speaker_visible = false;
+    size_t body_glyphs = 0;
+    float first_body_y = 180.0f, last_body_y = 0.0f;
+    for (const auto& quad : list.quads) {
+        AETHER_CHECK(quad.rect.x >= 0.0f && quad.rect.Right() <= 320.0f);
+        AETHER_CHECK(quad.rect.y >= 0.0f && quad.rect.Bottom() <= 180.0f);
+        speaker_visible |= quad.color.b > quad.color.r;
+        if (quad.color.r == 1.0f) {
+            ++body_glyphs;
+            first_body_y = std::min(first_body_y, quad.rect.y);
+            last_body_y = std::max(last_body_y, quad.rect.y);
+        }
+    }
+    AETHER_CHECK(speaker_visible);
+    AETHER_CHECK(body_glyphs == static_cast<size_t>(std::count_if(line.begin(), line.end(), [](char ch) { return ch != ' '; })));
+    AETHER_CHECK(last_body_y - first_body_y > font.LineHeight(17.0f));
+}
+
+AETHER_TEST(PlayerSubtitleHud_EmptyAndStandardDesktop) {
+    aether::ui::BuiltinFont font;
+    aether::ui::DrawList list;
+    aether::player::DrawSubtitle(list, font, "", "AETHER", 960.0f, 540.0f);
+    AETHER_CHECK(list.quads.empty());
+    aether::player::DrawSubtitle(list, font, "Dialogue without a speaker.", "", 960.0f, 540.0f);
+    AETHER_CHECK(list.quads.size() > 1);
+    const auto& panel = list.quads.front().rect;
+    AETHER_CHECK(panel.x == 120.0f && panel.w == 720.0f && panel.h == 54.0f);
+    AETHER_CHECK(panel.y == 540.0f * 0.88f);
+    for (size_t i = 1; i < list.quads.size(); ++i) {
+        const auto& quad = list.quads[i];
+        AETHER_CHECK(quad.color.r == 1.0f);
+        AETHER_CHECK(quad.rect.y >= panel.y && quad.rect.Bottom() <= panel.Bottom());
+    }
+}
+
+AETHER_TEST(PlayerPauseMenuLayout_ShowsSixRowsAndFooterAt320By180) {
+    using namespace aether;
+    const player::PauseMenuLayout menu(320.0f, 180.0f);
+    AETHER_CHECK(menu.Compact());
+    AETHER_CHECK(menu.panel.x > 0.0f && menu.panel.Right() < 320.0f);
+    AETHER_CHECK(menu.panel.y > 0.0f && menu.panel.Bottom() < 180.0f);
+
+    const ui::BuiltinFont font;
+    const ui::Color pale{1, 1, 1, 1};
+    constexpr std::string_view rows[] = {"RESUME", "AUDIO SETTINGS", "CONTROLS", "LOAD CHECKPOINT", "NEW GAME", "QUIT"};
+    f32 previous_bottom = 0.0f;
+    for (int i = 0; i < 7; ++i) {
+        ui::DrawList list;
+        const std::string_view value = i < 6 ? rows[i] : "ARROWS SELECT   ENTER CONFIRM   ESC BACK";
+        menu.Text(list, font, value, i < 6 ? 34.0f : 24.0f, i < 6 ? 70.0f + i * 37.0f : 344.0f,
+                  i < 6 ? 17.0f : 12.0f, pale, i < 6 ? 410.0f : 435.0f);
+        AETHER_CHECK(list.quads.size() == static_cast<size_t>(std::count_if(value.begin(), value.end(), [](char ch) { return ch != ' '; })));
+        f32 bottom = previous_bottom;
+        for (const auto& quad : list.quads) {
+            AETHER_CHECK(quad.rect.x >= menu.panel.x && quad.rect.Right() <= menu.panel.Right());
+            AETHER_CHECK(quad.rect.y >= previous_bottom && quad.rect.Bottom() <= menu.panel.Bottom());
+            bottom = std::max(bottom, quad.rect.Bottom());
+        }
+        previous_bottom = bottom;
+    }
+}
+
+AETHER_TEST(PlayerPauseMenuLayout_PreservesDesktopGeometryAndFitsNarrowAndShortViews) {
+    using namespace aether;
+    const player::PauseMenuLayout standard(960.0f, 540.0f);
+    AETHER_CHECK(!standard.Compact());
+    const auto row = standard.Place(20, 66, 440, 33);
+    AETHER_CHECK(row.x == 260.0f && row.y == 146.0f && row.w == 440.0f && row.h == 33.0f);
+    for (const auto size : {ui::Vec2{64, 64}, ui::Vec2{240, 540}, ui::Vec2{960, 240}}) {
+        const player::PauseMenuLayout menu(size.x, size.y);
+        AETHER_CHECK(menu.Compact());
+        AETHER_CHECK(menu.panel.x >= 0 && menu.panel.Right() <= size.x);
+        AETHER_CHECK(menu.panel.y >= 0 && menu.panel.Bottom() <= size.y);
+    }
 }

@@ -31,16 +31,16 @@ public:
     const std::filesystem::path& Path() const { return path_; }
     std::string Name() const; // the file's stem, or "Untitled"
     bool Dirty() const { return dirty_; }
+    u64 LoadGeneration() const { return load_generation_; }
 
     // Every change goes through Edit: a snapshot for undo, then `change`.
     // Consecutive edits with the same non-empty `merge_key` (a text field
     // being typed in) share one undo step.
     void Edit(const std::string& label, const std::function<void(bp::Blueprint&)>& change,
               const std::string& merge_key = {});
+    // Commit only accepted edits; a refusal leaves the graph and history untouched.
+    bool TryEdit(const std::string& label, const std::function<bool(bp::Blueprint&)>& change);
     bool Undo();
-    // Reverts the last Edit without a redo step (an edit that turned out
-    // to change nothing).
-    void CancelEdit();
     bool Redo();
     bool CanUndo() const { return !undo_.empty(); }
     bool CanRedo() const { return !redo_.empty(); }
@@ -109,6 +109,7 @@ private:
     bool dirty_ = false;
     std::vector<Snapshot> undo_, redo_;
     u64 revision_ = 0, compiled_revision_ = 0;
+    u64 load_generation_ = 0;
     bool compiled_once_ = false;
     bp::CompileResult compiled_;
 };

@@ -6,6 +6,7 @@
 #include "aether/scene/hierarchy.h"
 #include "aether/reflection/serialize.h"
 #include "core/commands.h"
+#include "core/scene_document.h"
 #include "aether/scene/data_layers.h"
 #include "aether/scene/level_instance.h"
 #include "aether/scene/prefab.h"
@@ -430,6 +431,54 @@ AETHER_TEST(Commands_SetDataLayerActiveUndoesEachMember) {
     AETHER_CHECK(stack.Redo(ctx));
     AETHER_CHECK(!IsActiveInHierarchy(world, guids, on));
 }
+AETHER_TEST(Commands_DataLayerUndoRestoresARecreatedMember) {
+    for (const bool delete_manually_hidden : {false, true}) {
+        SceneDocument scene;
+        auto& world = scene.GetWorld();
+        const Entity visible = scene.CreateEntity("Visible prop");
+        const Entity hidden = scene.CreateEntity("Manually hidden prop");
+        world.AddComponent<DataLayer>(visible, DataLayer{"Props"});
+        world.AddComponent<DataLayer>(hidden, DataLayer{"Props"});
+        world.AddComponent<Active>(hidden, Active{false});
+        scene.Commands().Clear();
+        DataLayerPanel panel{world, scene.Guids(), scene.Commands()};
+        const Entity original = delete_manually_hidden ? hidden : visible;
+        const EntityGuid guid = world.GetComponent<IdComponent>(original)->guid;
+        AETHER_CHECK(panel.SetLayerActive("Props", false));
+        AETHER_CHECK(scene.DestroyEntity(original) && !world.IsAlive(original));
+
+        // Repeat undo and redo with fresh handles to exercise both commands together.
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            AETHER_CHECK(scene.Undo());
+            const Entity restored = scene.Guids().Find(world, guid);
+            AETHER_CHECK(world.IsAlive(restored) && restored != original);
+            if (!world.IsAlive(restored)) return;
+            const Entity current_visible = delete_manually_hidden ? visible : restored;
+            const Entity current_hidden = delete_manually_hidden ? restored : hidden;
+            const auto captured = [&](Entity e) {
+                const auto* layer = world.GetComponent<DataLayer>(e);
+                return layer != nullptr && layer->captured;
+            };
+            AETHER_CHECK(!scene.IsActive(current_visible) && !scene.IsActive(current_hidden));
+            AETHER_CHECK(captured(current_visible) && captured(current_hidden));
+
+            AETHER_CHECK(scene.Undo());
+            AETHER_CHECK(scene.IsActive(current_visible) && world.GetComponent<Active>(current_visible) == nullptr);
+            AETHER_CHECK(!scene.IsActive(current_hidden) && world.GetComponent<Active>(current_hidden) != nullptr);
+            AETHER_CHECK(!captured(current_visible) && !captured(current_hidden));
+            const auto* visible_layer = world.GetComponent<DataLayer>(current_visible);
+            const auto* hidden_layer = world.GetComponent<DataLayer>(current_hidden);
+            AETHER_CHECK(visible_layer && hidden_layer &&
+                         visible_layer->active_when_layer_on && hidden_layer->active_when_layer_on);
+
+            AETHER_CHECK(scene.Redo());
+            AETHER_CHECK(!scene.IsActive(current_visible) && !scene.IsActive(current_hidden));
+            AETHER_CHECK(captured(current_visible) && captured(current_hidden));
+            AETHER_CHECK(scene.Redo() && !world.IsAlive(restored));
+        }
+    }
+}
+
 // Phase 42.6: the panel's operation, checked without clicking anything. The checkbox is glue over
 // SetLayerActive; what it does is this, and this is recorded as one undoable edit.
 AETHER_TEST(Commands_DataLayerPanelSwitchesThroughTheStack) {
@@ -464,6 +513,74 @@ AETHER_TEST(Commands_DataLayerPanelSwitchesThroughTheStack) {
     AETHER_CHECK(world.GetComponent<Active>(b) == nullptr || world.GetComponent<Active>(b)->active);
     AETHER_CHECK(world.GetComponent<Active>(c) == nullptr || world.GetComponent<Active>(c)->active);
 }
+AETHER_TEST(Commands_DataLayerPanelDoesNotSwitchUnassignedEntities) {
+    World world;
+    GuidIndex guids;
+    CommandStack stack;
+    const Entity loose = world.CreateEntity(DataLayer{});
+    DataLayerPanel panel{world, guids, stack};
+    AETHER_CHECK(panel.Rows().empty());
+    AETHER_CHECK(!panel.SetLayerActive("", false) && !stack.CanUndo());
+    AETHER_CHECK(!world.GetComponent<DataLayer>(loose)->captured && world.GetComponent<Active>(loose) == nullptr);
+}
+
+AETHER_TEST(Commands_DataLayerToggleTracksActualSwitchStateChanges) {
+    World world;
+    GuidIndex guids;
+    CommandStack stack;
+    CommandContext ctx{world, guids};
+    const Entity hidden = world.CreateEntity(DataLayer{"Props"}, Active{false});
+    const Entity shown = world.CreateEntity(DataLayer{"Props"});
+    DataLayerPanel panel{world, guids, stack};
+
+    const auto enabled = [&] {
+        const auto rows = panel.Rows();
+        return rows.size() == 1 && rows[0].enabled && !rows[0].active;
+    };
+    // The layer is on even though one entity was manually turned off.
+    AETHER_CHECK(enabled());
+    AETHER_CHECK(!panel.SetLayerActive("Props", true) && !stack.CanUndo());
+    AETHER_CHECK(panel.SetLayerActive("Props", false));
+    AETHER_CHECK(!IsDataLayerActive(world, "Props") && !enabled());
+    AETHER_CHECK(world.GetComponent<DataLayer>(hidden)->captured && world.GetComponent<DataLayer>(shown)->captured);
+    AETHER_CHECK(panel.SetLayerActive("Props", true));
+    AETHER_CHECK(!panel.SetLayerActive("Props", true) && enabled());
+    AETHER_CHECK(!world.GetComponent<Active>(hidden)->active && world.GetComponent<Active>(shown)->active);
+
+    AETHER_CHECK(stack.Undo(ctx)); // hides the layer again, not an ineffective "show"
+    AETHER_CHECK(world.GetComponent<DataLayer>(hidden)->captured && !world.GetComponent<Active>(shown)->active);
+
+    // Switching an all-manually-off layer changes capture state even if no entity flips.
+    const Entity inactive = world.CreateEntity(DataLayer{"All off"}, Active{false});
+    AETHER_CHECK(panel.SetLayerActive("All off", false));
+    AETHER_CHECK(world.GetComponent<DataLayer>(inactive)->captured);
+    AETHER_CHECK(panel.SetLayerActive("All off", true));
+    AETHER_CHECK(!world.GetComponent<DataLayer>(inactive)->captured && !world.GetComponent<Active>(inactive)->active);
+}
+
+AETHER_TEST(Commands_DataLayerRowsMatchSceneCountsAndRemainSorted) {
+    World world;
+    GuidIndex guids;
+    CommandStack stack;
+    world.CreateEntity(DataLayer{"Z Props"});
+    const Entity z_inactive = world.CreateEntity(DataLayer{"Z Props"}, Active{false});
+    const Entity a_active = world.CreateEntity(DataLayer{"A Terrain"}, Active{true});
+    world.CreateEntity(DataLayer{""}, Active{false});
+    world.CreateEntity(Active{false});
+    DataLayerPanel panel{world, guids, stack};
+
+    const auto rows = panel.Rows();
+    AETHER_CHECK(rows.size() == 2);
+    if (rows.size() != 2) return;
+    AETHER_CHECK(rows[0].layer == "A Terrain" && rows[0].entities == 1 && rows[0].active);
+    AETHER_CHECK(rows[1].layer == "Z Props" && rows[1].entities == 2 && !rows[1].active);
+
+    world.GetComponent<Active>(z_inactive)->active = true;
+    world.GetComponent<DataLayer>(a_active)->layer = "Z Props";
+    const auto updated = panel.Rows();
+    AETHER_CHECK(updated.size() == 1 && updated[0].layer == "Z Props" && updated[0].entities == 3 && updated[0].active);
+}
+
 // Phase 42.6: expanding a level instance places a whole scene as one edit, and undo removes exactly what
 // it created -- which is why the instantiation report has to name the entities.
 AETHER_TEST(Commands_ExpandLevelInstanceUndoesWhatItCreated) {

@@ -22,16 +22,23 @@
 #include "aether/scene/components.h"
 #include "aether/scene/model_assets.h"
 #include "aether/scene/serialization.h"
+#include "aether/scene/script_component.h"
 #include "aether/sequencer/sequence.h"
 #include "aether/sprite2d/atlas.h"
 #include "aether/sprite2d/tilemap.h"
 #include "aether/terrain/asset_io.h"
 #include "aether/terrain/terrain.h"
+#include "aether/ui/controls.h"
+#include "aether/ui/layout_file.h"
+#include "aether/ui/panels.h"
 #include "aether/vfx/emitter.h"
 #include "content/content_browser_panel.h"
 #include "core/notifications.h"
+#include "packaging/build_window.h"
 #include "sprite2d/tilemap_document.h"
+#include "sprite2d/tilemap_panel.h"
 #include "sprite2d/sprite_atlas_panel.h"
+#include "ui/code_document.h"
 #include "ui/extensions.h"
 #include "workspace/editor_workspace.h"
 #include "world/scene_panel.h"
@@ -47,6 +54,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <string_view>
 
@@ -214,6 +222,564 @@ AETHER_TEST(Openers_EveryOpenableKindLoadsItsFileAndShowsItsTool) {
     }
     std::error_code ec;
     stdfs::remove_all(project, ec);
+}
+
+// The Luau tool starts on an untitled sample. Editing that sample must not block opening a real script: the sample
+// has no file, so it is not on the quit list and cannot be saved. A script opened from a file still refuses to be
+// replaced while it is dirty.
+AETHER_TEST(Openers_DirtySampleScriptDoesNotBlockOpeningAFile) {
+    ProjectPaths paths;
+    const stdfs::path project = FreshProject("script_replace", paths);
+    Write(paths.content / "Scripts/Door.luau", "print(\"door\")\n");
+    Write(paths.content / "Scripts/Other.luau", "print(\"other\")\n");
+    EditorWorkspace ws(paths.file);
+
+    ws.Script().Type("-- edited sample\n");
+    CHECK(ws.Script().Dirty());
+    std::string error;
+    CHECK(ws.OpenAsset("Scripts/Door.luau", &error));
+    CHECK(error.empty());
+    CHECK(ws.Script().Text().find("door") != std::string::npos);
+    CHECK(!ws.Script().Dirty());
+
+    ws.Script().Type("-- keep this\n");
+    CHECK(ws.Script().Dirty());
+    error.clear();
+    CHECK(!ws.OpenAsset("Scripts/Other.luau", &error));
+    CHECK(error.find("unsaved") != std::string::npos);
+    CHECK(ws.Script().Text().find("door") != std::string::npos);
+    CHECK(ws.Script().Text().find("other") == std::string::npos);
+
+    std::error_code ec;
+    stdfs::remove_all(project, ec);
+}
+
+AETHER_TEST(Openers_SaveScriptReleasesTheBuildAndOtherScripts) {
+    HeadlessImGui ui;
+    ProjectPaths paths;
+    FreshProject("script_save_and_build", paths);
+    const auto door = paths.content / "Door.luau";
+    const auto backup = paths.content / "Door.backup";
+    Write(door, "print(\"door\")\n");
+    Write(paths.content / "Other.luau", "print(\"other\")\n");
+    assets::AssetDatabase database(paths.content);
+    database.Scan();
+    const auto* script = database.FindByPath("Door.luau");
+    if (!script) { CHECK(false); return; }
+    World world;
+    ScriptComponent behavior;
+    behavior.script.guid = script->guid;
+    world.CreateEntity(Transform{Vec3(0, 0, 0), Quaternion::Identity()}, behavior);
+    if (!SaveSceneJson(world, (paths.content / "Main.ascene").string())) { CHECK(false); return; }
+    ProjectSettings settings;
+    std::string error;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Main.ascene";
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+
+    EditorWorkspace ws(paths.file);
+    if (!ws.OpenAsset("Door.luau", &error)) { CHECK(false); return; }
+    ws.Script().Type("-- keep this edit\n");
+    const std::string expected = ws.Script().Text();
+    auto* build = ws.PackageWindow();
+    if (!build) { CHECK(false); return; }
+    if (build->StartCook()) { build->WaitForBuild(); CHECK(false); return; }
+    CHECK(!ws.OpenAsset("Other.luau", &error));
+
+    ImVec2 button;
+    const auto frame = [&] {
+        ui.Frame([&] {
+            const auto start = ImGui::GetCursorScreenPos();
+            button = {start.x + 14.0f, start.y + ImGui::GetFrameHeight() * 0.5f};
+            ws.DrawTool(ws.Selected());
+        });
+    };
+    auto& io = ImGui::GetIO();
+    const auto click_save = [&] {
+        frame();
+        io.AddMousePosEvent(button.x, button.y);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+    };
+
+    // A failed staged write cannot clear the dirty flag or unblock a build.
+    stdfs::rename(door, backup);
+    stdfs::create_directory(door);
+    click_save();
+    CHECK(ws.Script().Dirty() && ws.Script().Text() == expected);
+    if (build->StartCook()) { build->WaitForBuild(); CHECK(false); return; }
+    stdfs::remove(door);
+    stdfs::rename(backup, door);
+
+    click_save();
+    CHECK(!ws.Script().Dirty());
+    std::ifstream saved(door, std::ios::binary);
+    const std::string on_disk((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
+    CHECK(on_disk == expected);
+    if (!build->StartCook()) { CHECK(false); return; }
+    build->WaitForBuild();
+    CHECK(build->LastResult() == PackageRunner::Result::Succeeded);
+    player::GamePackage pak;
+    const auto archive = paths.saved / "Cooked" / cook::ConfigurationName(build->configuration) / "Game.apak";
+    if (!pak.Mount(archive, 0, &error) || !pak.LoadManifest(&error)) { CHECK(false); return; }
+    std::vector<u8> cooked;
+    CHECK(pak.ReadContent("Door.luau", cooked) && std::string(cooked.begin(), cooked.end()) == expected);
+    CHECK(ws.OpenAsset("Other.luau", &error));
+    CHECK(ws.Script().Text().find("other") != std::string::npos);
+}
+
+AETHER_TEST(Openers_SequenceReplacementClearsThePreviousKeySelection) {
+    HeadlessImGui ui;
+    ProjectPaths paths;
+    FreshProject("sequence_selection", paths);
+    EditorWorkspace ws(paths.file);
+    seq::LevelSequence sequence;
+    sequence.name = "First";
+    seq::Track track;
+    track.type = seq::TrackType::Event;
+    track.id = "markers";
+    track.events = {seq::EventKey{1.0f, "Original", ""}};
+    sequence.tracks.push_back(track);
+    CHECK(seq::SaveSequence((paths.content / "Sequences/First.asequence").string(), sequence));
+    sequence.name = "Second";
+    sequence.tracks[0].events[0].name = "Replacement";
+    CHECK(seq::SaveSequence((paths.content / "Sequences/Second.asequence").string(), sequence));
+    Write(paths.content / "Sequences/Broken.asequence", "not a sequence");
+
+    CHECK(ws.OpenAsset("Sequences/First.asequence"));
+    const i64 tool = ws.FindTool("Sequencer");
+    CHECK(tool >= 0);
+    if (tool < 0) return;
+    const auto draw = [&] { ws.DrawTool(static_cast<usize>(tool)); };
+    ui.Frame(draw);
+    ui.Frame(draw);
+    const auto diamond = [](ImU32 color, ImVec2* center = nullptr) {
+        int count = 0;
+        ImVec2 sum{};
+        for (const ImDrawList* list : ImGui::GetDrawData()->CmdLists) {
+            for (const ImDrawVert& v : list->VtxBuffer) {
+                if (v.col != color) continue;
+                sum.x += v.pos.x;
+                sum.y += v.pos.y;
+                ++count;
+            }
+        }
+        if (center && count > 0) *center = ImVec2(sum.x / count, sum.y / count);
+        return count > 0;
+    };
+    constexpr ImU32 unselected = IM_COL32(120, 190, 255, 255);
+    constexpr ImU32 selected = IM_COL32(255, 200, 60, 255);
+    ImVec2 center{};
+    const bool found = diamond(unselected, &center);
+    CHECK(found);
+    if (!found) return;
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(center.x, center.y);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    ui.Frame(draw);
+    CHECK(diamond(selected));
+
+    CHECK(!ws.OpenAsset("Sequences/Broken.asequence"));
+    ui.Frame(draw);
+    CHECK(diamond(selected));
+    CHECK(ws.OpenAsset("Sequences/Second.asequence"));
+    ui.Frame(draw);
+    CHECK(diamond(unselected) && !diamond(selected));
+}
+
+AETHER_TEST(Openers_SoundCueReplacementDoesNotSelectTheSameNodeId) {
+    HeadlessImGui ui;
+    ProjectPaths paths;
+    FreshProject("cue_selection", paths);
+    EditorWorkspace ws(paths.file);
+    audio::SoundCue cue;
+    cue.name = "First cue";
+    cue.root = 1;
+    audio::CueNode node;
+    node.id = 1;
+    node.type = audio::CueNodeType::Wave;
+    node.x = node.y = 50.0f;
+    node.sound = "blip";
+    cue.nodes.push_back(node);
+    Write(paths.content / "Audio/First.acue", audio::SaveCue(cue));
+    cue.name = "Second cue";
+    cue.nodes.front().sound = "hum";
+    Write(paths.content / "Audio/Second.acue", audio::SaveCue(cue));
+    Write(paths.content / "Audio/Broken.acue", "not a sound cue");
+
+    CHECK(ws.OpenAsset("Audio/First.acue"));
+    const i64 tool = ws.FindTool("Sound Cue");
+    CHECK(tool >= 0);
+    if (tool < 0) return;
+    const auto draw = [&] { ws.DrawTool(static_cast<usize>(tool)); };
+    ui.Frame(draw);
+    ui.Frame(draw);
+    // The only wave header gives a click target independent of window padding.
+    ImVec2 center{};
+    int vertices = 0;
+    for (const ImDrawList* list : ImGui::GetDrawData()->CmdLists) {
+        for (const ImDrawVert& v : list->VtxBuffer) {
+            if (v.col != IM_COL32(60, 120, 200, 255)) continue;
+            center.x += v.pos.x;
+            center.y += v.pos.y;
+            ++vertices;
+        }
+    }
+    CHECK(vertices > 0);
+    if (vertices == 0) return;
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(center.x / vertices, center.y / vertices);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    ui.Frame(draw);
+
+    std::string rendered;
+    auto& platform = ImGui::GetPlatformIO();
+    platform.Platform_ClipboardUserData = &rendered;
+    platform.Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+        *static_cast<std::string*>(ImGui::GetPlatformIO().Platform_ClipboardUserData) = text;
+    };
+    const auto inspect = [&] {
+        ImGui::LogToClipboard();
+        draw();
+        ImGui::LogFinish();
+    };
+    ui.Frame(inspect);
+    CHECK(rendered.find("Wave node 1") != std::string::npos);
+
+    CHECK(!ws.OpenAsset("Audio/Broken.acue"));
+    ui.Frame(inspect);
+    CHECK(rendered.find("Wave node 1") != std::string::npos);
+
+    const auto palette_open = [] {
+        return ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    };
+    const auto open_palette = [&] {
+        // Empty canvas, below both the wave and its Output node.
+        io.AddMousePosEvent(center.x / vertices, center.y / vertices + 180.0f);
+        ui.Frame(draw);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+        ui.Frame(draw);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+        ui.Frame(draw);
+        CHECK(palette_open());
+    };
+    open_palette();
+    CHECK(!ws.OpenAsset("Audio/Broken.acue"));
+    ui.Frame(draw);
+    CHECK(palette_open()); // A refused open must not dismiss the current cue's palette.
+
+    CHECK(ws.OpenAsset("Audio/Second.acue"));
+    ui.Frame(inspect);
+    CHECK(rendered.find("Second cue") != std::string::npos && rendered.find("Wave node 1") == std::string::npos);
+    CHECK(!palette_open()); // The old graph popup must not intercept the new cue's input.
+    open_palette();        // The replacement graph still opens its own palette.
+}
+
+AETHER_TEST(Openers_UILayoutReplacementClearsThePreviousWidgetSelection) {
+    HeadlessImGui ui;
+    ProjectPaths paths;
+    FreshProject("layout_selection", paths);
+    EditorWorkspace ws(paths.file);
+    const auto make_layout = [&](const char* file, const char* name) {
+        aether::ui::Canvas canvas;
+        canvas.name = "Root";
+        auto button = std::make_unique<aether::ui::Button>();
+        button->name = name;
+        button->slot.position = {120, 100};
+        button->slot.size = {240, 100};
+        canvas.AddChild(std::move(button));
+        Write(paths.content / file, aether::ui::SaveLayout(canvas));
+    };
+    make_layout("UI/First.aui", "FirstButton");
+    make_layout("UI/Second.aui", "SecondButton");
+    Write(paths.content / "UI/Broken.aui", "not a layout");
+
+    CHECK(ws.OpenAsset("UI/First.aui"));
+    const i64 tool = ws.FindTool("UI Designer");
+    CHECK(tool >= 0);
+    if (tool < 0) return;
+    const auto draw = [&] { ws.DrawTool(static_cast<usize>(tool)); };
+    ui.Frame(draw);
+    ui.Frame(draw);
+    const auto locate = [](ImU32 color, ImVec2* center = nullptr) {
+        ImVec2 sum{};
+        int vertices = 0;
+        for (const ImDrawList* list : ImGui::GetDrawData()->CmdLists) {
+            for (const ImDrawVert& v : list->VtxBuffer) {
+                if (v.col != color) continue;
+                sum.x += v.pos.x;
+                sum.y += v.pos.y;
+                ++vertices;
+            }
+        }
+        if (center && vertices > 0) *center = ImVec2(sum.x / vertices, sum.y / vertices);
+        return vertices > 0;
+    };
+    constexpr ImU32 button_fill = IM_COL32(56, 61, 71, 255);
+    constexpr ImU32 selection_outline = IM_COL32(255, 150, 40, 255);
+    ImVec2 center{};
+    const bool found = locate(button_fill, &center);
+    CHECK(found);
+    if (!found) return;
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(center.x, center.y);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    ui.Frame(draw);
+    CHECK(locate(selection_outline));
+
+    CHECK(!ws.OpenAsset("UI/Broken.aui"));
+    ui.Frame(draw);
+    CHECK(locate(selection_outline));
+    CHECK(ws.OpenAsset("UI/Second.aui"));
+    ui.Frame(draw);
+    CHECK(locate(button_fill) && !locate(selection_outline));
+}
+
+AETHER_TEST(Openers_BlendSpaceReplacementClearsTheOldSampleSelection) {
+    HeadlessImGui ui;
+    ProjectPaths paths;
+    FreshProject("blend_selection", paths);
+    EditorWorkspace ws(paths.file);
+    anim::BlendSpace space;
+    space.samples = {{"First", 0.35f, 0.0f}};
+    Write(paths.content / "Animation/First.ablend", anim::BlendSpaceToJson(space).dump(2));
+    space.samples[0].clip = "Second";
+    Write(paths.content / "Animation/Second.ablend", anim::BlendSpaceToJson(space).dump(2));
+    Write(paths.content / "Animation/Broken.ablend", "not a blend space");
+
+    CHECK(ws.OpenAsset("Animation/First.ablend"));
+    const i64 tool = ws.FindTool("Animation");
+    CHECK(tool >= 0);
+    if (tool < 0) return;
+    const auto draw = [&] { ws.DrawTool(static_cast<usize>(tool)); };
+    ui.Frame(draw);
+    ui.Frame(draw);
+    const auto sample = [](ImU32 color, ImVec2* center = nullptr) {
+        ImVec2 sum{};
+        int count = 0;
+        for (const ImDrawList* list : ImGui::GetDrawData()->CmdLists) {
+            for (const ImDrawVert& vertex : list->VtxBuffer) {
+                if (vertex.col != color) continue;
+                sum.x += vertex.pos.x;
+                sum.y += vertex.pos.y;
+                ++count;
+            }
+        }
+        if (center && count > 0) *center = ImVec2(sum.x / count, sum.y / count);
+        return count > 0;
+    };
+    constexpr ImU32 normal = IM_COL32(200, 200, 200, 255);
+    constexpr ImU32 selected = IM_COL32(255, 200, 60, 255);
+    ImVec2 center{};
+    const bool found = sample(normal, &center);
+    CHECK(found);
+    if (!found) return;
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(center.x, center.y);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    ui.Frame(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    ui.Frame(draw);
+    CHECK(sample(selected));
+    CHECK(!ws.OpenAsset("Animation/Broken.ablend"));
+    ui.Frame(draw);
+    CHECK(sample(selected));
+    CHECK(ws.OpenAsset("Animation/Second.ablend"));
+    ui.Frame(draw);
+    CHECK(sample(normal) && !sample(selected));
+}
+
+AETHER_TEST(Openers_BehaviorTreeReplacementClearsTheOldSelectionAndPalette) {
+    HeadlessImGui ui;
+    ProjectPaths paths;
+    FreshProject("behavior_tree_selection", paths);
+    EditorWorkspace ws(paths.file);
+    ai::BehaviorTreeAsset tree;
+    tree.name = "First Tree";
+    tree.root.type = ai::BtNodeType::Sequence;
+    tree.root.children.emplace_back().type = ai::BtNodeType::Wait;
+    Write(paths.content / "AI/First.abt", ai::SaveBehaviorTree(tree).dump(2));
+    tree.name = "Second Tree";
+    tree.root.children.front().type = ai::BtNodeType::Succeed;
+    Write(paths.content / "AI/Second.abt", ai::SaveBehaviorTree(tree).dump(2));
+    Write(paths.content / "AI/Broken.abt", "not a behavior tree");
+
+    if (!ws.OpenAsset("AI/First.abt")) { CHECK(false); return; }
+    const i64 tool = ws.FindTool("Behavior Tree");
+    if (tool < 0) { CHECK(false); return; }
+    const auto draw = [&] { ws.DrawTool(static_cast<usize>(tool)); };
+    ui.Frame(draw);
+    ui.Frame(draw);
+    const auto mark = [](ImU32 color, ImVec2* center = nullptr) {
+        ImVec2 sum{};
+        int count = 0;
+        for (const ImDrawList* list : ImGui::GetDrawData()->CmdLists) {
+            for (const ImDrawVert& v : list->VtxBuffer) {
+                if (v.col != color) continue;
+                sum.x += v.pos.x;
+                sum.y += v.pos.y;
+                ++count;
+            }
+        }
+        if (center && count > 0) *center = ImVec2(sum.x / count, sum.y / count);
+        return count > 0;
+    };
+    constexpr ImU32 task_header = IM_COL32(112, 48, 112, 255);
+    constexpr ImU32 selected_border = IM_COL32(107, 161, 255, 255);
+    ImGuiIO& io = ImGui::GetIO();
+    const auto hover_task = [&] {
+        ImVec2 center{};
+        const bool found = mark(task_header, &center);
+        CHECK(found);
+        if (found) {
+            io.AddMousePosEvent(center.x, center.y);
+            ui.Frame(draw);
+        }
+        return found;
+    };
+    const auto select_task = [&] {
+        if (!hover_task()) return;
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        ui.Frame(draw);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        ui.Frame(draw);
+        CHECK(mark(selected_border));
+    };
+    const auto key = [&](ImGuiKey value) {
+        io.AddKeyEvent(value, true);
+        ui.Frame(draw);
+        io.AddKeyEvent(value, false);
+        ui.Frame(draw);
+    };
+    const auto palette_open = [] {
+        return ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    };
+
+    select_task();
+    CHECK(!ws.OpenAsset("AI/Broken.abt"));
+    ui.Frame(draw);
+    CHECK(mark(selected_border));
+    if (!ws.OpenAsset("AI/Second.abt")) { CHECK(false); return; }
+    ui.Frame(draw);
+    if (!hover_task()) return;
+    key(ImGuiKey_Delete);
+    const bool intact = mark(task_header);
+    CHECK(intact); // The old index path must not delete the replacement tree's task.
+    if (!intact) return;
+    CHECK(!mark(selected_border));
+
+    key(ImGuiKey_Tab);
+    CHECK(palette_open());
+    CHECK(!ws.OpenAsset("AI/Broken.abt"));
+    ui.Frame(draw);
+    CHECK(palette_open());
+    if (!ws.OpenAsset("AI/First.abt")) { CHECK(false); return; } // The unselected Delete left the second tree clean.
+    ui.Frame(draw);
+    CHECK(!palette_open());
+    select_task();
+    key(ImGuiKey_Delete);
+    CHECK(!mark(task_header)); // An explicitly selected node can still be deleted.
+}
+
+AETHER_TEST(Openers_ParticleReplacementDismissesTheOldModuleMenu) {
+    HeadlessImGui ui;
+    ProjectPaths paths;
+    FreshProject("particle_menu", paths);
+    EditorWorkspace ws(paths.file);
+    vfx::ParticleSystemAsset asset;
+    vfx::Emitter& emitter = asset.emitters.emplace_back();
+    emitter.settings.name = "First emitter";
+    emitter.spawn.emplace_back(vfx::SpawnRate{});
+    Write(paths.content / "VFX/First.avfx", vfx::SaveParticleSystem(asset));
+    emitter.settings.name = "Second emitter";
+    emitter.spawn.front() = vfx::SpawnBurst{};
+    Write(paths.content / "VFX/Second.avfx", vfx::SaveParticleSystem(asset));
+    Write(paths.content / "VFX/Broken.avfx", "not a particle system");
+
+    if (!ws.OpenAsset("VFX/First.avfx")) { CHECK(false); return; }
+    const i64 tool = ws.FindTool("Particle System");
+    if (tool < 0) { CHECK(false); return; }
+    ImGuiWindow* emitters = nullptr;
+    ImGuiWindow* stack = nullptr;
+    const auto draw = [&] {
+        const auto* parent = ImGui::GetCurrentWindowRead();
+        ImGui::PushID(static_cast<int>(tool));
+        const auto emitters_id = ImGui::GetID("emitters");
+        const auto stack_id = ImGui::GetID("stack");
+        ImGui::PopID();
+        ws.DrawTool(static_cast<usize>(tool));
+        emitters = stack = nullptr;
+        for (ImGuiWindow* child : parent->DC.ChildWindows) {
+            if (child->ChildId == emitters_id) emitters = child;
+            if (child->ChildId == stack_id) stack = child;
+        }
+    };
+    ui.Frame(draw);
+    ui.Frame(draw);
+    auto& io = ImGui::GetIO();
+    const auto click = [&](const ImGuiWindow* child, ImGuiID id) {
+        const auto clip = child->InnerClipRect;
+        for (f32 y = clip.Min.y + 3; y < clip.Max.y; y += 3) {
+            io.AddMousePosEvent(clip.Min.x + 70, y);
+            ui.Frame(draw);
+            if (ImGui::GetHoveredID() != id) continue;
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            ui.Frame(draw);
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            ui.Frame(draw);
+            return true;
+        }
+        CHECK(false);
+        return false;
+    };
+    const auto menu_open = [] {
+        return ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    };
+    const auto open_menu = [&](const char* emitter_name) {
+        if (!emitters || !stack) { CHECK(false); return false; }
+        if (!click(emitters, ImHashStr(emitter_name, 0, emitters->GetID(0)))) return false;
+        if (!click(stack, ImHashStr("##add", 0, stack->GetID(0)))) return false; // Spawn stage.
+        const bool open = menu_open();
+        CHECK(open);
+        return open;
+    };
+
+    if (!open_menu("First emitter")) return;
+    CHECK(!ws.OpenAsset("VFX/Broken.avfx"));
+    ui.Frame(draw);
+    CHECK(menu_open());
+    if (!ws.OpenAsset("VFX/Second.avfx")) { CHECK(false); return; }
+    ui.Frame(draw);
+    const bool dismissed = !menu_open();
+    CHECK(dismissed);
+    if (!dismissed) return;
+    // The new asset can still select its emitter and open its own module menu.
+    if (!open_menu("Second emitter")) return;
+
+    // If another tool replaces the particle menu, the editor must not close it.
+    if (!ws.OpenAsset("VFX/First.avfx")) { CHECK(false); return; }
+    ui.Frame([&] {
+        ImGui::OpenPopup("Unrelated popup");
+        draw();
+        CHECK(ImGui::IsPopupOpen("Unrelated popup"));
+        if (ImGui::BeginPopup("Unrelated popup")) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+    });
 }
 
 AETHER_TEST(Openers_ContentBrowserCreatesAndSelectsAtlasWithoutReplacingOne) {
@@ -600,13 +1166,18 @@ AETHER_TEST(Openers_TilemapsAndTilesetsOpenTheirEditor) {
     tileset.texture_height = 64;
     tileset.tile_width = tileset.tile_height = 16;
     CHECK(sprite2d::SaveTileset(paths.content / "Tilesets/Ground.atileset", tileset, &error));
-    assets::AssetGuid ground;
+    const auto invalid_tileset_file = paths.content / "Tilesets/Invalid.atileset";
+    CHECK(sprite2d::SaveTileset(invalid_tileset_file, tileset, &error));
+    assets::AssetGuid ground, invalid;
     {
         assets::AssetDatabase scan(paths.content);
         scan.Scan();
         const assets::AssetRecord* record = scan.FindByPath("Tilesets/Ground.atileset");
         CHECK(record != nullptr);
         if (record != nullptr) ground = record->guid;
+        const auto* invalid_record = scan.FindByPath("Tilesets/Invalid.atileset");
+        if (!invalid_record) { CHECK(false); return; }
+        invalid = invalid_record->guid;
     }
     sprite2d::TilemapData map;
     map.tileset = ground;
@@ -621,7 +1192,10 @@ AETHER_TEST(Openers_TilemapsAndTilesetsOpenTheirEditor) {
     broken.Resize(2, 2);
     broken.AddLayer("L");
     CHECK(sprite2d::SaveTilemap(paths.content / "Maps/Broken.atilemap", broken, &error));
+    broken.tileset = invalid;
+    CHECK(sprite2d::SaveTilemap(paths.content / "Maps/InvalidTileset.atilemap", broken, &error));
     EditorWorkspace ws(paths.file);
+    Write(invalid_tileset_file, "{invalid json");
 
     // The practice map has no backing asset. An invalid open leaves its edits
     // intact, but experimenting here must not block opening a real project map.
@@ -648,6 +1222,15 @@ AETHER_TEST(Openers_TilemapsAndTilesetsOpenTheirEditor) {
     CHECK(!ws.Tilemap().dirty());
     CHECK(ws.Tilemap().TilemapFile().filename() == "Level_02.atilemap");
 
+    // A registered tileset that cannot be parsed must not replace the current map.
+    const auto revision = ws.Tilemap().Revision();
+    CHECK(!ws.OpenAsset("Maps/InvalidTileset.atilemap", &error));
+    CHECK(error.find("Invalid.atileset") != std::string::npos && error.find("valid JSON") != std::string::npos);
+    CHECK(ws.Tilemap().Revision() == revision && !ws.Tilemap().dirty());
+    CHECK(ws.Tilemap().TilemapFile().filename() == "Level_02.atilemap" &&
+          ws.Tilemap().TilesetFile().filename() == "Ground.atileset");
+    CHECK(ws.Tilemap().Map().Get(0, 1, 2) == 7 && ws.Tilemap().GetTileset().tile_width == 16);
+
     // A tileset opens the map that uses it; one no map uses says so.
     CHECK(ws.OpenAsset("Tilesets/Ground.atileset", &error));
     CHECK(error.empty() && ShowingTool(ws, "Tilemap") && ws.Tilemap().Map().width == 6);
@@ -668,10 +1251,111 @@ AETHER_TEST(Openers_TilemapsAndTilesetsOpenTheirEditor) {
     CHECK(sprite2d::LoadTilemap(paths.content / "Maps/Level_02.atilemap", reread, &error));
     CHECK(reread.Get(0, 0, 0) == 3);
     CHECK(ws.OpenAsset("Maps/Third.atilemap", &error));
+    const auto third = ws.Tilemap().TilemapFile();
+    ws.Tilemap().brush = 5;
+    ws.Tilemap().Apply(1, 0);
+    const auto third_revision = ws.Tilemap().Revision();
+    // A shared tileset should focus the map already using it, not try to
+    // replace the map with the alphabetically first referencer.
+    CHECK(ws.OpenAsset("Tilesets/Ground.atileset", &error));
+    CHECK(error.empty() && ShowingTool(ws, "Tilemap"));
+    CHECK(ws.Tilemap().TilemapFile() == third && ws.Tilemap().Revision() == third_revision);
+    CHECK(ws.Tilemap().dirty() && ws.Tilemap().CanUndo() && ws.Tilemap().Map().Get(0, 1, 0) == 5);
 
     std::error_code ec;
     stdfs::remove_all(project, ec);
 }
+
+AETHER_TEST(Openers_DifferentTilemapResetsCanvasAndRuleSelection) {
+    using namespace sprite2d;
+    ProjectPaths paths;
+    const auto project = FreshProject("tilemap_switch_view", paths);
+    std::string error;
+    Tileset tiles;
+    tiles.texture_width = tiles.texture_height = 16;
+    std::array<i32, 16> variants{};
+    tiles.AddAutotile("First rule", variants);
+    tiles.AddAutotile("Second rule", variants);
+    if (!SaveTileset(paths.content / "First.atileset", tiles, &error)) { CHECK(false); return; }
+    tiles.autotiles[0].name = "New first";
+    tiles.autotiles[1].name = "New second";
+    if (!SaveTileset(paths.content / "Second.atileset", tiles, &error)) { CHECK(false); return; }
+    {
+        assets::AssetDatabase scan(paths.content);
+        scan.Scan();
+        const auto* first = scan.FindByPath("First.atileset");
+        const auto* second = scan.FindByPath("Second.atileset");
+        if (!first || !second) { CHECK(false); return; }
+        TilemapData map;
+        map.Resize(12, 8);
+        map.AddLayer("Ground");
+        map.tileset = first->guid;
+        if (!SaveTilemap(paths.content / "First.atilemap", map, &error)) { CHECK(false); return; }
+        map.Resize(3, 2);
+        map.tileset = second->guid;
+        if (!SaveTilemap(paths.content / "Second.atilemap", map, &error)) { CHECK(false); return; }
+    }
+    HeadlessImGui ui;
+    EditorWorkspace ws(paths.file);
+    if (!ws.OpenAsset("First.atilemap", &error)) { CHECK(false); return; }
+    auto& doc = ws.Tilemap();
+    ImVec2 lower_left;
+    ImGuiWindow* palette = nullptr;
+    const auto draw = [&] {
+        const auto* parent = ImGui::GetCurrentWindowRead();
+        ImGui::PushID(static_cast<int>(ws.Selected()));
+        const ImGuiID palette_id = ImGui::GetID("##left");
+        ImGui::PopID();
+        ws.DrawTool(ws.Selected());
+        for (ImGuiWindow* child : parent->DC.ChildWindows)
+            if (child->ChildId == palette_id) palette = child;
+        const auto padding = ImGui::GetStyle().WindowPadding;
+        lower_left = {ImGui::GetItemRectMin().x + padding.x + 8, ImGui::GetItemRectMax().y - padding.y - 8};
+    };
+    auto& io = ImGui::GetIO();
+    const auto move = [&](ImVec2 p) { io.AddMousePosEvent(p.x, p.y); ui.Frame(draw); };
+    const auto button = [&](ImGuiMouseButton which, bool down) { io.AddMouseButtonEvent(which, down); ui.Frame(draw); };
+    const auto click = [&] { button(ImGuiMouseButton_Left, true); button(ImGuiMouseButton_Left, false); };
+    ui.Frame(draw);
+    if (!palette) { CHECK(false); return; }
+    const ImGuiID second_rule = ImHashStr("##autotile", 0, palette->GetID(1001));
+    const auto clip = palette->InnerClipRect;
+    for (f32 y = clip.Min.y + 2; y < clip.Max.y; y += 4) {
+        move({clip.Min.x + 18, y});
+        if (ImGui::GetHoveredID() != second_rule) continue;
+        click();
+        break;
+    }
+    CHECK(doc.brush == AutotileCell(1));
+    const ImVec2 original_start{lower_left.x + 12, lower_left.y - 12};
+    move(original_start);
+    io.AddMouseWheelEvent(0, 2);
+    ui.Frame(draw);
+    button(ImGuiMouseButton_Middle, true);
+    move({original_start.x + 340, original_start.y - 120});
+    button(ImGuiMouseButton_Middle, false);
+
+    CHECK(!ws.OpenAsset("Missing.atilemap", &error));
+    CHECK(ws.OpenAsset("First.atilemap", &error));
+    move(original_start);
+    click();
+    CHECK(!doc.dirty() && !doc.CanUndo()); // same view is still panned away
+
+    if (!ws.OpenAsset("Second.atilemap", &error)) { CHECK(false); return; }
+    const auto capture = project / "switch-view.txt";
+    ui.Frame([&] { ImGui::LogToFile(0, capture.string().c_str()); draw(); ImGui::LogFinish(); });
+    std::ifstream in(capture);
+    const std::string log(std::istreambuf_iterator<char>(in), {});
+    in.close();
+    CHECK(log.find("Editing masks: New first") != std::string::npos);
+    CHECK(log.find("Editing masks: New second") == std::string::npos);
+    move({lower_left.x + 36, lower_left.y - 36});
+    click();
+    CHECK(doc.Map().Get(0, 1, 1) == 0 && doc.CanUndo());
+    std::error_code ec;
+    stdfs::remove_all(project, ec);
+}
+
 
 AETHER_TEST(Openers_EveryRegisteredTypeWithAnOpenerOpensHeadless) {
     ProjectPaths paths;
@@ -939,6 +1623,74 @@ AETHER_TEST(Openers_DroppedSpriteAtlasSurvivesStrictShipping) {
     CHECK(runtime_frame() == "frame_1");
 }
 
+AETHER_TEST(Openers_TilemapDropRefusesAnUnreadableTileset) {
+    ProjectPaths paths;
+    FreshProject("drop_invalid_tileset", paths);
+    const auto set_file = paths.content / "Ground.atileset";
+    sprite2d::Tileset tileset;
+    tileset.texture_width = tileset.texture_height = 16;
+    tileset.tile_width = tileset.tile_height = 8;
+    if (!sprite2d::SaveTileset(set_file, tileset)) { CHECK(false); return; }
+    assets::AssetDatabase database(paths.content);
+    database.Scan();
+    const auto* record = database.FindByPath("Ground.atileset");
+    if (!record) { CHECK(false); return; }
+
+    sprite2d::TilemapData map;
+    map.tileset = record->guid;
+    map.Resize(2, 2);
+    map.AddLayer("Ground");
+    map.Set(0, 0, 0, 4); // textureless collision maps may use IDs outside a render grid
+    if (!sprite2d::SaveTilemap(paths.content / "Ground.atilemap", map)) { CHECK(false); return; }
+    std::ofstream(set_file) << R"({"$type":"Tileset","texture_size":[16,16],"tile_size":[0,8]})";
+
+    SceneDocument scene;
+    scene.Commands().Clear();
+    const auto before = scene.Entities().size();
+    bool placed = true;
+    const auto error = PlaceContentAsset(scene, paths.content, "Ground.atilemap", Vec3{}, &placed);
+    CHECK(!placed && error.find("Ground.atileset") != std::string::npos && error.find("tile size is zero") != std::string::npos);
+    CHECK(scene.Entities().size() == before && !scene.CanUndo());
+
+    if (!sprite2d::SaveTileset(set_file, tileset)) { CHECK(false); return; }
+    PlaceContentAsset(scene, paths.content, "Ground.atilemap", Vec3{}, &placed);
+    CHECK(placed && scene.Entities().size() == before + 1 && scene.CanUndo());
+
+    map.Set(0, 1, 0, sprite2d::AutotileCell(0)); // no rule exists on this textureless tileset
+    if (!sprite2d::SaveTilemap(paths.content / "Ground.atilemap", map)) { CHECK(false); return; }
+    CHECK(scene.Undo() && !scene.CanUndo());
+    const auto missing_rule = PlaceContentAsset(scene, paths.content, "Ground.atilemap", Vec3{}, &placed);
+    CHECK(!placed && missing_rule.find("cell (1, 0) uses missing autotile rule 0") != std::string::npos);
+    CHECK(scene.Entities().size() == before && !scene.CanUndo() && scene.CanRedo());
+}
+
+AETHER_TEST(Openers_StrictShippingRejectsTilesetSolidIdsThePlayerCannotLoad) {
+    ProjectPaths paths;
+    FreshProject("tileset_solid_format_limit", paths);
+    WriteScene(paths.content / "Main.ascene");
+    std::string error;
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Main.ascene";
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    options.always_cook = {"Collision.atileset"};
+    options.output_dir = paths.root / "Good";
+    const auto path = paths.content / "Collision.atileset";
+    // Procedural collision-only tilesets may have no texture. The file limit
+    // still applies, even when there's no art grid to validate.
+    Write(path, R"({"$type":"Tileset","tile_size":[1,1],"solid":[1048575]})");
+    CHECK(cook::Cook(options).ok);
+    Write(path, R"({"$type":"Tileset","tile_size":[1,1],"solid":[1048576]})");
+    options.output_dir = paths.root / "Bad";
+    const auto result = cook::Cook(options);
+    CHECK(!result.ok && result.error.find("Collision.atileset: solid tile index 1048576 exceeds the tileset format limit") != std::string::npos);
+    CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+}
+
 AETHER_TEST(Openers_AuthoredTilemapWorksInAnIndependentStrictShippingPackage) {
     ProjectPaths paths;
     FreshProject("place_authored_tilemap", paths);
@@ -961,6 +1713,29 @@ AETHER_TEST(Openers_AuthoredTilemapWorksInAnIndependentStrictShippingPackage) {
     painted.Apply(2, 2);
     painted.SetSolid(3, true);
     if (!painted.Save(&error)) { CHECK(false); return; }
+
+    // Remove only the texture source; its metadata still names the same GUID.
+    {
+        SceneDocument drop;
+        const Entity keep_selected = drop.CreateEntity("Keep selected");
+        drop.CreateEntity("Redo candidate");
+        CHECK(drop.Undo());
+        drop.SetSelection({keep_selected});
+        const auto entities = drop.Entities();
+        const auto texture = paths.content / "Ground.png";
+        const auto held = paths.root.parent_path() / "Held Ground.png";
+        std::error_code move_error;
+        stdfs::rename(texture, held, move_error);
+        if (move_error) { CHECK(false); return; }
+        bool missing_placed = true;
+        const auto problem = PlaceContentAsset(drop, paths.content, "Ground.atilemap", Vec3{}, &missing_placed);
+        CHECK(!missing_placed && problem.find("Ground.atileset") != std::string::npos &&
+              problem.find("missing texture") != std::string::npos && problem.find("Ground.png") != std::string::npos);
+        CHECK(drop.Entities() == entities && drop.Selection() == std::vector<Entity>{keep_selected});
+        CHECK(drop.CanUndo() && drop.CanRedo());
+        stdfs::rename(held, texture, move_error);
+        if (move_error) { CHECK(false); return; }
+    }
 
     SceneDocument scene;
     scene.Commands().Clear();
@@ -1011,6 +1786,21 @@ AETHER_TEST(Openers_AuthoredTilemapWorksInAnIndependentStrictShippingPackage) {
     // A non-solid out-of-sheet tile would silently disappear even when the
     // tileset has no invalid flags. A strict package must reject that too.
     if (!sprite2d::SaveTilemap(map_path, bad_map, &error)) { CHECK(false); return; }
+    {
+        SceneDocument dropped;
+        dropped.Commands().Clear();
+        const auto original_count = dropped.Entities().size();
+        bool placed_bad = true;
+        const auto problem = PlaceContentAsset(dropped, paths.content, "Ground.atilemap", at, &placed_bad);
+        CHECK(!placed_bad && problem.find("layer 0 cell (2, 2) uses tile index 4 outside the 4-tile grid in Ground.atileset") != std::string::npos);
+        CHECK(dropped.Entities().size() == original_count && !dropped.CanUndo());
+
+        // Repainting to a valid index makes the exact same asset placeable.
+        CHECK(sprite2d::SaveTilemap(map_path, painted.Map(), &error));
+        PlaceContentAsset(dropped, paths.content, "Ground.atilemap", at, &placed_bad);
+        CHECK(placed_bad && dropped.Entities().size() == original_count + 1 && dropped.CanUndo());
+        if (!sprite2d::SaveTilemap(map_path, bad_map, &error)) { CHECK(false); return; }
+    }
     options.output_dir = paths.root.parent_path() / "Rejected Visible Tile";
     const auto painted_tile = cook::Package(options);
     CHECK(!painted_tile.ok && painted_tile.error.find(
@@ -1037,8 +1827,59 @@ AETHER_TEST(Openers_AuthoredTilemapWorksInAnIndependentStrictShippingPackage) {
     }
     CHECK(!rejected.ok && rejected.error.find("Ground.atileset: solid tile index 4 is outside its 4-tile grid") != std::string::npos);
     CHECK(!stdfs::exists(options.output_dir / "Paks/Game.apak"));
+    // An unused collision flag alone is a Shipping error. Restore valid
+    // paint and repair the tileset through the Tilemap diagnostic button.
+    bad_set.SetSolid(6, true);
     if (!sprite2d::SaveTilemap(map_path, painted.Map(), &error) ||
-        !sprite2d::SaveTileset(set_path, painted.GetTileset(), &error)) { CHECK(false); return; }
+        !sprite2d::SaveTileset(set_path, bad_set, &error)) { CHECK(false); return; }
+    options.output_dir = paths.root.parent_path() / "Rejected Unused Flags";
+    const auto unused_flags = cook::Package(options);
+    CHECK(!unused_flags.ok && unused_flags.error.find(
+          "Ground.atileset: solid tile index 4 is outside its 4-tile grid") != std::string::npos);
+    CHECK(!stdfs::exists(options.output_dir / "Paks/Game.apak"));
+    if (!painted.Load(map_path, set_path, &error)) { CHECK(false); return; }
+    painted.brush = 3;
+    const auto valid_paint = sprite2d::TilemapToJson(painted.Map());
+    {
+        HeadlessImGui ui;
+        TilemapPanel panel(painted);
+        CHECK(!panel.FindNextInvalidPaint() && !painted.dirty()); // no canvas cell to focus
+        ImGuiID clear_id = 0;
+        const auto draw = [&] {
+            clear_id = ImGui::GetID("Clear invalid collision flag");
+            panel.Draw();
+        };
+        ui.Frame(draw);
+        auto& io = ImGui::GetIO();
+        const auto click_clear = [&] {
+            for (float y = 45; y < 220; y += 4) {
+                for (float x = 16; x < 420; x += 24) {
+                    io.AddMousePosEvent(x, y);
+                    ui.Frame(draw);
+                    if (ImGui::GetHoveredID() != clear_id) continue;
+                    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+                    ui.Frame(draw);
+                    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+                    ui.Frame(draw);
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (!click_clear()) { CHECK(false); return; }
+        CHECK(!painted.GetTileset().IsSolid(4) && painted.GetTileset().IsSolid(6));
+        if (!click_clear()) { CHECK(false); return; } // next flag, without repeating the search
+        CHECK(!painted.GetTileset().IsSolid(6) && painted.GetTileset().IsSolid(3));
+        CHECK(painted.Undo() && !painted.GetTileset().IsSolid(4) && painted.GetTileset().IsSolid(6));
+        CHECK(painted.Undo() && !painted.dirty() && painted.GetTileset().IsSolid(4));
+        CHECK(painted.Redo() && painted.Redo() && painted.dirty());
+        CHECK(!painted.GetTileset().IsSolid(4) && !painted.GetTileset().IsSolid(6));
+        CHECK(painted.brush == 3 && sprite2d::TilemapToJson(painted.Map()) == valid_paint);
+    }
+    if (!painted.Save(&error)) { CHECK(false); return; }
+    options.output_dir = paths.root.parent_path() / "Repaired Collision Flags";
+    const auto repaired_flags = cook::Package(options);
+    CHECK(repaired_flags.ok && stdfs::exists(options.output_dir / "Paks/Game.apak"));
 
     // A missing autotile rule resolves to empty even on a solid layer.
     auto rule_map = painted.Map();
@@ -1051,6 +1892,13 @@ AETHER_TEST(Openers_AuthoredTilemapWorksInAnIndependentStrictShippingPackage) {
     CHECK(sprite2d::ResolveTile(rule_map, rule_set, 0, 5, 5) == sprite2d::kEmpty);
     if (!sprite2d::SaveTileset(set_path, rule_set, &error) ||
         !sprite2d::SaveTilemap(map_path, rule_map, &error)) { CHECK(false); return; }
+    SceneDocument rule_drop;
+    rule_drop.Commands().Clear();
+    const auto rule_drop_before = rule_drop.Entities().size();
+    bool placed_rule = true;
+    const auto rule_problem = PlaceContentAsset(rule_drop, paths.content, "Ground.atilemap", at, &placed_rule);
+    CHECK(!placed_rule && rule_problem.find("layer 0 cell (5, 5) uses missing autotile rule 1 in Ground.atileset") != std::string::npos);
+    CHECK(rule_drop.Entities().size() == rule_drop_before && !rule_drop.CanUndo());
     options.output_dir = paths.root.parent_path() / "Rejected Missing Autotile";
     const auto missing_rule = cook::Package(options);
     CHECK(!missing_rule.ok && missing_rule.error.find(
@@ -1059,6 +1907,8 @@ AETHER_TEST(Openers_AuthoredTilemapWorksInAnIndependentStrictShippingPackage) {
     rule_map.Set(0, 5, 5, sprite2d::AutotileCell(0));
     CHECK(sprite2d::ResolveTile(rule_map, rule_set, 0, 5, 5) == 3);
     if (!sprite2d::SaveTilemap(map_path, rule_map, &error)) { CHECK(false); return; }
+    PlaceContentAsset(rule_drop, paths.content, "Ground.atilemap", at, &placed_rule);
+    CHECK(placed_rule && rule_drop.Entities().size() == rule_drop_before + 1 && rule_drop.CanUndo());
 
     options.output_dir = paths.root.parent_path() / "Shipping";
     const auto staged = cook::Package(options);

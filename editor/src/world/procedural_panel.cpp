@@ -105,11 +105,13 @@ void ProceduralWorldPanel::DrawTerrainSettings(ProceduralWorldSettings& s, bool&
 void ProceduralWorldPanel::DrawRules(ProceduralWorldSettings& s, bool& changed) {
     if (s.rules.empty()) { ImGui::TextDisabled("No scatter rules."); }
     const std::vector<usize> counts = doc_.CountsByRule();
+    if (!s.rules.empty() && counts.empty()) ImGui::TextDisabled("Press Generate to refresh the rule counts.");
     selected_rule = std::min(selected_rule, s.rules.empty() ? 0 : s.rules.size() - 1);
     for (usize i = 0; i < s.rules.size(); ++i) {
-        char label[160];
-        std::snprintf(label, sizeof(label), "%s  (%zu)##rule%zu", s.rules[i].name.c_str(), i < counts.size() ? counts[i] : 0, i);
-        if (ImGui::Selectable(label, selected_rule == i)) selected_rule = i;
+        std::string label = s.rules[i].name;
+        if (i < counts.size()) label += "  (" + std::to_string(counts[i]) + ")";
+        label += "###rule" + std::to_string(i);
+        if (ImGui::Selectable(label.c_str(), selected_rule == i)) selected_rule = i;
     }
     if (ImGui::Button("Add rule")) doc_.AddRule(ScatterRule{.name = "New rule"});
     ImGui::SameLine();
@@ -203,10 +205,13 @@ void ProceduralWorldPanel::Draw() {
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Output")) {
+            const bool stale = doc_.Stale();
+            if (doc_.Generated() && stale)
+                ImGui::TextWrapped("Settings changed. Press Generate again to apply scatter or bake.");
             ImGui::BeginDisabled(!doc_.Generated() || terrain_ == nullptr);
             if (ImGui::Button("Apply terrain to the Terrain editor")) status_ = doc_.ApplyToTerrain(*terrain_) ? "Terrain sent to the Terrain editor." : "Nothing to apply.";
             ImGui::EndDisabled();
-            ImGui::BeginDisabled(!doc_.Generated() || foliage_ == nullptr);
+            ImGui::BeginDisabled(stale || foliage_ == nullptr);
             if (ImGui::Button("Apply scatter to the Foliage editor")) status_ = doc_.ApplyToFoliage(*foliage_) ? "Scatter sent to the Foliage editor." : "Nothing to apply.";
             ImGui::EndDisabled();
             ImGui::Separator();
@@ -226,7 +231,7 @@ void ProceduralWorldPanel::Draw() {
                 ImGui::SliderFloat("Wind direction", &bake_options.wind_direction_degrees, -180.0f, 180.0f, "%.0f deg");
                 ImGui::SliderFloat("Wind strength", &bake_options.wind_strength, 0.0f, 4.0f, "%.2f");
             }
-            ImGui::BeginDisabled(!doc_.Generated());
+            ImGui::BeginDisabled(stale);
             if (ImGui::Button("Bake to files")) {
                 bake_ = doc_.Bake(content_root, bake_options);
                 char line[512];

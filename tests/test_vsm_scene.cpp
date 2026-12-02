@@ -194,7 +194,7 @@ const char* Name(rhi::Backend backend) { return backend == rhi::Backend::Vulkan 
 // The sun's shadow from pages: asked for by the feedback, drawn once, kept while nothing moves, and the same shadow as the cascades' but crisper
 // close up, where the cascades' texel is coarser than a pixel.
 static void Vsm_PagesShadowTheSunAndAreKeptWhileNothingMoves(rhi::Backend backend) {
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("requested graphics backend is not built");
     const fs::path root = fs::temp_directory_path() / "aether_vsm_scene" / assets::ToString(assets::NewAssetGuid());
     const fs::path pak = CookScene(root, 1.6f);
     if (pak.empty()) return;
@@ -224,7 +224,7 @@ AETHER_TEST(Vsm_PagesShadowTheSunAndAreKeptWhileNothingMoves_Vulkan) { Vsm_Pages
 
 // A caster that moves has its pages redrawn, and the shadow follows it: the frame matches the cascades', which have no pages to keep right.
 static void Vsm_AMovingCasterRedrawsThePagesItReaches(rhi::Backend backend) {
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("requested graphics backend is not built");
     const fs::path root = fs::temp_directory_path() / "aether_vsm_scene" / assets::ToString(assets::NewAssetGuid());
     const fs::path pak = CookScene(root, 1.6f);
     if (pak.empty()) return;
@@ -264,7 +264,8 @@ AETHER_TEST(Vsm_AMovingCasterRedrawsThePagesItReaches_Vulkan) { Vsm_AMovingCaste
 
 // The two backends build and read the same pages.
 AETHER_TEST(Vsm_BothBackendsDrawTheSamePages) {
-    if (!rhi::IsBackendAvailable(rhi::Backend::D3D12) || !rhi::IsBackendAvailable(rhi::Backend::Vulkan)) return;
+    if (!rhi::IsBackendAvailable(rhi::Backend::D3D12) || !rhi::IsBackendAvailable(rhi::Backend::Vulkan))
+        AETHER_SKIP("cross-backend shadow comparison requires both D3D12 and Vulkan");
     const fs::path root = fs::temp_directory_path() / "aether_vsm_scene" / assets::ToString(assets::NewAssetGuid());
     const fs::path pak = CookScene(root, 1.6f);
     if (pak.empty()) return;
@@ -281,7 +282,7 @@ AETHER_TEST(Vsm_BothBackendsDrawTheSamePages) {
 // for it, and the frame is still the cascades' (its shadow comes from them). Drawing it into pages instead cost 8 to 12 ms a frame for a
 // 192k-vertex character, every frame, so this is the rule that keeps skinned casters affordable.
 static void Vsm_ADeformingCasterIsLeftToTheCascades(rhi::Backend backend) {
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("requested graphics backend is not built");
     const fs::path root = fs::temp_directory_path() / "aether_vsm_scene" / assets::ToString(assets::NewAssetGuid());
     const fs::path pak = CookScene(root, 1.6f, true);
     if (pak.empty()) return;
@@ -322,7 +323,7 @@ static SceneRun RunRayTraced(rhi::Backend backend, const fs::path& root, const f
 }
 
 static void RtShadows_MatchTheCascadesAndRebuildOnlyWhenACasterMoves(rhi::Backend backend) {
-    if (!rhi::IsBackendAvailable(backend)) return;
+    if (!rhi::IsBackendAvailable(backend)) AETHER_SKIP("requested graphics backend is not built");
     const fs::path root = fs::temp_directory_path() / "aether_rt_scene" / assets::ToString(assets::NewAssetGuid());
     const fs::path pak = CookScene(root, 1.6f);
     if (pak.empty()) return;
@@ -333,10 +334,9 @@ static void RtShadows_MatchTheCascadesAndRebuildOnlyWhenACasterMoves(rhi::Backen
     SetEnvironmentVariableForTest("AETHER_RENDER_VSM", "");
     const SceneRun still = RunRayTraced(backend, root, pak, kFrames);
     if (!still.rt.enabled) {
-        std::printf("    %s: no ray tracing here, skipped\n", Name(backend));
         std::error_code ignored;
         fs::remove_all(root, ignored);
-        return;
+        AETHER_SKIP("ray-traced shadows are not available on this device");
     }
     AETHER_CHECK(still.rt.instances >= 3); // the floor, the two boxes and the cube
     AETHER_CHECK(still.rt.rebuilds >= 1 && still.rt.rebuilds <= 2); // built when the casters appeared, not every frame

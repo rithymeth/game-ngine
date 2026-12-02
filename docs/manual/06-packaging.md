@@ -40,19 +40,41 @@ the project is moved to another platform. The same applies to content-relative
 `always_cook` entries and `--always` arguments. Keep a trailing separator
 when naming a folder, so the cooker includes its contents.
 
+### Ship localized HUD images
+
+Author the widget with the base image, such as `UI/logo.png`. Put the regional
+art alongside it, for example `Content/UI/logo.km-KH.png`. Add the exact
+variant path `UI/logo.km-KH.png` to the project's `always_cook` list along
+with any base assets not already referenced. Equivalently, add
+`--always UI/logo.km-KH.png` when packaging from the command line. The base
+asset and a matching language column in an `.astrings` file do not make the
+variant reachable by themselves.
+
+Verify the variant is listed in `Paks/CookManifest.json`, then launch the
+Shipping build and switch from English to Khmer and back without restarting.
+The widget should show the localized art while Khmer is selected; if no
+variant matches, it shows the base image. The headless smoke check does not
+verify this visual change.
+
 The smoke run starts the game from its own empty scratch folder outside the
 package, then removes only that folder. Relative output paths work, and
 parallel builds do not share smoke state. What `verify-package` checked is
-still what is there. `--smoke-frames <n>` runs longer than the default three.
+still what is there. Smoke passes only if the player exits successfully and
+reports the requested number of simulation frames. A custom `--player` used
+with smoke must support the current player's `--report --log-file` result.
+`--smoke-frames <n>` changes the default of three.
 If the packaged player does not exit within 60 seconds, the smoke check stops
 it and fails the command without deleting the package. Use
-`--smoke-timeout <seconds>` to change that limit.
+`--smoke-timeout <seconds>` to change that limit. Both options require
+`--smoke`; without it the command fails before writing a package.
 With `--key`, the smoke player receives the same key for that launch. You do
 not need to set `AETHER_PAK_KEY` yourself for the smoke test.
 
 On Linux or macOS build agents without graphics dependencies, configure with
 `-DAETHER_BUILD_WINDOWING=OFF -DAETHER_BUILD_VULKAN=OFF`. The resulting player
-requires `--headless` and cannot capture screenshots. For an end-to-end package
+requires `--headless` and cannot capture screenshots. When supplied to the player, `--frames`
+must be a positive integer; malformed values fail instead of silently running
+zero or unintended frames. For an end-to-end package
 check, build `aether_new aether_loc_tool aether_package aether_cook aether_pak
 aether_player`, then run `ctest --test-dir build -R '^packaged_project_headless_'
 --output-on-failure`. This builds strict Shipping packages, moves them to a
@@ -61,6 +83,24 @@ project moved aside. It covers all six starters when their required modules
 are enabled. It checks movement from input for every starter except Blank, and
 checks that the 3D packages include the models their scenes use. These checks
 do not verify rendered output.
+
+A Vulkan-enabled player can verify pixels without a window, even if built with
+`AETHER_BUILD_WINDOWING=OFF`. Run the package executable, not the editor:
+
+~~~sh
+./MyGame --offscreen --frames 12 --size 320x180 --screenshot frame.bmp --user-dir ./CaptureData
+~~~
+
+`--offscreen` advances a bounded simulation, renders with Vulkan and writes the
+last frame. It needs both `--frames` and `--screenshot`. It is separate from the
+simulation-only `--headless` mode. A missing Vulkan backend, unusable device or
+failed readback is an error, not a headless success. To check the relocated
+Shipping 2D starter end to end, run `tools/ci/test_packaged_project.py` with
+`--template platformer_2d --offscreen-pixels` and the six Vulkan-enabled,
+windowless build tools supplied through `--headless-build-tools`. The check
+requires tile, hero and background pixels in the captured image. A software
+Vulkan device is valid for pixel evidence, but does not prove physical GPU
+behavior or native window presentation.
 If the editor command layer is enabled, also build `aether_package_runner_smoke`.
 The Blank check then exercises the editor's Build and Package and Launch
 commands with a relative output path; no editor window is needed. In the
@@ -106,9 +146,11 @@ Set **Output folder** to the folder that contains `PackageManifest.json`.
 Verifying a saved package does not enable **Launch** in the editor.
 For a freshly staged game, **Smoke test** runs three headless frames from a
 temporary folder with isolated user data. It does not use or change the
-Launch arguments. The editor reports pass, exit failure, timeout, or
-cancellation in the build log. On failure, it also shows recent player
-warnings and errors. The temporary log is removed with the test data.
+Launch arguments. To pass, the player must exit cleanly and report exactly
+three completed frames once in its log. A clean exit alone is not a pass.
+A custom player must support the current `--report` and `--log-file` options.
+On failure, the build log also shows recent player warnings and errors.
+The temporary log is removed with the test data.
 This is not a graphics test. Use **Warnings and errors only** to hide normal
 build progress, and **Copy log** to copy the visible diagnostic text.
 
@@ -168,8 +210,18 @@ try {
 ```
 
 This offscreen Vulkan test reads a cooked frame and checks for tile, hero, and
-background pixels. It fails when Vulkan is unavailable in required mode;
-a headless skip is not graphical evidence. It does not replace the window check.
+background pixels. With no usable Vulkan device, it reports a skip unless
+pixels are required. `AETHER_TEST_REQUIRE_RUN=1` also rejects a skipped test.
+A headless skip is not graphical evidence and does not replace the window check.
+
+For the Shipping HUD atlas-growth, hit-bounds, font-fallback, and live
+localized-art checks, a build without Vulkan or D3D12 now reports `[SKIP]`,
+not `[PASS]`. To require that every case selected by a focused
+`AETHER_TEST_FILTER` runs, also set `AETHER_TEST_REQUIRE_RUN=1`. A filter
+that matches no cases fails regardless of this setting. The GPU parity and
+render-texture readback cases also skip when no usable backend is available.
+Strict mode checks explicit skips; it does not make a software adapter count
+as a physical GPU.
 
 Before the interactive check, open the built editor on a disposable
 `.aproject` and capture a bounded screenshot:
@@ -219,9 +271,22 @@ cook and play in two steps:
 refers to, and the folders on the **always cook** list), converts textures to
 block-compressed form, and writes `.apak` archives. `aether_player` mounts them
 and runs the game without the editor.
+`aether_cook`, `aether_package`, and `aether_pak create` accept
+`--compression auto|lz4|zstd|none`. Omit the option to keep automatic
+compression. Missing or unrecognized values are errors, not a fallback to
+`auto`.
 Cooked textures are cached by source content and cook settings in the project's
 `Intermediate/DerivedDataCache` folder. A repeat cook reuses unchanged texture
 output; `aether_cook` reports how many textures were reused and cooked.
+
+For opt-in virtual geometry asset preparation, pass `--clusters` to
+`aether_cook` or `aether_package`. It adds cluster hierarchies for eligible
+static primitives to the existing `.amesh` format, with separate cache entries
+from ordinary cooks. It may increase cook time and package size. When virtual
+geometry is separately enabled with `AETHER_VIRTUAL_GEOMETRY=1`, the player
+can use a matching multilevel hierarchy instead of building it at load time;
+other meshes use the runtime builder as before. Do not combine it with
+`aether_cook --no-imported`.
 
 For multiplayer games, `tools/package_server.sh` packages the same cook with the
 headless `aether_server` as a `.tar.gz` with SHA-256 checksums; see
@@ -366,14 +431,18 @@ their manifest, that the patch was built from the installed `build_id`, every
 patch file against the new manifest, and the minimum engine version when the
 patch keeps the installed player. It then patches a copy (`<dir>.staging`),
 checks the copy against the new manifest, and switches it in with two
-renames, keeping the old version as `<dir>.previous`. A refused patch leaves
-the install unchanged. `rollback` swaps `<dir>` and `<dir>.previous`, so you
+renames, keeping the old version as `<dir>.previous`. A patch can replace an
+old package directory with a file only if removing its old package files
+leaves no user files or folders in the way. A refused patch leaves the
+install unchanged. `rollback` swaps `<dir>` and `<dir>.previous`, so you
 can run it again to return to the update. If the machine stops between the
 two renames, the next `apply` or `rollback` finishes the switch.
 The player writes saves and settings to the user folder (`--user-dir`, or the
 OS's folder), outside the install. Files inside the install that the manifest
 doesn't list (a `Saved/` folder, for example) are copied over on both apply and
-rollback.
+rollback. If a patch would overwrite a file that the installed release
+doesn't own, the updater names the conflicting file and leaves the install
+unchanged. Move that file aside before retrying.
 
 Install the system Vulkan loader (`libvulkan1` on Ubuntu) to run the player,
 including `--headless`. The manifest's `runtime_dependencies` lists the

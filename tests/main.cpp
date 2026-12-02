@@ -1,7 +1,7 @@
 #include <cstdlib>
-#include <cerrno>
 #include "test_framework.h"
 
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -108,84 +108,53 @@ LONG WINAPI OnUnhandledException(EXCEPTION_POINTERS* info) {
 // Every test that writes scratch state asks the system for a temp directory and uses a fixed name inside
 // it, so a file left behind by a failed run can fail the next one before its logic executes. Give each run
 // a private directory and point the temp environment at it: one place instead of 150 test-side helpers.
-// A run that is killed -- a crash, a timeout, a stopped process -- never reaches RemoveRunDirectory, so its directory stays
-// behind. A live run owns the directory named after its own process id, so any other aether-tests-<pid> under the same root
-// belongs to a process that is gone and can be removed before this run creates its own.
-bool ProcessIsAlive(unsigned long process_id) {
-#if defined(_WIN32)
-    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, process_id);
-    if (process == nullptr) return GetLastError() == ERROR_ACCESS_DENIED; // exists but not ours to inspect
-    const DWORD wait = WaitForSingleObject(process, 0);
-    CloseHandle(process);
-    return wait == WAIT_TIMEOUT;
-#else
-    return std::filesystem::exists("/proc/" + std::to_string(process_id));
-#endif
-}
-
-void SweepStaleRunDirectories(const std::filesystem::path& root) {
-    if (root.empty()) return;
-    std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator(root, error)) {
-        if (error) return;
-        if (!entry.is_directory(error)) continue;
-        const std::string name = entry.path().filename().string();
-        const std::string prefix = "aether-tests-";
-        if (name.rfind(prefix, 0) != 0) continue;
-        const std::string pid_text = name.substr(prefix.size());
-        if (pid_text.empty() || pid_text.find_first_not_of("0123456789") != std::string::npos) continue;
-        if (ProcessIsAlive(static_cast<unsigned long>(std::stoul(pid_text)))) continue;
-        std::error_code remove_error;
-        std::filesystem::remove_all(entry.path(), remove_error);
+// A PID is only a diagnostic label: two containers can share a scratch root with unrelated PID
+// namespaces. Claim a fresh leaf atomically and never scan or remove directories owned by other runs.
+// A killed run can leave its leaf behind; remove such remnants only after all users of the root have stopped.
+std::filesystem::path ClaimRunDirectory(const std::filesystem::path& root, std::error_code& error) {
+    const auto absoluteRoot = std::filesystem::absolute(root, error);
+    if (error) return {};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto prefix = "aether-tests-" + std::to_string(ProcessId()) + "-" + std::to_string(stamp) + "-";
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        const auto leaf = absoluteRoot / (prefix + std::to_string(attempt));
+        if (std::filesystem::create_directory(leaf, error)) return leaf;
+        // An existing directory can return false without an error; other existing entry types can set file_exists.
+        if (error && error != std::errc::file_exists) return {};
     }
+    error = std::make_error_code(std::errc::file_exists);
+    return {};
 }
 
 std::filesystem::path PrepareRunDirectory() {
     std::error_code error;
-    // AETHER_TEST_TEMP_DIR keeps scratch state off the system disk. CMake's aether_test_scratch_dir sets it for the ctest
-    // entries; this honours it when the test binary is run directly too, which is how a developer usually runs it and is
-    // why a machine can end up with scratch on one drive and the system temp on another.
-    std::filesystem::path root;
+    // Honour the configured scratch drive for direct calls as well as the temp environment set by CTest.
     if (const char* configured = std::getenv("AETHER_TEST_TEMP_DIR"); configured != nullptr && *configured != '\0') {
-        root = std::filesystem::path(configured);
+        const std::filesystem::path root(configured);
         std::filesystem::create_directories(root, error);
-        if (error) {
-            std::fprintf(stderr, "AETHER_TEST_TEMP_DIR=%s could not be used (%s); falling back to the system temp\n",
-                         configured, error.message().c_str());
-            root.clear();
-            error.clear();
+        if (!error) {
+            const auto leaf = ClaimRunDirectory(root, error);
+            if (!leaf.empty()) return leaf;
         }
+        std::fprintf(stderr, "AETHER_TEST_TEMP_DIR=%s could not be used (%s); falling back to the system temp\n",
+                     configured, error.message().c_str());
     }
-    if (root.empty()) {
-        root = std::filesystem::temp_directory_path(error);
-        if (error) root = std::filesystem::current_path(error);
-        if (error) return {};
+    auto root = std::filesystem::temp_directory_path(error);
+    if (error) root = std::filesystem::current_path(error);
+    if (!error) {
+        const auto leaf = ClaimRunDirectory(root, error);
+        if (!leaf.empty()) return leaf;
     }
-    SweepStaleRunDirectories(root);
-    const auto dir = root / ("aether-tests-" + std::to_string(ProcessId()));
-    // A directory left by a killed run of this same process id is stale by definition.
-    std::filesystem::remove_all(dir, error);
-    error.clear();
-    if (!std::filesystem::create_directories(dir, error) && !std::filesystem::exists(dir, error)) {
-        // Returning empty silently left every writing test pointed at the system temp directory, which is the one thing
-        // this function exists to prevent -- a file from an earlier run then fails a later one before its logic runs.
-        std::fprintf(stderr, "scratch directory %s could not be created (%s, errno=%d); writing tests will use %s\n",
-                     dir.string().c_str(), error.message().c_str(), errno,
-                     std::filesystem::temp_directory_path(error).string().c_str());
-        return {};
-    }
-    return dir;
+    std::fprintf(stderr, "Could not create a private test scratch directory under %s (%s); tests were not run\n",
+                 root.string().c_str(), error.message().c_str());
+    return {};
 }
 
-void PointTempEnvironmentAt(const std::filesystem::path& dir) {
-    if (dir.empty()) return;
+bool PointTempEnvironmentAt(const std::filesystem::path& dir) {
 #if defined(_WIN32)
-    _wputenv_s(L"TEMP", dir.c_str());
-    _wputenv_s(L"TMP", dir.c_str());
+    return _wputenv_s(L"TEMP", dir.c_str()) == 0 && _wputenv_s(L"TMP", dir.c_str()) == 0;
 #else
-    setenv("TMPDIR", dir.c_str(), 1);
-    setenv("TMP", dir.c_str(), 1);
-    setenv("TEMP", dir.c_str(), 1);
+    return setenv("TMPDIR", dir.c_str(), 1) == 0 && setenv("TMP", dir.c_str(), 1) == 0 && setenv("TEMP", dir.c_str(), 1) == 0;
 #endif
 }
 
@@ -216,7 +185,12 @@ int main() {
 #endif
     // Before any test runs, so every test's scratch state is private to this run.
     const std::filesystem::path runDirectory = PrepareRunDirectory();
-    PointTempEnvironmentAt(runDirectory);
+    if (runDirectory.empty()) return 1;
+    if (!PointTempEnvironmentAt(runDirectory)) {
+        std::fprintf(stderr, "Could not set the private test scratch environment; tests were not run\n");
+        RemoveRunDirectory(runDirectory);
+        return 1;
+    }
     const int failures = aether::test::RunAll();
     RemoveRunDirectory(runDirectory);
     return failures;

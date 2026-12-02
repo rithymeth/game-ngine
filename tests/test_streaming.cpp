@@ -120,6 +120,51 @@ AETHER_TEST(Streaming_Partition) {
     CHECK(other.GetComponent<IdComponent>(copy)->guid == level.world.GetComponent<IdComponent>(level.crate1)->guid);
 }
 
+AETHER_TEST(Streaming_PartitionKeepsTheWholeSourceRigResident) {
+    RegisterStreamingComponents();
+    World authored;
+    const EntityGuid rig = NewEntityGuid(), mount = NewEntityGuid(), camera = NewEntityGuid();
+    authored.CreateEntity(IdComponent{rig}, At(130, 0));
+    authored.CreateEntity(IdComponent{mount}, At(4, 0), Parent{rig});
+    authored.CreateEntity(IdComponent{camera}, At(2, 32), Parent{mount}, StreamingSource{0.0f, false});
+    authored.CreateEntity(IdComponent{NewEntityGuid()}, At(145, 32));
+    authored.CreateEntity(IdComponent{NewEntityGuid()}, At(10, 32));
+
+    PartitionSettings settings;
+    settings.cell_size = 64.0f;
+    const PartitionResult partition = PartitionWorld(authored, settings);
+    CHECK(partition.index.persistent_count == 3);
+    const CellInfo* nearby = partition.index.Find({2, 0});
+    CHECK(nearby != nullptr && nearby->entity_count == 1); // unrelated prop only
+    CHECK(partition.cells.size() == 2);
+
+    World game;
+    CHECK(LoadSceneFromMemory(game, partition.persistent));
+    GuidIndex guids;
+    guids.Rebuild(game);
+    const Entity loaded_camera = guids.Find(game, camera);
+    const Entity loaded_mount = guids.Find(game, mount);
+    const Entity loaded_rig = guids.Find(game, rig);
+    CHECK(!loaded_camera.IsNull() && !loaded_mount.IsNull() && !loaded_rig.IsNull());
+    if (loaded_camera.IsNull() || loaded_mount.IsNull() || loaded_rig.IsNull()) return;
+    CHECK(GetParent(game, guids, loaded_camera) == loaded_mount && GetParent(game, guids, loaded_mount) == loaded_rig);
+    auto* source = game.GetComponent<StreamingSource>(loaded_camera);
+    CHECK(source != nullptr && !source->enabled);
+    if (source == nullptr) return;
+    WorldStreamer streamer(game, partition.index, [&](const CellCoord& coord, std::vector<u8>& bytes) {
+        const auto found = partition.cells.find(coord);
+        if (found == partition.cells.end()) return false;
+        bytes = found->second;
+        return true;
+    }, &guids);
+    streamer.Update();
+    CHECK(streamer.LoadedCells().empty());
+    source->enabled = true; // a resident camera can be activated later
+    streamer.Update();
+    CHECK(streamer.LoadedCells() == std::vector<CellCoord>{CellCoord{2, 0}});
+    CHECK(HasEntityAt(game, 145.0f));
+}
+
 AETHER_TEST(Streaming_StreamsAroundSources) {
     Level level;
     PartitionSettings s;
@@ -270,6 +315,18 @@ AETHER_TEST(Streaming_FilesAndFloatingOrigin) {
     std::filesystem::remove_all(dir);
 }
 
+AETHER_TEST(Streaming_FileLoaderRejectsNonFilesAndPreservesOutput) {
+    const auto dir = std::filesystem::temp_directory_path() / "streaming_invalid_cell";
+    std::filesystem::create_directories(CellFile(dir, {1, 0}));
+    auto load = WorldStreamer::FileLoader(dir);
+    const std::vector<u8> sentinel{0xAA, 0x00, 0xFF};
+    auto out = sentinel;
+    CHECK(!load({0, 0}, out)); // missing file
+    CHECK(out == sentinel);
+    CHECK(!load({1, 0}, out)); // an unreadable cell must not throw out of an async task
+    CHECK(out == sentinel);
+}
+
 namespace {
 // A manual-step executor: tasks queue until the test runs them, standing in for a worker thread.
 struct ManualExecutor {
@@ -310,6 +367,50 @@ AETHER_TEST(Streaming_AsyncReadsApplyOnUpdate) {
     CHECK(streamer.InFlight() == 0);
 }
 
+AETHER_TEST(Streaming_ParentedSourceUsesHierarchyBeforeFloatingOrigin) {
+    RegisterStreamingComponents();
+    World source;
+    for (const f32 x : {10.0f, 140.0f, 270.0f}) {
+        source.CreateEntity(IdComponent{NewEntityGuid()}, At(x, 32));
+    }
+    PartitionSettings settings;
+    settings.cell_size = 64.0f;
+    const PartitionResult partition = PartitionWorld(source, settings);
+    CHECK(partition.cells.size() == 3);
+
+    const auto run = [&](bool async, f64 offset, bool indexed, CellCoord expected) {
+        World game;
+        const EntityGuid rig_id = NewEntityGuid();
+        game.CreateEntity(IdComponent{rig_id}, At(130, 0));
+        game.CreateEntity(At(4, 32), Parent{rig_id}, StreamingSource{0.0f, true});
+        GuidIndex guids;
+        guids.Rebuild(game);
+        std::vector<CellCoord> requested;
+        WorldStreamer streamer(game, partition.index, [&](const CellCoord& cell, std::vector<u8>& bytes) {
+            requested.push_back(cell);
+            const auto found = partition.cells.find(cell);
+            if (found == partition.cells.end()) return false;
+            bytes = found->second;
+            return true;
+        }, indexed ? &guids : nullptr);
+        streamer.SetOriginOffset({offset, 0, 0});
+        ManualExecutor exec;
+        if (async) streamer.SetExecutor(exec.Get());
+        streamer.Update();
+        if (async) {
+            CHECK(streamer.LoadedCells().empty() && exec.tasks.size() == 1);
+            exec.RunAll();
+            streamer.Update();
+        }
+        CHECK(requested == std::vector<CellCoord>{expected});
+        CHECK(streamer.LoadedCells() == std::vector<CellCoord>{expected});
+    };
+
+    run(false, 0, true, {2, 0});  // 130 + 4 = 134
+    run(true, 128, true, {4, 0}); // 128 + 130 + 4 = 262
+    run(false, 128, false, {2, 0}); // no GUID index: legacy local position plus offset
+}
+
 AETHER_TEST(Streaming_AsyncDropsCellsNoLongerWanted) {
     Level level;
     PartitionSettings s;
@@ -335,6 +436,83 @@ AETHER_TEST(Streaming_AsyncDropsCellsNoLongerWanted) {
     streamer.Update();
     CHECK(streamer.State({0, 0}) == CellState::Unloaded && streamer.LoadedCells().empty());
     CHECK(streamer.InFlight() == 0);
+}
+
+AETHER_TEST(Streaming_AsyncReadQueueKeepsPendingCellsWhileFull) {
+    Level level;
+    const PartitionResult partition = PartitionWorld(level.world, {});
+    World game;
+    std::vector<CellCoord> requested;
+    WorldStreamer streamer(game, partition.index, [&](const CellCoord& cell, std::vector<u8>& bytes) {
+        requested.push_back(cell);
+        const auto found = partition.cells.find(cell);
+        if (found == partition.cells.end()) return false;
+        bytes = found->second;
+        return true;
+    });
+    ManualExecutor exec;
+    streamer.SetExecutor(exec.Get());
+    streamer.max_inflight_reads = 1;
+    for (const i32 x : {0, 1, 3}) streamer.Pin({x, 0});
+
+    for (int i = 0; i < 3; ++i) {
+        streamer.Update();
+        CHECK(exec.tasks.size() == 1 && streamer.InFlight() == 1);
+        CHECK(streamer.PendingLoads() == 2 && requested.empty() && streamer.LoadedCells().empty());
+    }
+    exec.RunAll();
+    streamer.Update();
+    CHECK(requested == std::vector<CellCoord>{CellCoord{0, 0}});
+    CHECK(streamer.State({0, 0}) == CellState::Loaded && streamer.PendingLoads() == 1);
+    CHECK(exec.tasks.size() == 1 && streamer.InFlight() == 1);
+    exec.RunAll();
+    streamer.Update();
+    exec.RunAll();
+    streamer.Update();
+    CHECK(requested == std::vector<CellCoord>{CellCoord{0, 0}, CellCoord{1, 0}, CellCoord{3, 0}});
+    CHECK(streamer.LoadedCells() == requested && streamer.InFlight() == 0 && streamer.PendingLoads() == 0);
+}
+
+AETHER_TEST(Streaming_AsyncFailuresStillUseTheLoadBudget) {
+    Level level;
+    PartitionSettings settings;
+    settings.cell_size = 64.0f;
+    const PartitionResult partition = PartitionWorld(level.world, settings);
+    constexpr CellCoord unreadable{0, 0}, malformed{1, 0}, valid{3, 0};
+    World game;
+    WorldStreamer streamer(game, partition.index, [&](const CellCoord& cell, std::vector<u8>& bytes) {
+        if (cell == unreadable) return false;
+        if (cell == malformed) {
+            bytes = {0, 1, 2}; // readable but not a scene
+            return true;
+        }
+        const auto found = partition.cells.find(cell);
+        if (found == partition.cells.end()) return false;
+        bytes = found->second;
+        return true;
+    });
+    ManualExecutor exec;
+    streamer.SetExecutor(exec.Get());
+    streamer.max_loads_per_update = 1;
+    streamer.Pin(unreadable);
+    streamer.Pin(malformed);
+    streamer.Pin(valid);
+    streamer.Update();
+    CHECK(exec.tasks.size() == 3);
+    exec.RunAll();
+
+    streamer.Update();
+    CHECK(streamer.State(unreadable) == CellState::Failed);
+    CHECK(streamer.State(malformed) == CellState::Unloaded && streamer.State(valid) == CellState::Unloaded);
+    CHECK(streamer.Problems().size() == 1 && streamer.InFlight() == 2 && streamer.PendingLoads() == 2);
+
+    streamer.Update();
+    CHECK(streamer.State(malformed) == CellState::Failed && streamer.State(valid) == CellState::Unloaded);
+    CHECK(streamer.Problems().size() == 2 && streamer.InFlight() == 1 && streamer.PendingLoads() == 1);
+
+    streamer.Update();
+    CHECK(streamer.State(valid) == CellState::Loaded && HasEntityAt(game, 200.0f));
+    CHECK(streamer.Problems().size() == 2 && streamer.InFlight() == 0 && streamer.PendingLoads() == 0);
 }
 
 AETHER_TEST(Streaming_AsyncEntityBudgetSpreadsApplies) {

@@ -4,6 +4,8 @@
 #include "aether/reflection/reflection.h"
 
 #include <array>
+#include <span>
+#include <vector>
 
 namespace aether::input {
 
@@ -121,6 +123,8 @@ enum class Key : u16 {
     GamepadRightStickY,
     GamepadLeftTrigger,
     GamepadRightTrigger,
+    LeftSuper,
+    RightSuper,
     Count
 };
 
@@ -141,30 +145,83 @@ Key KeyFromName(std::string_view name); // Key::None if unknown
 // platform (window messages, XInput) or by tests with synthetic events.
 class InputState {
 public:
-    void SetButton(Key key, bool down) { values_[Index(key)] = down ? 1.0f : 0.0f; }
-    void SetAxis(Key key, f32 value) { values_[Index(key)] = value; }
+    void SetButton(Key key, bool down) { SetAxis(key, down ? 1.0f : 0.0f); }
+    void SetAxis(Key key, f32 value) {
+        values_[Index(key)] = value;
+        if (key == Key::MouseWheel) {
+            wheel_samples_.clear();
+            wheel_without_position_ = value;
+        }
+    }
     // Mouse movement and wheel accumulate over the frame.
     void AddMouseDelta(f32 dx, f32 dy) {
         values_[Index(Key::MouseX)] += dx;
         values_[Index(Key::MouseY)] += dy;
     }
-    void AddWheel(f32 delta) { values_[Index(Key::MouseWheel)] += delta; }
+    // Keep each wheel delta at the cursor's position and its order relative
+    // to pointer transitions, while exposing the sum as a gameplay axis.
+    struct WheelSample {
+        f32 x, y, delta;
+        usize preceding_pointers = 0;
+        usize order = 0;
+    };
+    void AddWheel(f32 delta) {
+        if (delta == 0.0f) return;
+        values_[Index(Key::MouseWheel)] += delta;
+        const auto& mouse = pointers_[0];
+        if (mouse.active) wheel_samples_.push_back({mouse.x, mouse.y, delta, pointer_samples_.size(), sample_order_++});
+        else wheel_without_position_ += delta;
+    }
+    std::span<const WheelSample> WheelSamples() const { return wheel_samples_; }
+    f32 WheelWithoutPosition() const { return wheel_without_position_; }
+
+    // Committed printable Unicode or an ordered UI edit, accept, or Tab edge.
+    // Other keyboard controls remain device snapshots.
+    struct TextSample {
+        u32 codepoint;
+        usize preceding_pointers, order;
+        Key key = Key::None;
+        bool down = false;
+        bool shift = false; // sampled at the key edge, not at frame end
+    };
+    void AddTextSample(u32 codepoint) {
+        if (codepoint < 0x20 || codepoint == 0x7F || (codepoint >= 0xD800 && codepoint <= 0xDFFF) || codepoint > 0x10FFFF) return;
+        text_samples_.push_back({codepoint, pointer_samples_.size(), sample_order_++});
+    }
+    void AddTextKeyTransition(Key key, bool down) {
+        if ((key != Key::Backspace && key != Key::Delete && key != Key::Enter && key != Key::Tab) || IsDown(key) == down) return;
+        const bool shift = IsDown(Key::LeftShift) || IsDown(Key::RightShift);
+        text_samples_.push_back({0, pointer_samples_.size(), sample_order_++, key, down, shift});
+    }
+    std::span<const TextSample> TextSamples() const { return text_samples_; }
 
     f32 Value(Key key) const { return values_[Index(key)]; }
     bool IsDown(Key key) const { return values_[Index(key)] >= 0.5f; }
 
-    // After the frame's input has been processed: resets per-frame deltas.
+    // After frame input has been processed: resets deltas and ordered samples.
     void EndFrame() {
         for (Key key : {Key::MouseX, Key::MouseY, Key::MouseWheel}) {
-            values_[Index(key)] = 0.0f;
+            SetAxis(key, 0.0f);
         }
+        pointer_samples_.clear();
+        text_samples_.clear();
+        sample_order_ = 0;
     }
     // Everything released and centred (e.g. the window lost focus).
     void Clear() {
         values_.fill(0.0f);
         pointers_ = {};
         touch_ids_ = {};
+        pointer_samples_.clear();
+        text_samples_.clear();
+        sample_order_ = 0;
+        wheel_samples_.clear();
+        wheel_without_position_ = 0.0f;
+        ++clear_generation_;
     }
+    // Lets consumers distinguish a device reset from an ordinary release,
+    // even when new input arrives before the next update.
+    u64 ClearGeneration() const { return clear_generation_; }
 
     // --- Pointers ------------------------------------------------------------------------
     // Where the pointers are, in window pixels: the mouse is pointer 0 (always there; `down` follows its left button), and each touch takes
@@ -180,6 +237,17 @@ public:
     void SetPointer(usize index, f32 x, f32 y, bool down, bool active) {
         if (index < kMaxPointers) pointers_[index] = {x, y, down, active};
     }
+    // A platform event also records changes in arrival order so a complete
+    // click, drag, or tap between two ticks does not collapse to a snapshot.
+    struct PointerSample { usize index; Pointer pointer; };
+    void AddPointerSample(usize index, f32 x, f32 y, bool down, bool active) {
+        if (index >= kMaxPointers) return;
+        const Pointer& before = pointers_[index];
+        if (before.x == x && before.y == y && before.down == down && before.active == active) return;
+        SetPointer(index, x, y, down, active);
+        pointer_samples_.push_back({index, pointers_[index]});
+    }
+    std::span<const PointerSample> PointerSamples() const { return pointer_samples_; }
     // The slot (1 ..) a touch id uses: its own if it has one, else (with `create`) the lowest free one; -1 if none is free or it has none.
     i32 TouchSlot(u32 touch_id, bool create) {
         for (usize i = 1; i < kMaxPointers; ++i) {
@@ -212,6 +280,12 @@ private:
     std::array<f32, kKeyCount> values_{};
     std::array<Pointer, kMaxPointers> pointers_{};
     std::array<TouchId, kMaxPointers> touch_ids_{};
+    std::vector<PointerSample> pointer_samples_;
+    std::vector<TextSample> text_samples_;
+    usize sample_order_ = 0;
+    u64 clear_generation_ = 0;
+    std::vector<WheelSample> wheel_samples_;
+    f32 wheel_without_position_ = 0.0f;
 };
 
 } // namespace aether::input
@@ -325,5 +399,7 @@ AETHER_ENUM(aether::input::Key, 1,
     AETHER_ENUM_VALUE(GamepadRightStickX),
     AETHER_ENUM_VALUE(GamepadRightStickY),
     AETHER_ENUM_VALUE(GamepadLeftTrigger),
-    AETHER_ENUM_VALUE(GamepadRightTrigger)
+    AETHER_ENUM_VALUE(GamepadRightTrigger),
+    AETHER_ENUM_VALUE(LeftSuper),
+    AETHER_ENUM_VALUE(RightSuper)
 )

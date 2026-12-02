@@ -209,7 +209,7 @@ shows:
 | Window | Contents |
 |---|---|
 | Workspaces (a strip above the toolbar, not a dock) | World, Script, Blueprint, Animation, AI, Audio, UI, Material, Sequence, Network and Profiler, each an icon and its name, the tool's category color on the icon; the active one is a lit pill with an accent underline. A click opens that workspace's tool in Editor. |
-| Tools | The search box and every tool by category, each row with a category-colored badge, its name and one line saying what it is for (the full sentence is also the hover tooltip). |
+| Tools | The search box and every tool by category, each row one line: a category-colored badge and the name. The sentence saying what it is for is the hover tooltip, so a narrow column does not cut it off. |
 | Editor | The selected tool's name, category and description, a **Pop out** button, and the tool itself. |
 | Debug | Console and Profiler as tabs. |
 
@@ -458,7 +458,9 @@ asset editor is focused once those documents adopt the contract in Stage 6.
   Along the top right: the gizmo's space (Local/World), the snap step for
   the current tool ("Snap 1 m", "Snap 15 deg", "Snap 0.1", "Snap off") and
   the grid ("Grid on"/"Grid off"). Along the bottom left, the selection
-  ("BP_Player · Selected", or "Nothing selected"); along the bottom right,
+  ("BP_Player · Selected", or "Nothing selected"). With nothing selected the
+  picture also says how to start: click an object or its name, right-drag to
+  look, WASD to fly. Along the bottom right,
   the scene's counts ("24 entities · 88 draw calls · 123456 triangles ·
   GPU 2.4 ms · 120 FPS"),
   where the draw count, the triangle count and the GPU time appear only
@@ -980,8 +982,10 @@ will happen) before release. Invalid targets show a "no" cursor.
 - If the editor ends without a normal quit (a crash, a kill), the next launch on the same project
   offers to recover the autosave: *Recover the autosave* (the scene comes back dirty, under its own
   name, and the file on disk is untouched until it is saved), *Discard it*, or *Not now*.
-- Target, not yet built: one dialog listing every unsaved asset with checkboxes. Today the prompt
-  covers the scene document; the other asset editors keep their own documents and do not ask.
+- Closing lists every unsaved document that already has a file (the scene is listed even when it is
+  still untitled) with a checkbox, checked by default. *Save and quit* writes the checked ones and
+  leaves the others on disk as they are. A document that has never been saved to a file, other than
+  the scene, is not in the list: there is nowhere to write it until Save As.
 - The quit prompt asks the active document through the `EditorDocument` contract (kind, name,
   `IsDirty()`), not the Scene panel directly. A panel may front `Save()` with its own naming
   defaults and overwrite check -- the Scene toolbar does -- but the document is what changes.

@@ -1,10 +1,13 @@
 #include "aether/sprite2d/tilemap.h"
+#include "aether/assets/tileset_format.h"
 #include "aether/core/json_util.h"
 
 #include "aether/platform/filesystem.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <fstream>
 #include <limits>
 
 namespace aether::sprite2d {
@@ -12,6 +15,35 @@ namespace aether::sprite2d {
 namespace {
 constexpr int kTilesetFormatVersion = 1;
 constexpr int kTilemapFormatVersion = 1;
+constexpr usize kMaxTilemapCells = 16u * 1024u * 1024u;
+
+bool ReadUnsigned(const nlohmann::json& value, u32& out, u32 maximum = std::numeric_limits<u32>::max()) {
+    if (!value.is_number_integer() ||
+        (!value.is_number_unsigned() && value.get<i64>() < 0)) return false;
+    const u64 n = value.get<u64>();
+    if (n > maximum) return false;
+    out = static_cast<u32>(n);
+    return true;
+}
+
+bool ReadSigned(const nlohmann::json& value, i32& out) {
+    if (const auto* n = value.get_ptr<const nlohmann::json::number_integer_t*>()) {
+        if (*n < std::numeric_limits<i32>::min() || *n > std::numeric_limits<i32>::max()) return false;
+        out = static_cast<i32>(*n);
+        return true;
+    }
+    if (const auto* n = value.get_ptr<const nlohmann::json::number_unsigned_t*>()) {
+        if (*n > static_cast<u64>(std::numeric_limits<i32>::max())) return false;
+        out = static_cast<i32>(*n);
+        return true;
+    }
+    return false;
+}
+
+std::string LayerCellCountError(const TileLayer& layer, usize expected) {
+    return "layer '" + layer.name + "' has " + std::to_string(layer.cells.size()) + " cells, not " +
+           std::to_string(expected);
+}
 } // namespace
 
 u32 Tileset::Columns() const {
@@ -36,16 +68,18 @@ u32 Tileset::TileCount() const {
 }
 
 bool Tileset::Uv(i32 tile, f32 out[4]) const {
+    if (!out || tile < 0 || tile_height == 0) return false;
     const u32 columns = Columns();
-    if (!out || tile < 0 || texture_width == 0 || texture_height == 0 || columns == 0 ||
-        static_cast<u32>(tile) >= TileCount()) return false;
+    if (columns == 0) return false;
     const u32 col = static_cast<u32>(tile) % columns;
     const u32 row = static_cast<u32>(tile) / columns;
     const u64 x = static_cast<u64>(margin) + static_cast<u64>(col) * (static_cast<u64>(tile_width) + spacing);
     const u64 y = static_cast<u64>(margin) + static_cast<u64>(row) * (static_cast<u64>(tile_height) + spacing);
     const u64 right = x + tile_width;
     const u64 bottom = y + tile_height;
-    if (right > texture_width || bottom > texture_height) return false;
+    // Columns() guarantees the right margin fits. Check the bottom
+    // margin directly instead of dividing again to compute the row count.
+    if (bottom + margin > texture_height) return false;
     out[0] = static_cast<f32>(x) / static_cast<f32>(texture_width);
     out[1] = static_cast<f32>(y) / static_cast<f32>(texture_height);
     out[2] = static_cast<f32>(right) / static_cast<f32>(texture_width);
@@ -55,8 +89,16 @@ bool Tileset::Uv(i32 tile, f32 out[4]) const {
 
 void Tileset::SetSolid(i32 tile, bool value) {
     if (tile < 0) return;
-    if (static_cast<usize>(tile) >= solid.size()) solid.resize(static_cast<usize>(tile) + 1, 0);
-    solid[static_cast<usize>(tile)] = value ? 1 : 0;
+    const auto index = static_cast<usize>(tile);
+    if (value) {
+        if (index >= solid.size()) solid.resize(index + 1, 0);
+        solid[index] = 1;
+    } else if (index < solid.size()) {
+        solid[index] = 0;
+        // Missing entries already mean non-solid. Match the representation
+        // obtained after loading, including an empty table after the last clear.
+        while (!solid.empty() && solid.back() == 0) solid.pop_back();
+    }
 }
 
 usize Tileset::AddAutotile(const std::string& name, const std::array<i32, 16>& tiles) {
@@ -83,8 +125,7 @@ bool ReadJsonFile(const std::filesystem::path& file, nlohmann::json& out, std::s
     return true;
 }
 
-bool WriteJsonFile(const std::filesystem::path& file, const nlohmann::json& data, std::string* error) {
-    const std::string text = data.dump(2);
+bool WriteJsonText(const std::filesystem::path& file, const std::string& text, std::string* error) {
     if (!fs::WriteFileAtomic(file.string(), text.data(), text.size())) {
         if (error) *error = "Couldn't write " + file.string();
         return false;
@@ -123,23 +164,24 @@ bool TilesetFromJsonImpl(const nlohmann::json& data, Tileset& out, std::string* 
     Tileset t;
     const std::string texture = data.value("texture", "");
     if (!texture.empty() && !assets::ParseAssetGuid(texture, t.texture)) return fail("bad texture GUID");
-    for (const char* key : {"texture_size", "tile_size"}) {
-        if (data.contains(key) && !(data[key].is_array() && data[key].size() == 2)) return fail(std::string("'") + key + "' is two numbers");
-    }
-    if (data.contains("texture_size")) {
-        t.texture_width = data["texture_size"][0].get<u32>();
-        t.texture_height = data["texture_size"][1].get<u32>();
-    }
-    if (data.contains("tile_size")) {
-        t.tile_width = data["tile_size"][0].get<u32>();
-        t.tile_height = data["tile_size"][1].get<u32>();
-    }
+    const auto pair = [&](const char* key, u32& width, u32& height) {
+        const auto value = data.find(key);
+        return value == data.end() || (value->is_array() && value->size() == 2 &&
+                                      ReadUnsigned((*value)[0], width) && ReadUnsigned((*value)[1], height));
+    };
+    if (!pair("texture_size", t.texture_width, t.texture_height))
+        return fail("'texture_size' needs two non-negative whole numbers in range");
+    if (!pair("tile_size", t.tile_width, t.tile_height))
+        return fail("'tile_size' needs two non-negative whole numbers in range");
     if (t.tile_width == 0 || t.tile_height == 0) return fail("the tile size is zero");
-    t.margin = data.value("margin", 0u);
-    t.spacing = data.value("spacing", 0u);
+    if (const auto margin = data.find("margin"); margin != data.end() && !ReadUnsigned(*margin, t.margin))
+        return fail("'margin' needs a non-negative whole number in range");
+    if (const auto spacing = data.find("spacing"); spacing != data.end() && !ReadUnsigned(*spacing, t.spacing))
+        return fail("'spacing' needs a non-negative whole number in range");
     for (const nlohmann::json& s : data.value("solid", nlohmann::json::array())) {
-        const i32 tile = s.get<i32>();
-        if (tile >= (1 << 20)) return fail("a solid tile index is too large");
+        i32 tile = 0;
+        if (!ReadSigned(s, tile)) return fail("solid tile indices need whole numbers in range");
+        if (tile >= assets::kTilesetSolidIdLimit) return fail("a solid tile index is too large");
         t.SetSolid(tile, true);
     }
     for (const nlohmann::json& a : data.value("autotiles", nlohmann::json::array())) {
@@ -148,7 +190,10 @@ bool TilesetFromJsonImpl(const nlohmann::json& data, Tileset& out, std::string* 
         if (!a.contains("tiles") || !a["tiles"].is_array() || a["tiles"].size() != 16) {
             return fail("autotile '" + at.name + "' needs 16 tiles");
         }
-        for (usize i = 0; i < 16; ++i) at.tiles[i] = a["tiles"][i].get<i32>();
+        for (usize i = 0; i < at.tiles.size(); ++i) {
+            if (!ReadSigned(a["tiles"][i], at.tiles[i]))
+                return fail("autotile '" + at.name + "' mask " + std::to_string(i) + " needs a whole tile number in range");
+        }
         t.autotiles.push_back(std::move(at));
     }
     out = std::move(t);
@@ -165,17 +210,35 @@ bool LoadTileset(const std::filesystem::path& file, Tileset& out, std::string* e
     return ReadJsonFile(file, data, error) && TilesetFromJson(data, out, error);
 }
 bool SaveTileset(const std::filesystem::path& file, const Tileset& t, std::string* error) {
-    return WriteJsonFile(file, TilesetToJson(t), error);
+    if (t.solid.size() > assets::kTilesetSolidIdLimit) {
+        const auto invalid = std::find_if(t.solid.begin() + assets::kTilesetSolidIdLimit, t.solid.end(),
+                                          [](u8 flag) { return flag != 0; });
+        if (invalid != t.solid.end()) {
+            if (error) *error = "Couldn't write " + file.string() + ": solid tile index " +
+                                std::to_string(invalid - t.solid.begin()) + " exceeds the tileset format limit";
+            return false;
+        }
+    }
+    try {
+        return WriteJsonText(file, TilesetToJson(t).dump(2), error);
+    } catch (const nlohmann::json::type_error&) {
+        if (error) *error = "Couldn't write " + file.string() + ": tileset text is not valid UTF-8";
+        return false;
+    }
 }
 
 void TilemapData::Resize(u32 new_width, u32 new_height) {
+    const u32 overlap_width = std::min(width, new_width);
+    const u32 overlap_height = std::min(height, new_height);
     for (TileLayer& layer : layers) {
         std::vector<i32> cells(static_cast<usize>(new_width) * new_height, kEmpty);
-        for (u32 y = 0; y < std::min(height, new_height); ++y) {
-            for (u32 x = 0; x < std::min(width, new_width); ++x) {
-                const u64 source = static_cast<u64>(y) * width + x;
-                if (source < layer.cells.size()) cells[static_cast<usize>(y) * new_width + x] = layer.cells[source];
-            }
+        for (u32 y = 0; overlap_width != 0 && y < overlap_height; ++y) {
+            const u64 source = static_cast<u64>(y) * width;
+            if (source >= layer.cells.size()) break;
+            // Public layers can be truncated; copy the available prefix of that row only.
+            const usize count = std::min<usize>(overlap_width, layer.cells.size() - static_cast<usize>(source));
+            std::copy_n(layer.cells.data() + static_cast<usize>(source), count,
+                        cells.data() + static_cast<usize>(y) * new_width);
         }
         layer.cells = std::move(cells);
     }
@@ -214,13 +277,15 @@ usize TilemapData::Fill(usize layer, i32 x0, i32 y0, i32 x1, i32 y1, i32 cell) {
     const i64 bottom = std::max<i64>(std::min(y0, y1), 0);
     const i64 top = std::min<i64>(std::max(y0, y1), static_cast<i64>(height) - 1);
     if (left > right || bottom > top) return 0;
-    usize n = 0;
-    for (i64 y = bottom; y <= top; ++y) {
-        for (i64 x = left; x <= right; ++x) {
-            if (Set(layer, static_cast<i32>(x), static_cast<i32>(y), cell)) ++n;
-        }
+    const usize span = static_cast<usize>(right - left + 1);
+    const usize rows = static_cast<usize>(top - bottom + 1);
+    i32* const first = layers[layer].cells.data() + static_cast<usize>(bottom) * width + static_cast<usize>(left);
+    if (span == width) {
+        std::fill_n(first, span * rows, cell);
+    } else {
+        for (usize row = 0; row < rows; ++row) std::fill_n(first + row * width, span, cell);
     }
-    return n;
+    return span * rows;
 }
 
 nlohmann::json TilemapToJson(const TilemapData& m) {
@@ -233,7 +298,10 @@ nlohmann::json TilemapToJson(const TilemapData& m) {
 }
 
 namespace {
-bool TilemapFromJsonImpl(const nlohmann::json& data, TilemapData& out, std::string* error) {
+using TileCells = std::vector<std::vector<i32>>;
+
+bool TilemapFromJsonImpl(const nlohmann::json& data, TilemapData& out, std::string* error,
+                         TileCells* file_cells = nullptr) {
     const auto fail = [&](const std::string& why) {
         if (error) *error = why;
         return false;
@@ -244,23 +312,76 @@ bool TilemapFromJsonImpl(const nlohmann::json& data, TilemapData& out, std::stri
     const std::string tileset = data.value("tileset", "");
     if (!tileset.empty() && !assets::ParseAssetGuid(tileset, m.tileset)) return fail("bad tileset GUID");
     if (!data.contains("size") || !data["size"].is_array() || data["size"].size() != 2) return fail("no size");
-    m.width = data["size"][0].get<u32>();
-    m.height = data["size"][1].get<u32>();
-    if (static_cast<u64>(m.width) * m.height > 16u * 1024u * 1024u) return fail("the map is too large");
+    if (!ReadUnsigned(data["size"][0], m.width, kMaxTilemapCells) ||
+        !ReadUnsigned(data["size"][1], m.height, kMaxTilemapCells))
+        return fail("tilemap size needs two non-negative whole numbers in range");
+    if (static_cast<u64>(m.width) * m.height > kMaxTilemapCells) return fail("the map is too large");
     for (const nlohmann::json& l : data.value("layers", nlohmann::json::array())) {
         TileLayer layer;
         layer.name = l.value("name", "");
         layer.collides = l.value("collides", true);
-        layer.cells = l.value("cells", std::vector<i32>{});
-        if (layer.cells.size() != static_cast<usize>(m.width) * m.height) {
-            return fail("layer '" + layer.name + "' has " + std::to_string(layer.cells.size()) + " cells, not " +
-                        std::to_string(static_cast<usize>(m.width) * m.height));
+        const auto cells = l.find("cells");
+        if (file_cells && cells != l.end() && cells->is_array()) {
+            layer.cells = std::move(file_cells->at(m.layers.size()));
+        } else {
+            layer.cells = l.value("cells", std::vector<i32>{});
         }
+        const usize expected = static_cast<usize>(m.width) * m.height;
+        if (layer.cells.size() != expected) return fail(LayerCellCountError(layer, expected));
         m.layers.push_back(std::move(layer));
     }
     out = std::move(m);
     return true;
 }
+// Keep ordinary metadata in the JSON tree, but put each v1 cell array directly
+// in its final packed vector. The parser still validates the complete document.
+class TilemapFileCells {
+public:
+    struct Legacy {};
+    struct Limit {};
+    TileCells layers;
+    bool projected = false;
+
+    bool Parse(int depth, nlohmann::json::parse_event_t event, const nlohmann::json& value) {
+        using Event = nlohmann::json::parse_event_t;
+        if (depth == 4 && in_cells_) {
+            i32 cell = 0;
+            if (event != Event::value || !ReadSigned(value, cell)) throw Legacy{};
+            auto& cells = layers.back();
+            if (cells.size() >= kMaxTilemapCells) throw Limit{};
+            cells.push_back(cell);
+            return false; // Do not add the numeric node to the DOM.
+        }
+        if (depth == 1 && event == Event::key) {
+            layers_key_ = value == "layers";
+            if (layers_key_ && seen_layers_) throw Legacy{};
+            seen_layers_ = seen_layers_ || layers_key_;
+        } else if (depth == 1 && event == Event::array_start && layers_key_) {
+            in_layers_ = projected = true;
+        } else if (depth == 1 && event == Event::array_end) {
+            in_layers_ = false;
+        } else if (in_layers_ && depth == 2) {
+            if (event == Event::array_start || event == Event::value) throw Legacy{};
+            if (event == Event::object_start) {
+                layers.emplace_back();
+                cells_key_ = seen_cells_ = false;
+            }
+        } else if (in_layers_ && depth == 3 && event == Event::key) {
+            cells_key_ = value == "cells";
+            if (cells_key_ && seen_cells_) throw Legacy{};
+            seen_cells_ = seen_cells_ || cells_key_;
+        } else if (in_layers_ && depth == 3 && event == Event::array_start && cells_key_) {
+            in_cells_ = true;
+        } else if (in_layers_ && depth == 3 && event == Event::array_end) {
+            in_cells_ = false;
+        }
+        return true;
+    }
+
+private:
+    bool seen_layers_ = false, layers_key_ = false, in_layers_ = false;
+    bool seen_cells_ = false, cells_key_ = false, in_cells_ = false;
+};
 } // namespace
 
 bool TilemapFromJson(const nlohmann::json& data, TilemapData& out, std::string* error) {
@@ -268,39 +389,189 @@ bool TilemapFromJson(const nlohmann::json& data, TilemapData& out, std::string* 
 }
 
 bool LoadTilemap(const std::filesystem::path& file, TilemapData& out, std::string* error) {
-    nlohmann::json data;
-    return ReadJsonFile(file, data, error) && TilemapFromJson(data, out, error);
+    std::ifstream stream(file, std::ios::binary);
+    if (!stream) {
+        if (error) *error = "Couldn't read " + file.string();
+        return false;
+    }
+    return GuardJsonLoader(error, "tilemap", [&] {
+        const auto validate_json = [&](const nlohmann::json& data) {
+            if (!data.is_discarded() && !stream.bad()) return true;
+            if (error) *error = file.string() + " isn't valid JSON";
+            return false;
+        };
+        try {
+            TilemapFileCells cells;
+            const auto callback = [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json& value) {
+                return cells.Parse(depth, event, value);
+            };
+            const auto data = nlohmann::json::parse(stream, callback, false);
+            return validate_json(data) && TilemapFromJsonImpl(data, out, error, cells.projected ? &cells.layers : nullptr);
+        } catch (const TilemapFileCells::Legacy&) {
+            // Keep the existing interpretation of duplicate keys and noncanonical values.
+            stream.clear();
+            stream.seekg(0);
+            const auto data = nlohmann::json::parse(stream, nullptr, false);
+            return validate_json(data) && TilemapFromJsonImpl(data, out, error);
+        } catch (const TilemapFileCells::Limit&) {
+            if (error) *error = "the map is too large";
+            return false;
+        }
+    });
 }
 bool SaveTilemap(const std::filesystem::path& file, const TilemapData& m, std::string* error) {
-    return WriteJsonFile(file, TilemapToJson(m), error);
+    // Validate the same dimensions and layer lengths as the reader before
+    // touching an existing destination or allocating the serialized text.
+    if (m.width > kMaxTilemapCells || m.height > kMaxTilemapCells ||
+        static_cast<u64>(m.width) * m.height > kMaxTilemapCells) {
+        if (error) *error = "the map is too large";
+        return false;
+    }
+    const usize expected = static_cast<usize>(m.width) * m.height;
+    for (const TileLayer& layer : m.layers) {
+        if (layer.cells.size() != expected) {
+            if (error) *error = LayerCellCountError(layer, expected);
+            return false;
+        }
+    }
+    // Quote names first so bad text fails before building a large cell payload.
+    std::vector<std::string> names;
+    names.reserve(m.layers.size());
+    for (usize i = 0; i < m.layers.size(); ++i) {
+        try {
+            names.push_back(nlohmann::json(m.layers[i].name).dump());
+        } catch (const nlohmann::json::type_error&) {
+            if (error) *error = "Couldn't write " + file.string() + ": the name of layer " +
+                                std::to_string(i + 1) + " is not valid UTF-8";
+            return false;
+        }
+    }
+    namespace stdfs = std::filesystem;
+    const auto fail_write = [&] {
+        if (error) *error = "Couldn't write " + file.string();
+        return false;
+    };
+    std::error_code ec;
+    if (!file.parent_path().empty() && !stdfs::is_directory(file.parent_path(), ec)) {
+        ec.clear();
+        stdfs::create_directories(file.parent_path(), ec);
+        if (ec) return fail_write();
+    }
+    auto temp = file;
+    temp += ".tmp";
+    const auto status = stdfs::symlink_status(temp, ec);
+    if (status.type() != stdfs::file_type::not_found) {
+        if (ec || !stdfs::is_regular_file(status)) return fail_write();
+        // Never truncate a staging file that also names another file's data.
+        if (stdfs::hard_link_count(temp, ec) != 1 || ec) {
+            if (error) *error = "Couldn't write " + file.string() + ": the staging file may be shared";
+            return false;
+        }
+    }
+    std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
+    if (!stream) return fail_write();
+    struct RemoveStaging {
+        stdfs::path& path;
+        std::ofstream& stream;
+        ~RemoveStaging() {
+            if (path.empty()) return;
+            if (stream.is_open()) stream.close();
+            std::error_code ignored;
+            stdfs::remove(path, ignored);
+        }
+    } cleanup{temp, stream};
+
+    // Flush bounded chunks to a sibling file. The complete v1 payload is
+    // published only after the stream has closed successfully.
+    constexpr usize chunk_size = 64u * 1024u;
+    std::string text;
+    text.reserve(chunk_size + 512); // Room for one additional line.
+    const auto flush = [&] {
+        if (text.size() > static_cast<usize>(std::numeric_limits<std::streamsize>::max())) return false;
+        stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+        text.clear();
+        return stream.good();
+    };
+    text = "{\n  \"$type\": \"Tilemap\",\n  \"$version\": ";
+    text += std::to_string(kTilemapFormatVersion);
+    text += ",\n  \"tileset\": ";
+    text += nlohmann::json(assets::ToString(m.tileset)).dump();
+    text += ",\n  \"size\": [" + std::to_string(m.width) + ", " + std::to_string(m.height) + "],\n  \"layers\": [";
+    constexpr usize cells_per_line = 32;
+    for (usize index = 0; index < m.layers.size(); ++index) {
+        const TileLayer& layer = m.layers[index];
+        if (index != 0) text += ',';
+        text += "\n    {\n      \"name\": ";
+        text += names[index];
+        text += layer.collides ? ",\n      \"collides\": true" : ",\n      \"collides\": false";
+        text += ",\n      \"cells\": [";
+        for (usize first = 0; first < layer.cells.size();) {
+            if (first != 0) text += ',';
+            if (text.size() >= chunk_size && !flush()) return fail_write();
+            text += "\n        ";
+            const usize count = std::min(cells_per_line, layer.cells.size() - first);
+            // Each signed i32 needs at most 11 characters and a comma.
+            // Append the formatted line once, leaving its final comma out.
+            char line[cells_per_line * 12];
+            char* out = line;
+            const i32* const cells = layer.cells.data() + first;
+            for (usize i = 0; i < count; ++i) {
+                out = std::to_chars(out, line + sizeof(line), cells[i]).ptr;
+                *out++ = ',';
+            }
+            text.append(line, out - 1);
+            first += count;
+        }
+        if (!layer.cells.empty()) text += "\n      ";
+        text += "]\n    }";
+        if (text.size() >= chunk_size && !flush()) return fail_write();
+    }
+    if (!m.layers.empty()) text += "\n  ";
+    text += "]\n}";
+
+    if (!flush()) return fail_write();
+    stream.close(); // Some write failures first surface here.
+    if (!stream.good()) return fail_write();
+    ec.clear();
+    stdfs::rename(temp, file, ec);
+    if (ec) return fail_write();
+    temp.clear();
+    return true;
 }
+
+namespace {
+u8 NeighbourMaskForCell(const TilemapData& map, usize layer, i32 x, i32 y, i32 self) {
+    // A nonempty center came from Get, so it is in bounds and stored.
+    const auto& cells = map.layers[layer].cells;
+    const u64 index = static_cast<u64>(y) * map.width + static_cast<u32>(x);
+    const u64 north = index + map.width;
+    const u64 east = index + 1;
+    u8 mask = 0;
+    if (y < std::numeric_limits<i32>::max() && static_cast<u32>(y) + 1 < map.height &&
+        north < cells.size() && cells[static_cast<usize>(north)] == self) mask |= kNorth;
+    if (x < std::numeric_limits<i32>::max() && static_cast<u32>(x) + 1 < map.width &&
+        east < cells.size() && cells[static_cast<usize>(east)] == self) mask |= kEast;
+    if (y > 0 && cells[static_cast<usize>(index - map.width)] == self) mask |= kSouth;
+    if (x > 0 && cells[static_cast<usize>(index - 1)] == self) mask |= kWest;
+    return mask;
+}
+
+// Keep neighbour work off the plain-tile path.
+AETHER_NOINLINE i32 ResolveAutotile(const TilemapData& map, const Tileset& tileset, usize layer, i32 x, i32 y, i32 cell) {
+    const usize index = AutotileIndex(cell);
+    if (index >= tileset.autotiles.size()) return kEmpty;
+    return tileset.autotiles[index].tiles[NeighbourMaskForCell(map, layer, x, y, cell)];
+}
+} // namespace
 
 u8 NeighbourMask(const TilemapData& map, usize layer, i32 x, i32 y) {
     const i32 self = map.Get(layer, x, y);
-    if (self == kEmpty) return 0;
-    u8 mask = 0;
-    const auto matches = [&](i64 neighbour_x, i64 neighbour_y) {
-        if (neighbour_x < std::numeric_limits<i32>::min() ||
-            neighbour_x > std::numeric_limits<i32>::max() ||
-            neighbour_y < std::numeric_limits<i32>::min() ||
-            neighbour_y > std::numeric_limits<i32>::max()) {
-            return false;
-        }
-        return map.Get(layer, static_cast<i32>(neighbour_x), static_cast<i32>(neighbour_y)) == self;
-    };
-    if (matches(x, static_cast<i64>(y) + 1)) mask |= kNorth;
-    if (matches(static_cast<i64>(x) + 1, y)) mask |= kEast;
-    if (matches(x, static_cast<i64>(y) - 1)) mask |= kSouth;
-    if (matches(static_cast<i64>(x) - 1, y)) mask |= kWest;
-    return mask;
+    return self == kEmpty ? 0 : NeighbourMaskForCell(map, layer, x, y, self);
 }
 
 i32 ResolveTile(const TilemapData& map, const Tileset& tileset, usize layer, i32 x, i32 y) {
     const i32 cell = map.Get(layer, x, y);
-    if (!IsAutotileCell(cell)) return cell;
-    const usize index = AutotileIndex(cell);
-    if (index >= tileset.autotiles.size()) return kEmpty;
-    return tileset.autotiles[index].tiles[NeighbourMask(map, layer, x, y)];
+    return IsAutotileCell(cell) ? ResolveAutotile(map, tileset, layer, x, y, cell) : cell;
 }
 
 bool IsSolidAt(const TilemapData& map, const Tileset& tileset, i32 x, i32 y) {

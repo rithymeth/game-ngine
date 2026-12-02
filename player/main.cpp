@@ -59,6 +59,7 @@
 #include "aether/scene/gameplay.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -80,12 +81,15 @@ namespace stdfs = std::filesystem;
 
 namespace {
 
+constexpr i64 kRecordWarmup = 4;
+
 struct Options {
     std::vector<std::string> paks;
     std::string scene;
     i64 frames = -1;
     bool headless = false;
     bool require_hardware_gpu = false;
+    bool offscreen = false; // bounded screenshot proof with no native window
     std::string backend;
     u32 width = 0, height = 0; // 0: the project's
     std::string quality;
@@ -123,12 +127,12 @@ public:
         return true;
     }
 
-    void WriteJumpResult(const std::string& json) {
+    void WriteResult(const std::string& result) {
         if (!output_) return;
         std::lock_guard<std::mutex> lock(output_->mutex);
         // This is a completed test result, not a diagnostic. Keep it available
         // in Shipping without changing the logger's severity threshold.
-        output_->file << "[RESULT] Jump Proof: " << json << '\n';
+        output_->file << "[RESULT] " << result << '\n';
         output_->file.flush();
     }
 
@@ -155,6 +159,7 @@ void Usage() {
                  "                     [--backend d3d12|vulkan] [--require-hardware-gpu] [--size <w>x<h>] [--quality <preset>]\n"
                  "                     [--key <64 hex digits>] [--press <Key>]... [--screenshot <file.bmp>]\n"
                  "                     [--camera-path <file.json>] [--record-dir <dir> [--record-fps <n>]]\n"
+                 "                     [--offscreen --frames <n> --screenshot <file.bmp>] (Vulkan)\n"
                  "                     [--report] [--user-dir <dir>] [--log-file <file>] [--replay-input <file.json>]\n"
                  "                     [--jump-proof <route.json> --user-dir <test folder> [--jump-trace]]\n"
                  "                     [--record-jump-route <new.json> --headless --user-dir <test folder>]\n"
@@ -162,7 +167,7 @@ void Usage() {
                  "                     [--token <join token>] [--build-id <n>] (opt-in UDP + Jolt)\n");
 }
 
-bool ParseArgs(int argc, char** argv, Options& o) {
+bool ParseArgs(int argc, char** argv, Options& o, const char*& argument_error) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has_value = i + 1 < argc;
@@ -170,12 +175,20 @@ bool ParseArgs(int argc, char** argv, Options& o) {
             o.paks.push_back(argv[++i]);
         } else if (a == "--scene" && has_value) {
             o.scene = argv[++i];
-        } else if (a == "--frames" && has_value) {
-            o.frames = std::atoll(argv[++i]);
+        } else if (a == "--frames") {
+            argument_error = "--frames requires a positive integer";
+            if (!has_value) return false;
+            const char* first = argv[++i];
+            const char* last = first + std::strlen(first);
+            const auto parsed = std::from_chars(first, last, o.frames);
+            if (parsed.ec != std::errc{} || parsed.ptr != last || o.frames <= 0) return false;
+            argument_error = "Invalid launch arguments";
         } else if (a == "--headless") {
             o.headless = true;
         } else if (a == "--require-hardware-gpu") {
             o.require_hardware_gpu = true;
+        } else if (a == "--offscreen") {
+            o.offscreen = true;
         } else if (a == "--press" && has_value) {
             o.pressed.push_back(argv[++i]);
         } else if (a == "--screenshot" && has_value) {
@@ -367,15 +380,21 @@ const Transform* JumpProofPlayer(Game& game) {
 
 int main(int argc, char** argv) {
     Options options;
-    const bool valid_arguments = ParseArgs(argc, argv, options);
+    const char* argument_error = "Invalid launch arguments";
+    const bool valid_arguments = ParseArgs(argc, argv, options, argument_error);
     PlayerLogFile log;
     if (!options.log_file.empty() && !log.Open(options.log_file)) {
         AETHER_LOG_ERROR("Player", "Couldn't open the requested diagnostic log");
         return 2;
     }
     if (!valid_arguments) {
-        AETHER_LOG_ERROR("Player", "Invalid launch arguments");
+        AETHER_LOG_ERROR("Player", "%s", argument_error);
         Usage();
+        return 2;
+    }
+    if (!options.record_dir.empty() && options.camera_path.empty() &&
+        options.frames > std::numeric_limits<i64>::max() - kRecordWarmup) {
+        AETHER_LOG_ERROR("Player", "--frames is too large to include recording warm-up frames");
         return 2;
     }
     if (options.jump_trace && options.jump_proof.empty()) {
@@ -406,7 +425,7 @@ int main(int argc, char** argv) {
         }
     }
     if (std::getenv("AETHER_PLAYER_HEADLESS")) options.headless = true;
-    if (options.require_hardware_gpu && options.headless) {
+    if (options.require_hardware_gpu && (options.headless || options.offscreen)) {
         AETHER_LOG_ERROR("Player", "--require-hardware-gpu requires a windowed run");
         return 2;
     }
@@ -421,9 +440,21 @@ int main(int argc, char** argv) {
         return 2;
     }
 #endif
+    if (options.offscreen) {
+        if (options.headless || options.frames <= 0 || options.screenshot.empty() ||
+            !options.camera_path.empty() || !options.record_dir.empty() || !options.server.empty() ||
+            (!options.backend.empty() && options.backend != "vulkan")) {
+            AETHER_LOG_ERROR("Player", "--offscreen requires --frames and --screenshot, uses Vulkan, and cannot be combined with headless, recording, camera paths, or networking");
+            return 2;
+        }
+        if (!rhi::IsBackendAvailable(rhi::Backend::Vulkan)) {
+            AETHER_LOG_ERROR("Player", "--offscreen requires a build with Vulkan");
+            return 2;
+        }
+    }
 
 #if !defined(AETHER_HAS_WINDOW) || (!defined(_WIN32) && !defined(AETHER_HAS_VULKAN))
-    if (!options.headless || !options.screenshot.empty() || !options.record_dir.empty()) {
+    if (!options.offscreen && (!options.headless || !options.screenshot.empty() || !options.record_dir.empty())) {
         AETHER_LOG_ERROR("Player", "this build only supports --headless runs without screenshots or recording");
         return 2;
     }
@@ -510,13 +541,9 @@ int main(int argc, char** argv) {
     // High) must not override the project's own.
     std::error_code settings_ec;
     const bool have_settings = stdfs::exists(game.Settings().Path(), settings_ec);
-    std::string saved_json = reflect::ToJson(game.Settings().Get()).dump();
     for (const std::string& w : MigrateLegacyBindings(user_paths.root, game.Settings())) AETHER_LOG_WARN("Player", "%s", w.c_str());
-    const auto settings_changed = [&] { return reflect::ToJson(game.Settings().Get()).dump() != saved_json; };
-    if (settings_changed()) { // the old rebinds were moved in and their file renamed: keep them
-        for (const std::string& w : game.Settings().Save().warnings) AETHER_LOG_WARN("Player", "%s", w.c_str());
-        saved_json = reflect::ToJson(game.Settings().Get()).dump();
-    }
+    const std::string initial_settings_json = reflect::ToJson(game.Settings().Get()).dump();
+    const auto settings_changed = [&] { return reflect::ToJson(game.Settings().Get()).dump() != initial_settings_json; };
 
     const std::string wanted_quality = !options.quality.empty() ? options.quality : (have_settings ? game.Settings().Get().quality : std::string());
     const QualityPreset* quality = ChooseQuality(manifest, wanted_quality);
@@ -695,7 +722,9 @@ int main(int argc, char** argv) {
         u64 submitted_gpu_frames = 0;
         bool resized = false;
         bool can_stretch = false; // whether the swap chain may be smaller than the window (D3D12)
-        if (!options.headless) {
+        const u32 requested_width = options.width ? options.width : (have_settings ? chosen.width : manifest.window_width);
+        const u32 requested_height = options.height ? options.height : (have_settings ? chosen.height : manifest.window_height);
+        if (!options.headless && !options.offscreen) {
             WindowDesc desc;
             desc.title = !manifest.window_title.empty() ? manifest.window_title
                          : manifest.project.empty()    ? "Aether"
@@ -703,21 +732,21 @@ int main(int argc, char** argv) {
             if (config != cook::BuildConfiguration::Shipping) {
                 desc.title += std::string(" (") + cook::ConfigurationName(config) + ")";
             }
-            desc.width = options.width ? options.width : (have_settings ? chosen.width : manifest.window_width);
-            desc.height = options.height ? options.height : (have_settings ? chosen.height : manifest.window_height);
+            desc.width = requested_width;
+            desc.height = requested_height;
             window = std::make_unique<Window>(desc);
             if (!window->IsValid()) {
                 AETHER_LOG_WARN("Player", "No window could be opened; running headless");
                 window.reset();
             }
         }
-        if (window) {
+        if (window || options.offscreen) {
 #if defined(_WIN32)
-            rhi::Backend backend = options.backend == "vulkan" ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
-            void* native = window->NativeHandle();
+            rhi::Backend backend = options.offscreen || options.backend == "vulkan" ? rhi::Backend::Vulkan : rhi::Backend::D3D12;
+            void* native = window ? window->NativeHandle() : nullptr;
 #else
             rhi::Backend backend = rhi::Backend::Vulkan;
-            void* native = window->PlatformWindow();
+            void* native = window ? window->PlatformWindow() : nullptr;
 #endif
             // Ray-traced sun shadows need the Vulkan ray tracing extensions, which are off unless asked for as the device is made.
             if (const char* rt_shadows = std::getenv("AETHER_RENDER_RT_SHADOWS"); rt_shadows != nullptr && std::string(rt_shadows) == "1") {
@@ -741,7 +770,8 @@ int main(int argc, char** argv) {
                     render_scale = 1.0f;
                 }
                 can_stretch = backend == rhi::Backend::D3D12;
-                const RenderSize first = ScaledRenderSize(window->Width(), window->Height(), render_scale);
+                const RenderSize first = ScaledRenderSize(window ? window->Width() : requested_width,
+                                                          window ? window->Height() : requested_height, render_scale);
                 swap_chain = device->CreateSwapChain(native, first.width, first.height, 2);
                 const u32 frame_count = std::max(swap_chain->BufferCount(), 1u);
                 command_lists.reserve(frame_count);
@@ -764,7 +794,11 @@ int main(int argc, char** argv) {
                     scene_renderer->SetBloom(quality->bloom);
                     scene_renderer->SetShadows(quality->shadow_resolution, quality->shadow_cascades);
                 }
-                window->on_resize = [&](u32, u32) { resized = true; };
+                if (window) window->on_resize = [&](u32, u32) { resized = true; };
+                if (options.offscreen) AETHER_LOG_INFO("Player", "Rendering offscreen with Vulkan");
+            } else if (options.offscreen) {
+                AETHER_LOG_ERROR("Player", "Could not create a Vulkan device for --offscreen");
+                return 4;
             } else {
                 AETHER_LOG_WARN("Player", "No graphics device; running without drawing");
             }
@@ -794,7 +828,6 @@ int main(int argc, char** argv) {
         // A camera path: the scene's camera follows it, game time advances one film frame a frame, and with --record-dir every frame is written. A few
         // frames at the first pose come first (not recorded) so resources are in and the temporal filter has settled.
         CameraPath camera_path;
-        constexpr i64 kRecordWarmup = 4;
         if (!options.camera_path.empty()) {
             std::ifstream file(options.camera_path);
             const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -865,7 +898,7 @@ int main(int argc, char** argv) {
                         scene_renderer->SetBloom(next->bloom);
                         scene_renderer->SetShadows(next->shadow_resolution, next->shadow_cascades);
                     }
-                    resized = true; // the swap chain is rebuilt at the new size
+                    resized = window != nullptr; // only a native window has a new size
                 } else {
                     AETHER_LOG_WARN("Player", "No quality preset '%s'", live_quality.c_str());
                 }
@@ -988,7 +1021,7 @@ int main(int argc, char** argv) {
                         screenshot_failed = true;
                     }
                 }
-                swap_chain->Present(vsync);
+                swap_chain->Present(window && vsync);
                 ++submitted_gpu_frames;
                 frame_slot = (frame_slot + 1) % static_cast<u32>(frame_fences.size());
             }
@@ -1013,7 +1046,9 @@ int main(int argc, char** argv) {
         if (options.report) {
             // Shipping suppresses the info log and frame timings omit warm-up samples.
             // Report the completed simulation count independently of both.
-            std::printf("Simulation frames: %llu\n", static_cast<unsigned long long>(game.Stats().frames));
+            const std::string frames = "Simulation frames: " + std::to_string(game.Stats().frames);
+            log.WriteResult(frames);
+            std::printf("%s\n", frames.c_str());
             std::fputs(frame_report.Text().c_str(), stdout);
             for (const Entity e : FindEntitiesWithTag(game.GetWorld(), "Player")) {
                 if (const Transform* t = game.GetWorld().GetComponent<Transform>(e)) {
@@ -1086,7 +1121,7 @@ int main(int argc, char** argv) {
         if (!options.jump_proof.empty()) {
             if (jump_result.is_null()) return 1;
             const auto json = jump_result.dump();
-            log.WriteJumpResult(json);
+            log.WriteResult("Jump Proof: " + json);
             std::printf("Jump Proof: %s\n", json.c_str());
             if (jump_result.at("status") == "missed") return 5;
         }

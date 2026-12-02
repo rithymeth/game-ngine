@@ -9,8 +9,15 @@
 
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <thread>
+
+#if defined(__linux__)
+#include <signal.h>
+#include <sys/resource.h>
+#endif
 
 using namespace aether;
 using namespace aether::audio;
@@ -137,6 +144,98 @@ AETHER_TEST(AudioEditor_WaveformPeaksStatsAndPreview) {
     imgui.Frame([&] { view.Draw(); });
 }
 
+AETHER_TEST(AudioEditor_WaveformLoopsWhenTheVoiceFinishesBetweenTicks) {
+    const SoundWave tone = GenerateTone(100.0f, 1.0f, kRate, 0.5f);
+    const SoundWave replacement = Dc(0.25f, kRate / 2);
+    Mixer mixer(kRate), other(kRate);
+    WaveformView view;
+    view.SetMixer(&mixer);
+    view.SetSound(&tone);
+    view.SetSelection(0.99f, 1.0f);
+    AETHER_CHECK(view.Play() && view.Playing());
+    Render(mixer, 1024); // No Tick until the mixer has crossed the physical end.
+    AETHER_CHECK(mixer.VoiceCount() == 0);
+    view.Tick();
+    const bool resumed = view.Playing() && mixer.VoiceCount() == 1;
+    AETHER_CHECK(resumed);
+    if (resumed) {
+        AETHER_CHECK(std::fabs(view.Playhead() - 0.99f) < 1e-4f);
+        AETHER_CHECK(std::fabs(mixer.PlaybackTime(mixer.Voices()[0].id) - 0.99f) < 1e-4f);
+    }
+    Render(mixer, 1024);
+    view.Tick();
+    AETHER_CHECK(view.Playing()); // A second end starts the same selection again.
+
+    view.Stop();
+    Render(mixer, 1024);
+    view.Tick();
+    AETHER_CHECK(view.HasSelection() && !view.Playing() && mixer.VoiceCount() == 0);
+
+    view.SetSelection(0.0f, 0.0f);
+    view.SetPlayhead(0.99f);
+    AETHER_CHECK(view.Play());
+    Render(mixer, 1024);
+    view.Tick();
+    AETHER_CHECK(!view.Playing() && mixer.VoiceCount() == 0);
+
+    view.SetSelection(0.99f, 1.0f);
+    AETHER_CHECK(view.Play());
+    Render(mixer, 1024);
+    view.SetSound(&replacement);
+    view.Tick();
+    AETHER_CHECK(!view.HasSelection() && !view.Playing() && mixer.VoiceCount() == 0);
+
+    view.SetSelection(0.1f, 0.2f);
+    AETHER_CHECK(view.Play());
+    view.SetMixer(&other);
+    Render(mixer, 1024);
+    view.Tick();
+    AETHER_CHECK(!view.Playing() && mixer.VoiceCount() == 0 && other.VoiceCount() == 0);
+}
+
+AETHER_TEST(AudioEditor_WaveformDragKeepsItsAnchorDuringPlayback) {
+    HeadlessImGui imgui;
+    const SoundWave sound = Dc(0.25f, kRate);
+    Mixer mixer(kRate);
+    WaveformView view;
+    view.SetSound(&sound);
+    view.SetMixer(&mixer);
+    view.SetPlayhead(0.1f);
+    AETHER_CHECK(view.Play());
+
+    ImVec2 origin{};
+    f32 width = 0.0f;
+    const auto draw = [&] {
+        imgui.Frame([&] {
+            origin = ImGui::GetCursorScreenPos();
+            origin.y += ImGui::GetFrameHeightWithSpacing();
+            width = ImGui::GetContentRegionAvail().x;
+            view.Draw();
+        });
+    };
+    draw();
+    auto& io = ImGui::GetIO();
+    io.AddMousePosEvent(origin.x + width * 0.3f, origin.y + 40.0f);
+    draw();
+    io.AddMouseButtonEvent(0, true);
+    draw();
+    const f32 pressed_at = view.Playhead();
+    AETHER_CHECK(std::fabs(pressed_at - 0.3f) < 0.01f && !view.HasSelection());
+
+    // The preview moves the playhead, but not the pressed end of the selection.
+    for (f32 target : {0.65f, 0.8f}) {
+        Render(mixer, 2400);
+        io.AddMousePosEvent(origin.x + width * target, origin.y + 40.0f);
+        draw();
+        AETHER_CHECK(view.Playing() && view.HasSelection());
+        AETHER_CHECK(std::fabs(view.SelectionFrom() - pressed_at) < 0.001f);
+        AETHER_CHECK(std::fabs(view.SelectionTo() - target) < 0.01f);
+    }
+    io.AddMouseButtonEvent(0, false);
+    draw();
+    view.Stop();
+}
+
 AETHER_TEST(AudioEditor_CueDocumentEditsAndSaves) {
     SoundCueDocument doc;
     doc.SetSounds({"step1", "step2", "step3"});
@@ -197,6 +296,83 @@ AETHER_TEST(AudioEditor_CueDocumentEditsAndSaves) {
     AETHER_CHECK(!loaded.Load(dir / "missing.acue", &error) && !error.empty());
     std::filesystem::remove_all(dir);
 }
+
+AETHER_TEST(AudioEditor_CueSaveAsFailureKeepsTheExistingSaveTarget) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "aether_cue_failed_save_as";
+    fs::create_directories(dir);
+    const fs::path original = dir / "Original.acue";
+    const fs::path blocked = dir / "Blocked.acue";
+    fs::create_directory(blocked); // a directory cannot be opened as the cue file
+
+    SoundCueDocument doc;
+    doc.AddNode(CueNodeType::Wave, 0, 0, "first");
+    std::string error;
+    AETHER_CHECK(!doc.SaveAs(blocked, &error) && !error.empty());
+    AETHER_CHECK(doc.Path().empty() && doc.Name() == "Untitled Cue" && doc.Dirty());
+    AETHER_CHECK(doc.SaveAs(original) && !doc.Dirty());
+    AETHER_CHECK(!doc.SaveAs(blocked) && doc.Path() == original && !doc.Dirty());
+
+    doc.AddNode(CueNodeType::Wave, 0, 100, "second");
+    const auto undo_label = doc.UndoLabel();
+    AETHER_CHECK(!doc.SaveAs(blocked, &error));
+    AETHER_CHECK(doc.Path() == original && doc.Name() == "Original" && doc.Dirty());
+    AETHER_CHECK(doc.CanUndo() && doc.UndoLabel() == undo_label);
+    AETHER_CHECK(doc.Save() && !doc.Dirty());
+
+    SoundCueDocument reloaded;
+    AETHER_CHECK(reloaded.Load(original) && SaveCue(reloaded.Get()) == SaveCue(doc.Get()));
+    fs::remove_all(dir);
+}
+
+#if defined(__linux__)
+AETHER_TEST(AudioEditor_CueWriteFailureLeavesTheLastGoodFileIntact) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "aether_cue_write_failure";
+    fs::create_directories(dir);
+    const fs::path original = dir / "Original.acue";
+    SoundCueDocument doc;
+    doc.AddNode(CueNodeType::Wave, 0, 0, "first");
+    AETHER_CHECK(doc.SaveAs(original));
+    const auto bytes = [&] {
+        std::ifstream in(original, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string previous = bytes();
+    AETHER_CHECK(!previous.empty());
+    doc.AddNode(CueNodeType::Wave, 0, 100, "second");
+    const auto undo_label = doc.UndoLabel();
+
+    // A zero soft limit makes the buffered write fail after successfully opening the file.
+    struct rlimit previous_limit{};
+    struct sigaction previous_signal{}, ignore{};
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    const bool read_limit = getrlimit(RLIMIT_FSIZE, &previous_limit) == 0;
+    AETHER_CHECK(read_limit);
+    if (!read_limit) return;
+    const bool changed_signal = sigaction(SIGXFSZ, &ignore, &previous_signal) == 0;
+    AETHER_CHECK(changed_signal);
+    if (!changed_signal) return;
+    const struct rlimit blocked{0, previous_limit.rlim_max};
+    const bool limited = setrlimit(RLIMIT_FSIZE, &blocked) == 0;
+    std::string error;
+    const bool saved = limited && doc.Save(&error);
+    const bool restored = !limited || setrlimit(RLIMIT_FSIZE, &previous_limit) == 0;
+    const bool signal_restored = sigaction(SIGXFSZ, &previous_signal, nullptr) == 0;
+    AETHER_CHECK(limited && restored && signal_restored);
+    AETHER_CHECK(!saved && !error.empty());
+    AETHER_CHECK(bytes() == previous);
+    AETHER_CHECK(doc.Dirty() && doc.Path() == original && doc.UndoLabel() == undo_label);
+    AETHER_CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator{}) == 1);
+    AETHER_CHECK(doc.Save() && !doc.Dirty());
+
+    SoundCueDocument reloaded;
+    AETHER_CHECK(reloaded.Load(original) && SaveCue(reloaded.Get()) == SaveCue(doc.Get()));
+    AETHER_CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator{}) == 1);
+    fs::remove_all(dir);
+}
+#endif
 
 AETHER_TEST(AudioEditor_CueGraphViewAndEdits) {
     SoundCueDocument doc;
@@ -344,6 +520,29 @@ AETHER_TEST(AudioEditor_CueEditorDrawsAndPreviews) {
     AETHER_CHECK(!editor.Previewing() && mixer.VoiceCount() == 0);
     // Saving without a file reports why.
     AETHER_CHECK(!editor.SaveNow() && editor.Status().find("Save failed") == 0);
+}
+
+AETHER_TEST(AudioEditor_MeterPeakFallsOnlyAfterTheHoldExpires) {
+    MeterBallistics single_frame, split_frames;
+    for (auto* meter : {&single_frame, &split_frames}) {
+        meter->Update(1.0f, 0.01f);
+        meter->Update(0.0f, 0.75f);
+        AETHER_CHECK(meter->peak_db == 0.0f);
+    }
+
+    // A hitch straddling the release must decay only for the final quarter second.
+    single_frame.Update(0.0f, 0.5f);
+    split_frames.Update(0.0f, 0.25f);
+    AETHER_CHECK(split_frames.peak_db == 0.0f);
+    split_frames.Update(0.0f, 0.25f);
+    AETHER_CHECK(std::fabs(single_frame.peak_db + 6.0f) < 1e-3f);
+    AETHER_CHECK(std::fabs(single_frame.peak_db - split_frames.peak_db) < 1e-3f);
+
+    single_frame.Update(0.0f, 0.25f);
+    AETHER_CHECK(std::fabs(single_frame.peak_db + 12.0f) < 1e-3f);
+    single_frame.Update(1.0f, 0.01f);
+    single_frame.Update(0.0f, 0.75f);
+    AETHER_CHECK(single_frame.peak_db == 0.0f); // a new peak starts a new hold
 }
 
 AETHER_TEST(AudioEditor_MixerPanelMetersFadersAndEffects) {
