@@ -226,6 +226,65 @@ AETHER_TEST(Cook_CooksWhatTheGameReaches) {
 // importer claims. A font's licence, a readme, a data file a script opens by
 // name: none of those is an asset, and every one of them used to be left out of
 // the package without a word.
+AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
+    const auto root = stdfs::temp_directory_path() / "aether_cook_tilemap_layer_sizes";
+    ProjectPaths paths;
+    std::string error;
+    if (!CreateProject(root, "Tiles", &paths, &error)) { CHECK(false); return; }
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Start.ascene";
+    settings.always_cook = {"Damaged.atilemap"};
+    WriteText(paths.content / settings.startup_scene, R"({"$type":"Scene","$version":1,"entities":[]})");
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+
+    const auto write_map = [&](json layer, int width = 2, int height = 2) {
+        WriteText(paths.content / "Damaged.atilemap",
+                  json({{"$type", "Tilemap"}, {"$version", 1}, {"size", {width, height}},
+                        {"layers", json::array({std::move(layer)})}}).dump());
+    };
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.output_dir = root / "Strict";
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    const auto check_rejected = [&](const std::string& problem) {
+        const auto report = cook::Cook(options);
+        CHECK(!report.ok && report.error.find("Damaged.atilemap: " + problem) != std::string::npos);
+        CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+    };
+
+    write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1}}});
+    check_rejected("layer 'Bridge' has 3 cells, expected 4 for a 2x2 map");
+    write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1, -1, 2}}});
+    check_rejected("layer 'Bridge' has 5 cells, expected 4 for a 2x2 map");
+    write_map({{"name", "Bridge"}});
+    check_rejected("layer 'Bridge' has 0 cells, expected 4 for a 2x2 map");
+    write_map({{"name", "Bridge"}, {"cells", "not a cell array"}});
+    check_rejected("layer 'Bridge' needs a cells array");
+
+    options.strict_validation = false;
+    options.output_dir = root / "Non-strict";
+    write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1}}});
+    const auto warning = cook::Cook(options);
+    CHECK(warning.ok && warning.warnings.size() == 1);
+    if (warning.warnings.size() == 1)
+        CHECK(warning.warnings.front() == "Damaged.atilemap: layer 'Bridge' has 3 cells, expected 4 for a 2x2 map");
+
+    options.strict_validation = true;
+    options.output_dir = root / "Valid";
+    write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1, -1}}});
+    const auto repaired = cook::Cook(options);
+    CHECK(repaired.ok && repaired.warnings.empty());
+    pak::PakReader pak;
+    CHECK(pak.Open(repaired.pak_file.string(), &error) && pak.Contains("Content/Damaged.atilemap"));
+
+    // Zero-area maps are valid at runtime, and absent cells default to an empty array.
+    write_map({{"name", "Unused"}}, 0, 2);
+    const auto empty = cook::Cook(options);
+    CHECK(empty.ok && empty.warnings.empty());
+}
+
 AETHER_TEST(Cook_RejectsTilesetsThatDisagreeWithCookedTextureDimensions) {
     const auto root = stdfs::temp_directory_path() / "aether_cook_tileset_dimensions";
     ProjectPaths paths;

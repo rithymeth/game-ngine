@@ -244,6 +244,31 @@ std::string CheckTilesetGridRefs(const json& document, u64 count) {
     return {};
 }
 
+std::string CheckTilemapLayerSizes(const json& document) {
+    const auto size = document.find("size"), layers = document.find("layers");
+    if (size == document.end() || !size->is_array() || size->size() != 2 ||
+        layers == document.end() || !layers->is_array()) return {};
+    const auto width = SheetPixels((*size)[0]), height = SheetPixels((*size)[1]);
+    if (!width || !height) return {};
+    const u64 expected = static_cast<u64>(*width) * *height;
+    for (usize i = 0; i < layers->size(); ++i) {
+        const auto& layer = (*layers)[i];
+        if (!layer.is_object()) continue;
+        const auto cells = layer.find("cells");
+        const bool not_array = cells != layer.end() && !cells->is_array();
+        // Like the runtime loader, an absent field means no cells.
+        const usize actual = cells == layer.end() ? 0 : cells->size();
+        if (!not_array && actual == expected) continue;
+        const auto name = layer.find("name");
+        const std::string label = name != layer.end() && name->is_string() && !name->get_ref<const std::string&>().empty()
+            ? "layer '" + name->get<std::string>() + "'" : "layer #" + std::to_string(i + 1);
+        if (not_array) return label + " needs a cells array";
+        return label + " has " + std::to_string(actual) + " cells, expected " + std::to_string(expected) +
+               " for a " + std::to_string(*width) + "x" + std::to_string(*height) + " map";
+    }
+    return {};
+}
+
 void CollectTilemapCells(const json& document, const AssetRecord& record,
                          const AssetRecord& tileset, Cook2DChecks& checks) {
     const auto size = document.find("size"), layers = document.find("layers");
@@ -293,12 +318,15 @@ std::string Check2DReference(const AssetRecord& record, const std::vector<u8>& b
     const auto type = document.find("$type");
     if (!document.is_object() || type == document.end() || *type != record.importer)
         return "expected a " + record.importer + " JSON object";
-    if (record.importer == "SpriteAtlas") {
+    if (tilemap) {
+        const auto layer_problem = CheckTilemapLayerSizes(document);
+        if (!layer_problem.empty()) return layer_problem;
+    } else if (record.importer == "SpriteAtlas") {
         StoredAtlasNames names{record.path, CollectAtlasNames(document, "frames"), CollectAtlasNames(document, "clips")};
         const auto& stored = checks.atlases.emplace(record.guid, std::move(names)).first->second;
         const auto clip_problem = CheckSpriteClipFrames(document, stored.frames);
         if (!clip_problem.empty()) return clip_problem;
-    } else if (!tilemap) {
+    } else {
         // The file limit applies even to tilesets with no texture grid.
         if (const auto solid = document.find("solid"); solid != document.end() && solid->is_array()) {
             for (const auto& value : *solid) {
