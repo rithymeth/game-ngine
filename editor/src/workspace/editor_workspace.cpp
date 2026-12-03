@@ -570,7 +570,7 @@ struct EditorWorkspace::Impl {
             {"Scene", "Scene", "The open scene: its hierarchy, viewport and Inspector, with Play controls.",
              [this] { scene_panel->Draw(); }},
             {"Scene View", "Scene", "Fly around the 3D scene; select and transform entities in it.",
-             [this] { scene_view.Draw(scene_panel->Document(), &scene_panel->ModelBounds(), scene_panel->ContentRoot()); }},
+             [this] { scene_view.Draw(scene_panel->Document(), &scene_panel->ModelBounds(), scene_panel->ContentRoot(), true, scene_panel->ContentIndex()); }},
             {"Render Preview", "Scene", "See the saved scene as the game draws it, from its camera.",
              [this] { scene_preview->Draw(); }},
             {"Terrain", "World", "Sculpt and paint the landscape: raise, lower, smooth, flatten, paint layers.",
@@ -1290,6 +1290,7 @@ struct EditorWorkspace::Impl {
         // The Scene tool works in the project's Content folder (its open scene is left as it is), and the preview renders that project.
         if (scene_panel) {
             scene_panel->SetContentRoot(ProjectPaths::ForFile(project_file).content);
+            scene_panel->SetContentIndexProvider([this] { return content_browser ? content_browser->Database() : nullptr; });
             // The Inspector header's layer dropdown offers the project's layers, live as the settings panel edits them.
             scene_panel->SetLayerNames(&project_settings->Settings().layers);
             // The toolbar's recents list is the project's, so it follows the project into Saved.

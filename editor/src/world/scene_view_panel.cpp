@@ -439,7 +439,8 @@ void SceneViewPanel::DrawLookToolbar() {
     }
 }
 
-void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bounds, const std::filesystem::path& content_root, bool with_toolbar) {
+void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bounds, const std::filesystem::path& content_root, bool with_toolbar,
+                          const assets::AssetDatabase* index) {
     tools_.SetBounds(bounds);
     // Play in the editor: in a Play session the view's camera is the game's, and Stop ejects back to the camera the play
     // started from. In a Simulate session the game keeps its own camera and this view's stays where the person puts it.
@@ -474,7 +475,7 @@ void SceneViewPanel::Draw(SceneDocument& document, const ModelBoundsCache* bound
     const bool hovered = ImGui::IsItemHovered();
     const bool active = ImGui::IsItemActive();
     // An asset dragged in from the Content Browser: a model or a prefab is placed on the ground under the mouse (rounded to the move step if Snap is on).
-    if (!pie) drop_.Accept(document, content_root, camera_, origin, size, tools_.MoveSnapStep());
+    if (!pie) drop_.Accept(document, content_root, camera_, origin, size, tools_.MoveSnapStep(), index);
     const ImGuiIO& io = ImGui::GetIO();
 
     // The picture's own controls, where the editor concept puts them: the viewport's name and look along the top left, the

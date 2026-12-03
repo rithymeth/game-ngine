@@ -225,7 +225,7 @@ void LiveViewportPanel::Draw(f32 dt) {
     HandleCameraInput(camera_, hovered, active, size);
     tools_.HandleInput(scene_.Document(), camera_, origin, size, hovered, active);
     // A model or a prefab dragged in from the Content Browser is placed on the ground under the mouse, as in the Scene View, and shows in the picture a moment later.
-    drop_.Accept(scene_.Document(), scene_.ContentRoot(), camera_, origin, size, tools_.MoveSnapStep());
+    drop_.Accept(scene_.Document(), scene_.ContentRoot(), camera_, origin, size, tools_.MoveSnapStep(), scene_.ContentIndex());
     // The overlay uses the same camera and aspect as the picture, so it lands on what it marks.
     draw->PushClipRect(origin, end, true);
     const SceneDocument& document = scene_.Document();

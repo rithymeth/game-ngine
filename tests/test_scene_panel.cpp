@@ -11,7 +11,10 @@
 #include "world/scene_view_panel.h"
 #include "world/viewport_tools.h"
 #include "world/model_bounds.h"
+#include "aether/assets/asset_database.h"
 #include "aether/assets/procedural_mesh.h"
+#include "aether/sprite2d/components.h"
+#include "aether/sprite2d/tilemap.h"
 #include "workspace/editor_workspace.h"
 #include "aether/templates/templates.h"
 #include "aether/renderer/components.h"
@@ -2393,6 +2396,7 @@ struct DropRig {
     SceneDocument document;
     SceneViewCamera camera;
     ContentDrop drop;
+    const assets::AssetDatabase* index = nullptr;
     stdfs::path content;
     std::string path;
     f32 snap_step = 0.0f;
@@ -2413,7 +2417,7 @@ struct DropRig {
             ImGui::SetCursorScreenPos(ImVec2(200, 60));
             origin = ImGui::GetCursorScreenPos();
             ImGui::InvisibleButton("view", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
-            drop.Accept(document, content, camera, origin, size, snap_step);
+            drop.Accept(document, content, camera, origin, size, snap_step, index);
         });
     }
     ImVec2 Pixel(const Vec3& world) const {
@@ -2431,6 +2435,45 @@ struct DropRig {
 };
 
 } // namespace
+
+AETHER_TEST(ContentDrop_ARealTilemapDragReusesTheLiveIndex) {
+    DropRig rig;
+    rig.content = Scratch("aether_indexed_tilemap_drag");
+    rig.path = "Ground.atilemap";
+
+    assets::AssetMeta tileset_meta;
+    tileset_meta.guid = assets::NewAssetGuid();
+    tileset_meta.importer = "Tileset";
+    sprite2d::TilemapData map;
+    map.tileset = tileset_meta.guid;
+    map.Resize(1, 1);
+    map.AddLayer("Ground");
+    if (!assets::SaveAssetMeta(rig.content / "Ground.atileset.ameta", tileset_meta) ||
+        !sprite2d::SaveTileset(rig.content / "Ground.atileset", {}) ||
+        !sprite2d::SaveTilemap(rig.content / rig.path, map)) { AETHER_CHECK(false); return; }
+    assets::AssetDatabase index(rig.content);
+    index.Scan();
+    const auto* record = index.FindByPath(rig.path);
+    if (!record) { AETHER_CHECK(false); return; }
+    rig.index = &index;
+    WriteBoxModel(rig.content, "Unindexed.glb", Vec3(-1, 0, -1), Vec3(1, 2, 1));
+
+    rig.document.Commands().Clear();
+    const usize before = rig.document.Entities().size();
+    const Vec3 world_point(1.0f, 1.0f, 0.0f);
+    const ImVec2 pixel = rig.Pixel(world_point);
+    rig.DragTo(pixel);
+    AETHER_CHECK(rig.drop.preview && NearVec(rig.drop.point, world_point, 0.05f));
+    rig.Step(pixel, false);
+    AETHER_CHECK(rig.drop.note == "Placed Ground.atilemap" && rig.document.Entities().size() == before + 1);
+    AETHER_CHECK(!stdfs::exists(rig.content / "Unindexed.glb.ameta"));
+    if (rig.document.Selection().size() != 1) { AETHER_CHECK(false); return; }
+    const Entity tilemap = rig.document.Selection().front();
+    const auto* renderer = rig.document.GetWorld().GetComponent<sprite2d::TilemapRenderer>(tilemap);
+    AETHER_CHECK(renderer && renderer->tilemap.guid == record->guid);
+    AETHER_CHECK(NearVec(WorldPositionOf(rig.document, tilemap), world_point, 0.05f));
+    AETHER_CHECK(rig.document.Undo() && !rig.document.CanUndo() && rig.document.Entities().size() == before);
+}
 
 AETHER_TEST(ContentDrop_ARealDragFromARowIsPlacedWhereTheMouseIsReleased) {
     DropRig rig;

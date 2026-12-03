@@ -1691,6 +1691,54 @@ AETHER_TEST(Openers_StrictShippingRejectsTilesetSolidIdsThePlayerCannotLoad) {
     CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
 }
 
+AETHER_TEST(Openers_IndexedTilemapPlacementAvoidsRescanAndKeepsUndo) {
+    ProjectPaths paths;
+    FreshProject("indexed_tilemap_drop", paths);
+    const auto image = assets::EncodePngRgba8(16, 16, std::vector<u8>(16 * 16 * 4, 255));
+    std::ofstream(paths.content / "Ground.png", std::ios::binary)
+        .write(reinterpret_cast<const char*>(image.data()), static_cast<std::streamsize>(image.size()));
+    ContentBrowserPanel browser(paths.file);
+    std::string error;
+    if (!browser.CreateTileset("Ground.png", 16, 16, 0, 0, &error) ||
+        !browser.CreateTilemap("Ground.atileset", &error)) { CHECK(false); return; }
+    const auto* index = browser.Database();
+    const auto* indexed = index ? index->FindByPath("Ground.atilemap") : nullptr;
+    if (!indexed) { CHECK(false); return; }
+    stdfs::copy_file(paths.content / "Ground.png", paths.content / "Unindexed.png");
+    const auto unindexed_meta = paths.content / "Unindexed.png.ameta";
+
+    SceneDocument scene;
+    const Entity parent = scene.CreateEntity("Parent");
+    scene.Commands().Clear();
+    bool placed = false;
+    auto note = PlaceContentAsset(scene, paths.content, "Ground.atilemap", Vec3(2, 3, 0), &placed, parent, index);
+    CHECK(placed && note == "Placed Ground.atilemap");
+    CHECK(!stdfs::exists(unindexed_meta)); // a fresh scan would discover and write its metadata
+    if (!placed || scene.Selection().size() != 1) { CHECK(false); return; }
+    const auto child = scene.Selection().front();
+    const auto* renderer = scene.GetWorld().GetComponent<sprite2d::TilemapRenderer>(child);
+    CHECK(renderer && renderer->tilemap.guid == indexed->guid);
+    CHECK(scene.ParentOf(child) == parent);
+    CHECK(scene.Undo() && !scene.CanUndo() && scene.Entities().size() == 1);
+    CHECK(scene.Redo() && scene.Entities().size() == 2);
+
+    // A map absent from the index still resolves by scanning live content.
+    stdfs::copy_file(paths.content / "Ground.atilemap", paths.content / "New.atilemap");
+    note = PlaceContentAsset(scene, paths.content, "New.atilemap", Vec3{}, &placed, kNullEntity, index);
+    CHECK(placed && note == "Placed New.atilemap" && stdfs::exists(unindexed_meta));
+
+    // An externally replaced sidecar must not place an obsolete GUID.
+    assets::AssetMeta edited;
+    const auto meta_path = paths.content / "Ground.atilemap.ameta";
+    if (!assets::LoadAssetMeta(meta_path, edited, &error)) { CHECK(false); return; }
+    edited.guid = assets::NewAssetGuid();
+    if (!assets::SaveAssetMeta(meta_path, edited, &error)) { CHECK(false); return; }
+    note = PlaceContentAsset(scene, paths.content, "Ground.atilemap", Vec3{}, &placed, kNullEntity, index);
+    if (!placed || scene.Selection().size() != 1) { CHECK(false); return; }
+    renderer = scene.GetWorld().GetComponent<sprite2d::TilemapRenderer>(scene.Selection().front());
+    CHECK(renderer && renderer->tilemap.guid == edited.guid);
+}
+
 AETHER_TEST(Openers_AuthoredTilemapWorksInAnIndependentStrictShippingPackage) {
     ProjectPaths paths;
     FreshProject("place_authored_tilemap", paths);
@@ -1728,7 +1776,8 @@ AETHER_TEST(Openers_AuthoredTilemapWorksInAnIndependentStrictShippingPackage) {
         stdfs::rename(texture, held, move_error);
         if (move_error) { CHECK(false); return; }
         bool missing_placed = true;
-        const auto problem = PlaceContentAsset(drop, paths.content, "Ground.atilemap", Vec3{}, &missing_placed);
+        const auto problem = PlaceContentAsset(drop, paths.content, "Ground.atilemap", Vec3{}, &missing_placed,
+                                               kNullEntity, browser.Database());
         CHECK(!missing_placed && problem.find("Ground.atileset") != std::string::npos &&
               problem.find("missing texture") != std::string::npos && problem.find("Ground.png") != std::string::npos);
         CHECK(drop.Entities() == entities && drop.Selection() == std::vector<Entity>{keep_selected});

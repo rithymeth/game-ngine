@@ -19,7 +19,8 @@ public:
     // `content_root` is the project's content folder, where a prefab dropped from the Content Browser is read from (empty: prefabs cannot be placed).
     // `with_toolbar` false skips the row of controls above the picture: a host that embeds the view in a narrower pane (the Scene tool's centre
     // column) relies on the picture's own chips and the W/E/R keys instead.
-    void Draw(SceneDocument& document, const ModelBoundsCache* bounds = nullptr, const std::filesystem::path& content_root = {}, bool with_toolbar = true);
+    void Draw(SceneDocument& document, const ModelBoundsCache* bounds = nullptr, const std::filesystem::path& content_root = {}, bool with_toolbar = true,
+              const assets::AssetDatabase* index = nullptr);
     // Moves the camera's target to the middle of the selection's boxes (or the whole scene if nothing is selected) and backs off to fit. `bounds` frames
     // an entity by its model's real extent; without it every entity is a unit box.
     void FocusSelection(const SceneDocument& document, const ModelBoundsCache* bounds = nullptr);
