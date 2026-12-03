@@ -62,6 +62,7 @@ from outside the checkout. For example, on Windows:
 ```powershell
 python tools/ci/capture_gpu_evidence.py "$gameDir/AETHER-01.exe" `
   --engine-sha <40-character-commit> --config "Shipping; MSVC <version>" `
+  --release-manifest "$gameDir/GAME_MANIFEST.json" `
   --backend d3d12 --driver-version <installed-driver-version> `
   --screenshot scene.bmp --user-dir gpu-profile --output gpu-evidence.json
 python tools/verify_aether01_capture.py scene.bmp
@@ -75,8 +76,11 @@ requests, software/virtual/remote/unknown adapters where identified,
 unavailable rendering, and runs with no GPU submissions. A normal
 `--headless --report` run reports no adapter and zero GPU frames.
 
-Use the package manifest and capture to tie this evidence to the build, and
-record the driver and device on the test machine. A submission count alone
+The wrapper requires the installed release and cook manifests. It checks the
+release `git_rev`, the player's size and SHA256 entry, the cook manifest's
+Shipping configuration, and matching engine versions before launch, then
+records both manifest hashes in the receipt. Record the driver and device on
+the test machine. A submission count alone
 does not prove correct pixels or completion of a playable route; validate
 the screenshot and independently replay the mission to the ending.
 `capture_gpu_evidence.py` refuses non-hardware, wrong-backend, zero-submission,

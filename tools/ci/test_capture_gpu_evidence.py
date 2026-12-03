@@ -2,6 +2,7 @@
 """Fixture-only tests for the physical GPU evidence capture wrapper."""
 
 import json
+import hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -48,15 +49,34 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         return path
 
     def run_capture(self, player, *extra):
+        manifest = self.write_provenance(player)
         output = self.root / "evidence.json"
         shot = self.root / "capture.bmp"
         output.unlink(missing_ok=True)
         shot.unlink(missing_ok=True)
         result = subprocess.run([sys.executable, CAPTURE, player, "--engine-sha", SHA,
                                  "--config", "Shipping; MSVC 19.44", "--backend", "d3d12",
+                                 "--release-manifest", manifest,
                                  "--screenshot", shot, "--output", output, *extra],
                                 cwd=self.root, capture_output=True, text=True, timeout=10)
         return result, output
+
+    def write_provenance(self, player, *, sha=SHA, configuration="Shipping"):
+        cook = self.root / "CookManifest.json"
+        cook.write_text(json.dumps({"$type": "CookManifest", "$version": 1,
+                                    "configuration": configuration, "engine_version": "0.0.0"}),
+                        encoding="utf-8")
+
+        def entry(path):
+            data = path.read_bytes()
+            return {"path": path.name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+        manifest = self.root / "GAME_MANIFEST.json"
+        manifest.write_text(json.dumps({"$type": "AetherGameRelease", "$version": 1,
+                                        "build_id": "fixture-build", "git_rev": sha,
+                                        "engine_version": "0.0.0", "files": [entry(player), entry(cook)]}),
+                            encoding="utf-8")
+        return manifest
 
     @staticmethod
     def receipt(**updates):
@@ -71,6 +91,10 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         evidence = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(evidence["schema"], "aether.hardware-gpu-evidence.v1")
         self.assertEqual(evidence["engine_sha"], SHA)
+        self.assertEqual(evidence["release"]["git_rev"], SHA)
+        self.assertEqual(evidence["release"]["build_id"], "fixture-build")
+        self.assertEqual(len(evidence["release"]["manifest_sha256"]), 64)
+        self.assertEqual(len(evidence["release"]["cook_manifest_sha256"]), 64)
         self.assertEqual(evidence["driver_version"], "32.0.15.6094")
         self.assertEqual(evidence["driver_version_source"], "operator")
         self.assertEqual(evidence["adapter"]["submitted_frames"], 120)
@@ -120,10 +144,29 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
     def test_rejects_ambiguous_sha_before_launch(self):
         player = self.player(self.receipt())
         result = subprocess.run([sys.executable, CAPTURE, player, "--engine-sha", "deadbeef",
-                                 "--config", "Shipping", "--backend", "d3d12"],
+                                 "--config", "Shipping", "--backend", "d3d12",
+                                 "--release-manifest", self.root / "GAME_MANIFEST.json"],
                                 cwd=self.root, capture_output=True, text=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("40-character", result.stdout + result.stderr)
+
+    def test_rejects_release_provenance_mismatch_before_launch(self):
+        player = self.player(self.receipt())
+        for manifest_sha, configuration, mutate_player, message in (
+                ("f" * 40, "Shipping", False, "git_rev"),
+                (SHA, "Development", False, "Shipping config"),
+                (SHA, "Shipping", True, "player does not match")):
+            with self.subTest(message=message):
+                manifest = self.write_provenance(player, sha=manifest_sha, configuration=configuration)
+                if mutate_player:
+                    player.write_text(player.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+                result = subprocess.run(
+                    [sys.executable, CAPTURE, player, "--engine-sha", SHA, "--config", "Shipping; MSVC 19.44",
+                     "--backend", "d3d12", "--release-manifest", manifest],
+                    cwd=self.root, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stdout + result.stderr)
+                player = self.player(self.receipt())
 
     def test_refuses_to_overwrite_evidence_or_reuse_a_profile(self):
         player = self.player(self.receipt())
@@ -131,12 +174,14 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                                    ("--output", self.root / "evidence.json"),
                                    ("--user-dir", self.root / "profile")):
             with self.subTest(argument=argument):
+                manifest = self.write_provenance(player)
                 if argument == "--user-dir":
                     existing.mkdir(exist_ok=True)
                 else:
                     existing.write_text("keep", encoding="utf-8")
                 command = [sys.executable, CAPTURE, player, "--engine-sha", SHA,
                            "--config", "Shipping", "--backend", "d3d12",
+                           "--release-manifest", manifest,
                            "--driver-version", "1", argument, existing]
                 result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=10)
                 self.assertNotEqual(result.returncode, 0)

@@ -16,6 +16,8 @@ import sys
 
 SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 RECEIPT_PREFIX = "GPU adapter: "
+RELEASE_MANIFEST_TYPE = "AetherGameRelease"
+COOK_MANIFEST_TYPE = "CookManifest"
 
 
 def digest(path):
@@ -61,11 +63,67 @@ def inspect_bmp(path):
     return {"width": width, "height": abs(height), "bits_per_pixel": bits_per_pixel}
 
 
+def read_json(path, label):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise SystemExit(f"{label} is unreadable: {path} ({error})") from error
+    if not isinstance(value, dict):
+        raise SystemExit(f"{label} is not a JSON object: {path}")
+    return value
+
+
+def release_entry(manifest, relative, label):
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        raise SystemExit("release manifest has no file list")
+    matches = [entry for entry in files if isinstance(entry, dict) and
+               str(entry.get("path", "")).casefold() == relative.casefold()]
+    if len(matches) != 1:
+        raise SystemExit(f"release manifest must list {label} exactly once: {relative}")
+    return matches[0]
+
+
+def verify_release_provenance(player, release_path, engine_sha, config):
+    release = read_json(release_path, "release manifest")
+    if release.get("$type") != RELEASE_MANIFEST_TYPE or release.get("$version") != 1:
+        raise SystemExit("release manifest is not an AetherGameRelease v1 manifest")
+    if str(release.get("git_rev", "")).casefold() != engine_sha.casefold():
+        raise SystemExit("release manifest git_rev does not match --engine-sha")
+    root = release_path.parent
+    try:
+        player_relative = player.relative_to(root).as_posix()
+    except ValueError as error:
+        raise SystemExit("player is outside the release manifest directory") from error
+    player_entry = release_entry(release, player_relative, "player")
+    player_hash = digest(player)
+    if player_entry.get("bytes") != player.stat().st_size or player_entry.get("sha256") != player_hash:
+        raise SystemExit("player does not match its release manifest entry")
+
+    cook_path = root / "CookManifest.json"
+    cook_entry = release_entry(release, cook_path.name, "cook manifest")
+    if (not cook_path.is_file() or cook_entry.get("bytes") != cook_path.stat().st_size or
+            cook_entry.get("sha256") != digest(cook_path)):
+        raise SystemExit("CookManifest.json does not match its release manifest entry")
+    cook = read_json(cook_path, "cook manifest")
+    if cook.get("$type") != COOK_MANIFEST_TYPE or cook.get("$version") != 1:
+        raise SystemExit("cook manifest is not a CookManifest v1 manifest")
+    cook_config = str(cook.get("configuration", ""))
+    requested_config = config.split(";", 1)[0].strip()
+    if cook_config.casefold() != "shipping" or requested_config.casefold() != cook_config.casefold():
+        raise SystemExit("cook manifest configuration does not match the requested Shipping config")
+    if release.get("engine_version") != cook.get("engine_version"):
+        raise SystemExit("release and cook manifests disagree on the engine version")
+    return release, release_path, cook_path, player_hash
+
+
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("player", type=Path, help="Installed Shipping player executable")
     result.add_argument("--engine-sha", required=True, help="Exact 40-character engine commit SHA")
     result.add_argument("--config", required=True, help="Exact build configuration or release identifier")
+    result.add_argument("--release-manifest", required=True, type=Path,
+                        help="Installed GAME_MANIFEST.json that binds the player to the SHA/config")
     result.add_argument("--backend", required=True, choices=("d3d12", "vulkan"))
     result.add_argument("--driver-version", help="OS-reported driver version when the player receipt has none")
     result.add_argument("--frames", type=int, default=120)
@@ -83,6 +141,7 @@ def main(argv=None):
     screenshot = args.screenshot.resolve()
     output = args.output.resolve()
     user_dir = args.user_dir.resolve()
+    release_manifest = args.release_manifest.resolve()
     if not player.is_file():
         raise SystemExit(f"player does not exist: {player}")
     if not SHA_RE.fullmatch(args.engine_sha):
@@ -96,6 +155,8 @@ def main(argv=None):
     for label, path in (("screenshot", screenshot), ("output", output), ("user directory", user_dir)):
         if path.exists():
             raise SystemExit(f"{label} already exists; use a clean evidence path: {path}")
+    release, release_manifest, cook_manifest, player_hash = verify_release_provenance(
+        player, release_manifest, args.engine_sha, args.config)
 
     launcher = [sys.executable, str(player)] if player.suffix.lower() == ".py" else [str(player)]
     command = [*launcher, "--require-hardware-gpu", "--backend", args.backend,
@@ -151,7 +212,10 @@ def main(argv=None):
         "adapter": adapter,
         "driver_version": str(driver),
         "driver_version_source": driver_source,
-        "player": {"name": player.name, "sha256": digest(player)},
+        "release": {"build_id": release.get("build_id"), "git_rev": release.get("git_rev"),
+                    "manifest": release_manifest.name, "manifest_sha256": digest(release_manifest),
+                    "cook_manifest": cook_manifest.name, "cook_manifest_sha256": digest(cook_manifest)},
+        "player": {"name": player.name, "sha256": player_hash},
         "capture": {"name": screenshot.name, "sha256": digest(screenshot), **capture},
         "run": {"backend": args.backend, "frames": args.frames, "size": args.size,
                 "arguments": command[len(launcher):]},
