@@ -316,18 +316,43 @@ void CollectTilemapCells(const json& document, const AssetRecord& record,
         const usize l = layer_index++;
         const auto cells = layer.find("cells");
         if (cells == layer.end() || !cells->is_array() || cells->size() != cell_count) continue;
-        for (usize i = 0; i < cells->size(); ++i) {
+        const auto& values = cells->get_ref<const json::array_t&>();
+        for (usize i = 0; i < values.size(); ++i) {
             const auto remember = [&](std::optional<CellWitness>& highest, u32 index) {
                 if (!highest || index > highest->index) highest = CellWitness{l, i, index};
             };
-            const auto& value = (*cells)[i];
-            if (const auto tile = SheetPixels(value)) {
-                remember(highest_tile, *tile);
-            } else if (value.is_number_integer() && !value.is_number_unsigned()) {
-                const i64 cell = value.get<i64>();
+            const auto& value = values[i];
+            if (value.is_number_unsigned()) {
+                const auto tile = value.get<u64>();
+                if (tile <= std::numeric_limits<u32>::max())
+                    remember(highest_tile, static_cast<u32>(tile));
+                continue;
+            }
+            i64 cell;
+            if (value.is_number_integer()) {
+                cell = value.get<i64>();
+            } else if (value.is_boolean()) {
+                cell = value.get<bool>() ? 1 : 0;
+            } else if (value.is_number_float()) {
+                // Continue checking the historically validated whole tile IDs.
+                if (const auto tile = SheetPixels(value)) {
+                    remember(highest_tile, *tile);
+                    continue;
+                }
+                // The legacy decoder truncates toward zero. Do not cast if the
+                // truncated result would be outside the signed cell range.
+                const f64 n = value.get<f64>();
+                if (!(n > std::numeric_limits<i32>::min() - 1.0 &&
+                      n < std::numeric_limits<i32>::max() + 1.0)) continue;
+                cell = static_cast<i32>(n);
+            } else {
+                continue;
+            }
+            if (cell >= 0 && cell <= std::numeric_limits<u32>::max()) {
+                remember(highest_tile, static_cast<u32>(cell));
+            } else if (cell <= -2 && cell >= std::numeric_limits<i32>::min()) {
                 // Tilemap format: -1 is empty; -2 encodes autotile rule 0.
-                if (cell <= -2 && cell >= std::numeric_limits<i32>::min())
-                    remember(highest_rule, static_cast<u32>(-2 - cell));
+                remember(highest_rule, static_cast<u32>(-2 - cell));
             }
         }
     }
