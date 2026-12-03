@@ -2481,6 +2481,17 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
         const auto corner = h.Call("tilemap_ascii", {{"asset", "Levels/Big.atilemap"}, {"layer", "Details"},
                                   {"region", {{"x", 1022}, {"y", 1022}, {"width", 2}, {"height", 2}}}});
         AETHER_CHECK(!corner.is_error && corner.value["rows"] == Json::array({"..", ".."}));
+        const auto grown = h.Call("tilemap_paint", {{"asset", "Levels/Big.atilemap"}, {"layer", "Details"},
+            {"ops", {{{"set", {1023, 1023}}, {"cell", 3}}, {{"resize", {1025, 1025}}}}}});
+        AETHER_CHECK(!grown.is_error && grown.value["width"] == 1025 && grown.value["height"] == 1025);
+        AETHER_CHECK(h.Call("tilemap_paint", {{"asset", "Levels/Big.atilemap"}, {"layer", "Details"},
+            {"ops", {{{"clear", true}}, {{"resize", {4096, 4096}}}}}}).is_error); // two layers exceed the budget
+        if (!grown.is_error) {
+            const auto after = h.Call("tilemap_ascii", {{"asset", "Levels/Big.atilemap"}, {"layer", "Details"},
+                                       {"region", {{"x", 1023}, {"y", 1023}, {"width", 2}, {"height", 2}}}});
+            AETHER_CHECK(!after.is_error && after.value["rows"] == Json::array({"..", "0."}));
+            if (!after.is_error) AETHER_CHECK(after.value["legend"]["0"] == 3);
+        }
     }
     big["path"] = "Levels/TooBig";
     big["width"] = 4096;

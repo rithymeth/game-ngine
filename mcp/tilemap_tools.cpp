@@ -26,12 +26,29 @@ namespace {
 using namespace detail;
 namespace sp = aether::sprite2d;
 
-constexpr u32 kMaxResizeCellsPerLayer = 1000000;
 // Allow a full-size layer without multiplying the format limit by the layer count.
-constexpr u32 kMaxCreatedCells = assets::kMaxTilemapCells;
-constexpr u32 kMaxCreatedLayers = 16;
+constexpr u32 kMaxAuthoringCells = assets::kMaxTilemapCells;
+constexpr u32 kMaxAuthoringLayers = 16;
 constexpr const char* kSymbols = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 constexpr const char* kAutotileSymbols = "~=+*%@&$^";
+
+u32 RequireTilemapDimension(const Json& value, std::string_view label) {
+    if (!value.is_number_integer() || (!value.is_number_unsigned() && value.get<i64>() < 1) ||
+        value.get<u64>() == 0 || value.get<u64>() > assets::kMaxTilemapCells)
+        throw ToolError(std::string(label) + " must be an integer from 1 to " +
+                        std::to_string(assets::kMaxTilemapCells));
+    return value.get<u32>();
+}
+
+void RequireTilemapSize(u32 width, u32 height, usize layers, std::string_view context = {}) {
+    const u64 area = static_cast<u64>(width) * height;
+    if (area > assets::kMaxTilemapCells)
+        throw ToolError(std::string(context) + "a layer would exceed the tilemap format limit of " +
+                        std::to_string(assets::kMaxTilemapCells) + " cells");
+    if (area != 0 && layers > kMaxAuthoringCells / area)
+        throw ToolError(std::string(context) + "the map would exceed the authoring budget of " +
+                        std::to_string(kMaxAuthoringCells) + " cells across all layers");
+}
 
 void RequireSolidTileId(u64 tile) {
     if (tile >= assets::kTilesetSolidIdLimit)
@@ -350,7 +367,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  {"tileset", {{"type", "string"}, {"description", "A tileset asset in the project"}}},
                  {"width", {{"type", "integer"}, {"minimum", 1}, {"maximum", assets::kMaxTilemapCells}}},
                  {"height", {{"type", "integer"}, {"minimum", 1}, {"maximum", assets::kMaxTilemapCells}}},
-                 {"layers", {{"type", "array"}, {"minItems", 1}, {"maxItems", kMaxCreatedLayers},
+                 {"layers", {{"type", "array"}, {"minItems", 1}, {"maxItems", kMaxAuthoringLayers},
                              {"items", {{"type", "string"}}}}}, {"overwrite", {{"type", "boolean"}}}},
                 {"path", "tileset", "width", "height"}),
          [host](const Json& args) -> Json {
@@ -359,25 +376,12 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const AssetRecord& tileset_record = RequireOfType(p, args, "tileset", "Tileset");
              const std::string tileset_path = tileset_record.path; // copied: the scan after saving rebuilds the records
              const AssetGuid tileset_guid = tileset_record.guid;
-             const auto dimension = [&](const char* key) -> u32 {
-                 const auto& v = args[key];
-                 if (!v.is_number_integer() || (!v.is_number_unsigned() && v.get<i64>() < 1) ||
-                     v.get<u64>() == 0 || v.get<u64>() > assets::kMaxTilemapCells)
-                     throw ToolError(std::string(key) + " must be an integer from 1 to " +
-                                     std::to_string(assets::kMaxTilemapCells));
-                 return v.get<u32>();
-             };
-             const u32 width = dimension("width"), height = dimension("height");
-             const u64 area = static_cast<u64>(width) * height;
-             if (area > assets::kMaxTilemapCells)
-                 throw ToolError("A layer would exceed the tilemap format limit of " +
-                                 std::to_string(assets::kMaxTilemapCells) + " cells");
+             const u32 width = RequireTilemapDimension(args["width"], "width");
+             const u32 height = RequireTilemapDimension(args["height"], "height");
              const auto names = args.contains("layers") ? OptStrings(args, "layers") : std::vector<std::string>{"Ground"};
-             if (names.empty() || names.size() > kMaxCreatedLayers)
+             if (names.empty() || names.size() > kMaxAuthoringLayers)
                  throw ToolError("\"layers\" must name 1 to 16 layers");
-             if (area * names.size() > kMaxCreatedCells)
-                 throw ToolError("The map would exceed the creation budget of " +
-                                 std::to_string(kMaxCreatedCells) + " cells across all layers");
+             RequireTilemapSize(width, height, names.size());
              std::error_code ec;
              if (fs::exists(ContentFile(p, rel), ec) && !OptBool(args, "overwrite", false)) throw ToolError(rel + " already exists (pass overwrite)");
              sp::TilemapData m;
@@ -500,6 +504,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "Operations (one key each): {set: [x, y], cell}; {fill: [x0, y0, x1, y1], cell} (a rectangle, clamped to the map); {line: [x0, y0, x1, y1], cell}; "
          "{replace: {from, to}} (every cell of one kind); {ascii: [rows, top first], legend: {symbol: cell}, at: [x, y]} stamps text with its bottom-left at `at` (default [0, 0]; "
          "symbols missing from the legend are an error; '.' is empty unless the legend says otherwise); {clear: true}; {resize: [width, height]} (keeps what fits); {add_layer: name}. "
+         "Resize and add-layer operations share the same 16,777,216-cell budget as creation. "
          "Returns the cells changed and warnings for tile numbers the tileset lacks.",
          Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index for the operations (default: the first)"}}}, {"ops", {{"type", "array"}, {"description", "[{op...}, ...]"}}}}, {"asset", "ops"}),
          [host](const Json& args) -> Json {
@@ -589,12 +594,17 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  } else if (op.contains("clear")) {
                      for (i32& cell : m.layers[current()].cells) cell = sp::kEmpty;
                  } else if (op.contains("resize")) {
-                     const std::vector<i32> c = coords(op["resize"], 2, "\"resize\"");
-                     if (c[0] < 1 || c[1] < 1 || static_cast<unsigned long long>(c[0]) * static_cast<unsigned long long>(c[1]) > kMaxResizeCellsPerLayer) throw ToolError(where + ": the size must be at least 1 x 1 and at most a million cells");
-                     m.Resize(static_cast<u32>(c[0]), static_cast<u32>(c[1]));
+                     const auto& size = op["resize"];
+                     if (!size.is_array() || size.size() != 2)
+                         throw ToolError(where + ": \"resize\" needs [width, height]");
+                     const u32 width = RequireTilemapDimension(size[0], where + ": resize width");
+                     const u32 height = RequireTilemapDimension(size[1], where + ": resize height");
+                     RequireTilemapSize(width, height, m.layers.size(), where + ": ");
+                     if (width != m.width || height != m.height) m.Resize(width, height);
                  } else if (op.contains("add_layer")) {
                      if (!op["add_layer"].is_string() || op["add_layer"].get<std::string>().empty()) throw ToolError(where + ": \"add_layer\" must be a name");
-                     if (m.layers.size() >= 16) throw ToolError("A tilemap has at most 16 layers");
+                     if (m.layers.size() >= kMaxAuthoringLayers) throw ToolError("A tilemap has at most 16 layers");
+                     RequireTilemapSize(m.width, m.height, m.layers.size() + 1, where + ": ");
                      m.AddLayer(op["add_layer"].get<std::string>());
                  } else {
                      throw ToolError(where + ": unknown operation (set, fill, line, replace, ascii, clear, resize, add_layer)");
