@@ -8,6 +8,7 @@
 #include "aether/pak/pak.h"
 #include "aether/project/project.h"
 #include "aether/reflection/reflection.h"
+#include "aether/sprite2d/tilemap.h"
 #include "test_framework.h"
 
 #include <nlohmann/json.hpp>
@@ -238,7 +239,7 @@ AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
     WriteText(paths.content / settings.startup_scene, R"({"$type":"Scene","$version":1,"entities":[]})");
     if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
 
-    const auto write_map = [&](json layer, int width = 2, int height = 2) {
+    const auto write_map = [&](json layer, json width = 2, json height = 2) {
         WriteText(paths.content / "Damaged.atilemap",
                   json({{"$type", "Tilemap"}, {"$version", 1}, {"size", {width, height}},
                         {"layers", json::array({std::move(layer)})}}).dump());
@@ -263,6 +264,16 @@ AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
     write_map({{"name", "Bridge"}, {"cells", "not a cell array"}});
     check_rejected("layer 'Bridge' needs a cells array");
 
+    const auto check_dimension = [&](json width, json height, json cells, const std::string& problem) {
+        write_map({{"name", "Bridge"}, {"cells", std::move(cells)}}, std::move(width), std::move(height));
+        sprite2d::TilemapData map;
+        CHECK(!sprite2d::LoadTilemap(paths.content / "Damaged.atilemap", map, &error));
+        check_rejected(problem);
+    };
+    check_dimension(2.0, 2, {-1, 0, -1, -1}, "tilemap size needs two non-negative integers");
+    check_dimension(0, 16777217, json::array(), "tilemap size needs two non-negative integers");
+    check_dimension(4097, 4096, json::array(), "tilemap size exceeds the 16777216-cell limit");
+
     options.strict_validation = false;
     options.output_dir = root / "Non-strict";
     write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1}}});
@@ -270,6 +281,12 @@ AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
     CHECK(warning.ok && warning.warnings.size() == 1);
     if (warning.warnings.size() == 1)
         CHECK(warning.warnings.front() == "Damaged.atilemap: layer 'Bridge' has 3 cells, expected 4 for a 2x2 map");
+    write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1, -1}}}, 2.0, 2);
+    const auto dimension_warning = cook::Cook(options);
+    CHECK(dimension_warning.ok && dimension_warning.warnings.size() == 1);
+    if (dimension_warning.warnings.size() == 1)
+        CHECK(dimension_warning.warnings.front().find("Damaged.atilemap: tilemap size needs two non-negative integers")
+              != std::string::npos);
 
     options.strict_validation = true;
     options.output_dir = root / "Valid";
@@ -279,10 +296,12 @@ AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
     pak::PakReader pak;
     CHECK(pak.Open(repaired.pak_file.string(), &error) && pak.Contains("Content/Damaged.atilemap"));
 
-    // Zero-area maps are valid at runtime, and absent cells default to an empty array.
-    write_map({{"name", "Unused"}}, 0, 2);
+    // The inclusive axis limit allows zero-area maps without allocating cells.
+    write_map({{"name", "Unused"}}, 0, 16777216);
     const auto empty = cook::Cook(options);
     CHECK(empty.ok && empty.warnings.empty());
+    sprite2d::TilemapData map;
+    CHECK(sprite2d::LoadTilemap(paths.content / "Damaged.atilemap", map, &error));
 }
 
 AETHER_TEST(Cook_RejectsTilesetsThatDisagreeWithCookedTextureDimensions) {

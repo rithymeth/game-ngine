@@ -1,4 +1,5 @@
 #include "aether/sprite2d/tilemap.h"
+#include "aether/assets/tilemap_format.h"
 #include "aether/assets/tileset_format.h"
 #include "aether/core/json_util.h"
 
@@ -15,7 +16,7 @@ namespace aether::sprite2d {
 namespace {
 constexpr int kTilesetFormatVersion = 1;
 constexpr int kTilemapFormatVersion = 1;
-constexpr usize kMaxTilemapCells = 16u * 1024u * 1024u;
+using assets::kMaxTilemapCells;
 
 bool ReadUnsigned(const nlohmann::json& value, u32& out, u32 maximum = std::numeric_limits<u32>::max()) {
     if (!value.is_number_integer() ||
