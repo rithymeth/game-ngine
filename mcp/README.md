@@ -292,7 +292,7 @@ bottom row. Both are real asset types, so they also go through the `kit_*` tools
 | `tilemap_ascii` | A layer as text, top row first: `.` for empty, a symbol per distinct tile in order of first use, `~ = + *` for autotiles; returns the legend; with `solid`, a second grid of the cells that block |
 | `tilemap_paint` | Edit with a list of operations that run on a copy and are saved only if all succeed: `set`, `fill`, `line`, `replace`, `ascii` (stamp text rows with a legend at a position), `clear`, `resize` (keeps what fits), `add_layer`; returns the cells changed and warnings for tiles the tileset lacks |
 | `tilemap_info` | Size, layers, how often each tile and autotile is used, and problems (a tile the tileset does not have, a missing autotile, a layer of the wrong size, a tileset not in the project) |
-| `tilemap_preview` | A PNG returned as an image, drawn from the tileset texture's real tile pictures with the autotiles resolved to the tile each cell shows; optionally the solid cells tinted red and a layer filter |
+| `tilemap_preview` | A PNG returned as an image, drawn from the tileset texture's real tile pictures with the autotiles resolved to the tile each cell shows; optionally the solid cells tinted red and a layer filter. To preview part of a large map, pass `region: {x, y, width, height}` in tile coordinates (row 0 is the bottom). |
 
 A cell is a tile number, `-1` for empty, or `"autotile:N"`.
 

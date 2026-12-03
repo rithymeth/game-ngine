@@ -2355,6 +2355,53 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(only_props["layers_drawn"] == Json::array({"Props"}));
     AETHER_CHECK(h.Call("tilemap_preview", {{"asset", "Levels/Cave.atilemap"}, {"scale", 99}}).is_error);
 
+    // A region is a pixel-identical crop, including cells adjacent to
+    // autotile neighbors outside the region and solid tint inside it.
+    const Json region = {{"x", 1}, {"y", 0}, {"width", 5}, {"height", 2}};
+    const auto crop_path = dir / "crop.png";
+    const auto crop = h.Rpc("tools/call", {{"name", "tilemap_preview"}, {"arguments",
+        {{"asset", "Levels/Cave.atilemap"}, {"scale", 2}, {"path", crop_path.string()}, {"show_solid", true}, {"region", region}}}});
+    AETHER_CHECK(crop["result"]["isError"] == false && crop["result"]["content"].size() == 2);
+    if (crop["result"]["isError"] == false) {
+        const auto crop_meta = Json::parse(crop["result"]["content"][0]["text"].get<std::string>());
+        AETHER_CHECK(crop_meta["region"] == region && crop_meta["width"] == 160 && crop_meta["height"] == 64);
+        assets::ImageData crop_img;
+        const bool decoded = assets::DecodeImageFile(crop_path.string(), crop_img);
+        AETHER_CHECK(decoded && crop_img.width == 160 && crop_img.height == 64);
+        if (decoded && crop_img.width == 160 && crop_img.height == 64 && img.width == 192 && img.height == 96) {
+            bool identical = true;
+            for (u32 y = 0; y < crop_img.height; ++y) {
+                const auto* expected = pixel(32, static_cast<int>(y) + 32);
+                const auto* actual = crop_img.pixels.data() + y * crop_img.width * 4;
+                identical &= std::equal(actual, actual + crop_img.width * 4, expected);
+            }
+            AETHER_CHECK(identical);
+        }
+    }
+    for (const Json& invalid : {Json::array({1, 0, 5, 2}),
+                               Json{{"x", 1}, {"y", 0}, {"width", 5}},
+                               Json{{"x", -1}, {"y", 0}, {"width", 5}, {"height", 2}},
+                               Json{{"x", 1}, {"y", 0.5}, {"width", 5}, {"height", 2}},
+                               Json{{"x", 1}, {"y", 3}, {"width", 5}, {"height", 1}},
+                               Json{{"x", 1}, {"y", 0}, {"width", 0}, {"height", 2}},
+                               Json{{"x", 1}, {"y", 0}, {"width", 6}, {"height", 2}},
+                               Json{{"x", 1}, {"y", 0}, {"width", std::numeric_limits<u64>::max()}, {"height", 2}}}) {
+        AETHER_CHECK(h.Call("tilemap_preview", {{"asset", "Levels/Cave.atilemap"}, {"region", invalid}}).is_error);
+    }
+
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", "Levels/Large"}, {"tileset", "Tilesets/Ground.atileset"},
+                                           {"width", 300}, {"height", 300}}).is_error);
+    const Json large_args = {{"asset", "Levels/Large.atilemap"}, {"scale", 1}};
+    AETHER_CHECK(h.Call("tilemap_preview", large_args).is_error);
+    Json section_args = large_args;
+    section_args["region"] = {{"x", 236}, {"y", 236}, {"width", 64}, {"height", 64}};
+    const auto large_crop = h.Rpc("tools/call", {{"name", "tilemap_preview"}, {"arguments", section_args}});
+    AETHER_CHECK(large_crop["result"]["isError"] == false && large_crop["result"]["content"].size() == 2);
+    if (large_crop["result"]["isError"] == false) {
+        const auto large_meta = Json::parse(large_crop["result"]["content"][0]["text"].get<std::string>());
+        AETHER_CHECK(large_meta["width"] == 1024 && large_meta["height"] == 1024);
+    }
+
     // --- kit_* tools know both types
     for (const char* type : {"tileset", "tilemap"}) {
         Json schema = h.Call("kit_schema", {{"type", type}}).value;
