@@ -61,6 +61,39 @@ sp::TilemapData LoadTilemapAsset(OpenProject& p, const AssetRecord& r) {
     return m;
 }
 
+struct TileRegion {
+    i32 x, y, width, height;
+
+    Json ToJson() const { return {{"x", x}, {"y", y}, {"width", width}, {"height", height}}; }
+};
+
+Json TileRegionSchema() {
+    return Schema({{"x", {{"type", "integer"}, {"minimum", 0}, {"description", "Leftmost tile column"}}},
+                   {"y", {{"type", "integer"}, {"minimum", 0}, {"description", "Bottom tile row (row 0 is the bottom of the map)"}}},
+                   {"width", {{"type", "integer"}, {"minimum", 1}}},
+                   {"height", {{"type", "integer"}, {"minimum", 1}}}}, {"x", "y", "width", "height"});
+}
+
+TileRegion RequestedTileRegion(const sp::TilemapData& map, const Json& args) {
+    if (!args.contains("region")) return {0, 0, static_cast<i32>(map.width), static_cast<i32>(map.height)};
+    if (map.width == 0 || map.height == 0) throw ToolError("The map has no size");
+    const auto& region = args["region"];
+    if (!region.is_object()) throw ToolError("\"region\" must specify x, y, width and height in tile coordinates");
+    const auto field = [&](const char* name, u32 max, bool positive) -> i32 {
+        const auto it = region.find(name);
+        if (it == region.end() || !it->is_number_integer() ||
+            (!it->is_number_unsigned() && it->get<i64>() < 0) ||
+            it->get<u64>() > max || (positive && it->get<u64>() == 0))
+            throw ToolError(std::string("region.") + name + " must be an integer from " +
+                            (positive ? "1" : "0") + " to " + std::to_string(max));
+        return it->get<i32>();
+    };
+    const i32 x = field("x", map.width - 1, false);
+    const i32 y = field("y", map.height - 1, false);
+    return {x, y, field("width", map.width - static_cast<u32>(x), true),
+                  field("height", map.height - static_cast<u32>(y), true)};
+}
+
 void SaveWithScan(OpenProject& p, const std::string& rel, const std::function<bool(const fs::path&, std::string*)>& save) {
     const fs::path file = ContentFile(p, rel);
     std::error_code ec;
@@ -373,13 +406,17 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
         {"tilemap_ascii",
          "A layer as text, top row first (so it reads like the level looks): one symbol per cell, '.' for empty, a letter or digit per distinct tile (in order of first use) and "
          "~ = + * for autotiles. Returns the rows and the legend (symbol -> cell), so tilemap_paint's ascii operation can write it back. With `solid`, a second grid marks cells "
-         "that block ('#') through the tileset's solid tiles on the colliding layers. `legend` fixes symbols you choose: {\"#\": 5, \"~\": \"autotile:0\"}.",
-         Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index (default: the first)"}}}, {"solid", {{"type", "boolean"}}}, {"legend", {{"type", "object"}}}}, {"asset"}),
+         "that block ('#') through the tileset's solid tiles on the colliding layers. `legend` fixes symbols you choose: {\"#\": 5, \"~\": \"autotile:0\"}. "
+         "`region` limits both grids to a rectangle in tile coordinates.",
+         Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index (default: the first)"}}}, {"solid", {{"type", "boolean"}}}, {"legend", {{"type", "object"}}},
+                 {"region", TileRegionSchema()}}, {"asset"}),
          [host](const Json& args) -> Json {
              OpenProject& p = host->Require();
              const AssetRecord& r = RequireOfType(p, args, "asset", "Tilemap");
              const sp::TilemapData m = LoadTilemapAsset(p, r);
              const usize layer = LayerIndex(m, args);
+             const TileRegion region = RequestedTileRegion(m, args);
+             const auto [x0, y0, cols, row_count] = region;
              std::map<i32, char> symbol_of;
              std::set<char> taken = {'.'};
              if (args.contains("legend")) {
@@ -406,9 +443,9 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  return c;
              };
              std::vector<std::string> rows;
-             for (i32 y = static_cast<i32>(m.height) - 1; y >= 0; --y) {
+             for (i32 y = y0 + row_count - 1; y >= y0; --y) {
                  std::string row;
-                 for (i32 x = 0; x < static_cast<i32>(m.width); ++x) {
+                 for (i32 x = x0; x < x0 + cols; ++x) {
                      const i32 cell = m.Get(layer, x, y);
                      row.push_back(cell == sp::kEmpty ? '.' : assign(cell));
                  }
@@ -417,15 +454,20 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              Json legend = Json::object();
              for (const auto& [cell, sym] : symbol_of) legend[std::string(1, sym)] = CellJson(cell);
              legend["."] = -1;
-             Json out = {{"layer", m.layers[layer].name}, {"width", m.width}, {"height", m.height}, {"rows", rows}, {"legend", legend}, {"origin", "the bottom-left cell is x 0, y 0; the first row is the top row"}};
+             Json out = {{"layer", m.layers[layer].name}, {"width", cols}, {"height", row_count}, {"rows", rows}, {"legend", legend}, {"origin", "the bottom-left cell is x 0, y 0; the first row is the top row"}};
+             if (args.contains("region")) {
+                 out["region"] = region.ToJson();
+                 out["origin"] = "the bottom-left cell is x " + std::to_string(x0) + ", y " + std::to_string(y0) +
+                                 "; the first row is the top row";
+             }
              if (overflow) out["note"] = "more distinct tiles than symbols: the extras show as '?' (give a legend to choose)";
              if (OptBool(args, "solid", false)) {
                  const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
                  if (!tileset) throw ToolError("\"solid\" needs the map's tileset to be in the project");
                  std::vector<std::string> grid;
-                 for (i32 y = static_cast<i32>(m.height) - 1; y >= 0; --y) {
+                 for (i32 y = y0 + row_count - 1; y >= y0; --y) {
                      std::string row;
-                     for (i32 x = 0; x < static_cast<i32>(m.width); ++x) row.push_back(sp::IsSolidAt(m, *tileset, x, y) ? '#' : '.');
+                     for (i32 x = x0; x < x0 + cols; ++x) row.push_back(sp::IsSolidAt(m, *tileset, x, y) ? '#' : '.');
                      grid.push_back(row);
                  }
                  out["solid_rows"] = grid;
@@ -561,8 +603,9 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
         {"tilemap_preview",
          "See a tilemap: a PNG returned as an image (and saved to `path` if given), drawn from the real tile pictures of the tileset's texture, layers in order, autotiles resolved "
          "to the tile each cell would show. With `show_solid`, the cells that block are tinted red. If the texture cannot be read, tiles are drawn as coloured blocks. `scale` "
-         "enlarges (default: as large as fits in about 1024 pixels).",
+         "enlarges (default: as large as fits in about 1024 pixels). Use `region` to preview part of a large map.",
          Schema({{"asset", {{"type", "string"}}}, {"scale", {{"type", "integer"}, {"description", "1-16"}}}, {"show_solid", {{"type", "boolean"}}}, {"layers", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Only these layers"}}},
+                 {"region", TileRegionSchema()},
                  {"path", {{"type", "string"}, {"description", "Also save the PNG here"}}}}, {"asset"}),
          [host](const Json& args) -> Json {
              OpenProject& p = host->Require();
@@ -571,13 +614,18 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
              const u32 tw = tileset ? tileset->tile_width : 16, th = tileset ? tileset->tile_height : 16;
              if (m.width == 0 || m.height == 0) throw ToolError("The map has no size");
-             u32 scale = std::clamp<u32>(1024 / std::max(1u, m.width * tw), 1u, 8u);
+             const auto [x0, y0, cols, rows] = RequestedTileRegion(m, args);
+             const u64 native_width = static_cast<u64>(cols) * tw;
+             u32 scale = static_cast<u32>(std::clamp<u64>(1024 / std::max(u64{1}, native_width), 1, 8));
              if (args.contains("scale")) {
                  if (!args["scale"].is_number_integer() || args["scale"].get<long long>() < 1 || args["scale"].get<long long>() > 16) throw ToolError("\"scale\" must be an integer from 1 to 16");
                  scale = args["scale"].get<u32>();
              }
-             const unsigned long long width = static_cast<unsigned long long>(m.width) * tw * scale, height = static_cast<unsigned long long>(m.height) * th * scale;
-             if (width * height > 16ull * 1024 * 1024) throw ToolError("The picture would be " + std::to_string(width) + " x " + std::to_string(height) + " pixels: use a smaller scale");
+             const u64 width = native_width * scale, height = static_cast<u64>(rows) * th * scale;
+             constexpr u64 max_pixels = 16ull * 1024 * 1024;
+             if (width == 0 || height == 0 || width > max_pixels / height)
+                 throw ToolError("The picture would be " + std::to_string(width) + " x " + std::to_string(height) +
+                                 " pixels: specify a smaller region" + (scale > 1 ? " or scale" : ""));
              std::set<std::string> only;
              if (args.contains("layers")) for (const std::string& n : OptStrings(args, "layers")) only.insert(n);
 
@@ -587,9 +635,12 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  if (const AssetRecord* tex = p.database->Find(tileset->texture)) have_image = assets::DecodeImageFile(p.database->SourcePath(tex->guid).string(), image);
              }
              std::vector<u8> rgba(static_cast<usize>(width * height) * 4, 255);
+             // The image's top-left offset in the full map keeps a crop's checkerboard unchanged.
+             const u64 image_x = static_cast<u64>(x0) * tw * scale;
+             const u64 image_y = static_cast<u64>(static_cast<i32>(m.height) - y0 - rows) * th * scale;
              for (usize py = 0; py < height; ++py) {
                  for (usize px = 0; px < width; ++px) {
-                     const bool checker = (((px / (4 * scale)) + (py / (4 * scale))) & 1) != 0;
+                     const bool checker = ((((image_x + px) / (4 * scale)) + ((image_y + py) / (4 * scale))) & 1) != 0;
                      const u8 v = checker ? 44 : 36;
                      const usize o = (py * width + px) * 4;
                      rgba[o] = rgba[o + 1] = v;
@@ -605,11 +656,11 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  if (!only.empty() && only.count(layer.name) == 0) continue;
                  const usize li = static_cast<usize>(&layer - m.layers.data());
                  drawn.push_back(layer.name);
-                 for (i32 y = 0; y < static_cast<i32>(m.height); ++y) {
-                     for (i32 x = 0; x < static_cast<i32>(m.width); ++x) {
+                 for (i32 y = y0; y < y0 + rows; ++y) {
+                     for (i32 x = x0; x < x0 + cols; ++x) {
                          const i32 tile = tileset ? sp::ResolveTile(m, *tileset, li, x, y) : (m.Get(li, x, y) >= 0 ? m.Get(li, x, y) : sp::kEmpty);
                          if (tile < 0) continue;
-                         const usize ox = static_cast<usize>(x) * tw * scale, oy = static_cast<usize>(static_cast<i32>(m.height) - 1 - y) * th * scale;
+                         const usize ox = static_cast<usize>(x - x0) * tw * scale, oy = static_cast<usize>(y0 + rows - 1 - y) * th * scale;
                          u32 sx = 0, sy = 0;
                          bool sample = false;
                          if (have_image && tileset && tileset->Columns() > 0) {
@@ -637,10 +688,10 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  }
              }
              if (OptBool(args, "show_solid", false) && tileset) {
-                 for (i32 y = 0; y < static_cast<i32>(m.height); ++y) {
-                     for (i32 x = 0; x < static_cast<i32>(m.width); ++x) {
+                 for (i32 y = y0; y < y0 + rows; ++y) {
+                     for (i32 x = x0; x < x0 + cols; ++x) {
                          if (!sp::IsSolidAt(m, *tileset, x, y)) continue;
-                         const usize ox = static_cast<usize>(x) * tw * scale, oy = static_cast<usize>(static_cast<i32>(m.height) - 1 - y) * th * scale;
+                         const usize ox = static_cast<usize>(x - x0) * tw * scale, oy = static_cast<usize>(y0 + rows - 1 - y) * th * scale;
                          for (u32 ty = 0; ty < th * scale; ++ty) {
                              for (u32 tx = 0; tx < tw * scale; ++tx) {
                                  const usize o = ((oy + ty) * width + (ox + tx)) * 4;
@@ -655,6 +706,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const std::vector<u8> png = EncodePngRgba(rgba, static_cast<u32>(width), static_cast<u32>(height));
              if (png.empty()) throw ToolError("Could not encode the PNG");
              Json out = {{"width", width}, {"height", height}, {"scale", scale}, {"tile_size", {{"width", tw}, {"height", th}}}, {"layers_drawn", drawn}, {"textured", have_image}};
+             if (args.contains("region")) out["region"] = TileRegion{x0, y0, cols, rows}.ToJson();
              if (args.contains("path") && args["path"].is_string()) {
                  const fs::path file = args["path"].get<std::string>();
                  std::error_code ec;
