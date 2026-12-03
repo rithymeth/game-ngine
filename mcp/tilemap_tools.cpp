@@ -456,7 +456,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
     server.AddTool(
         {"tilemap_ascii",
          "A layer as text, top row first (so it reads like the level looks): one symbol per cell, '.' for empty, a letter or digit per distinct tile (in order of first use) and "
-         "~ = + * for autotiles. Returns the rows and the legend (symbol -> cell), so tilemap_paint's ascii operation can write it back. With `solid`, a second grid marks cells "
+         "~ = + * for autotiles. Returns the rows and the legend (symbol -> cell). If `stampable` is true, tilemap_paint's ascii operation can write the rows back. With `solid`, a second grid marks cells "
          "that block ('#') through the tileset's solid tiles on the colliding layers. `legend` fixes symbols you choose: {\"#\": 5, \"~\": \"autotile:0\"}. "
          "`region` limits both grids to a rectangle in tile coordinates.",
          Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index (default: the first)"}}}, {"solid", {{"type", "boolean"}}}, {"legend", {{"type", "object"}}},
@@ -474,8 +474,25 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  if (!args["legend"].is_object()) throw ToolError("\"legend\" must be an object of symbol to cell");
                  for (auto& [sym, value] : args["legend"].items()) {
                      if (sym.size() != 1) throw ToolError("Legend symbols are single characters");
-                     symbol_of[ParseCell(value, "A legend value")] = sym[0];
+                     const i32 cell = ParseCell(value, "A legend value");
+                     if (sym[0] == ' ' || (sym[0] == '.' && cell != sp::kEmpty))
+                         throw ToolError("Use '.' only for empty cells; a space skips a cell when stamping");
+                     symbol_of[cell] = sym[0];
                      taken.insert(sym[0]);
+                 }
+             }
+             const std::string_view tile_pool = kSymbols, auto_pool = kAutotileSymbols;
+             // An overflow placeholder must never be bound in the returned
+             // legend, even when the caller explicitly uses '?' for a tile.
+             char overflow_marker = '?';
+             if (taken.count(overflow_marker)) {
+                 overflow_marker = 0;
+                 for (char c = '!'; c <= '~'; ++c) {
+                     if (!taken.count(c) && tile_pool.find(c) == std::string_view::npos &&
+                         auto_pool.find(c) == std::string_view::npos) {
+                         overflow_marker = c;
+                         break;
+                     }
                  }
              }
              usize next_tile = 0, next_auto = 0;
@@ -483,13 +500,17 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              auto assign = [&](i32 cell) {
                  const auto it = symbol_of.find(cell);
                  if (it != symbol_of.end()) return it->second;
-                 const std::string pool = sp::IsAutotileCell(cell) ? std::string(kAutotileSymbols) : std::string(kSymbols);
-                 usize& cursor = sp::IsAutotileCell(cell) ? next_auto : next_tile;
+                 const bool autotile = sp::IsAutotileCell(cell);
+                 const std::string_view pool = autotile ? auto_pool : tile_pool;
+                 usize& cursor = autotile ? next_auto : next_tile;
                  while (cursor < pool.size() && taken.count(pool[cursor])) ++cursor;
-                 char c = '?';
-                 if (cursor < pool.size()) c = pool[cursor++];
-                 else overflow = true;
-                 if (c != '?') taken.insert(c);
+                 if (cursor == pool.size()) {
+                     if (!overflow_marker) throw ToolError("Not enough distinct ASCII symbols; use a smaller region or adjust the legend");
+                     overflow = true;
+                     return overflow_marker;
+                 }
+                 const char c = pool[cursor++];
+                 taken.insert(c);
                  symbol_of[cell] = c;
                  return c;
              };
@@ -505,13 +526,15 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              Json legend = Json::object();
              for (const auto& [cell, sym] : symbol_of) legend[std::string(1, sym)] = CellJson(cell);
              legend["."] = -1;
-             Json out = {{"layer", m.layers[layer].name}, {"width", cols}, {"height", row_count}, {"rows", rows}, {"legend", legend}, {"origin", "the bottom-left cell is x 0, y 0; the first row is the top row"}};
+             Json out = {{"layer", m.layers[layer].name}, {"width", cols}, {"height", row_count}, {"rows", rows}, {"legend", legend}, {"stampable", !overflow}, {"origin", "the bottom-left cell is x 0, y 0; the first row is the top row"}};
              if (args.contains("region")) {
                  out["region"] = region.ToJson();
                  out["origin"] = "the bottom-left cell is x " + std::to_string(x0) + ", y " + std::to_string(y0) +
                                  "; the first row is the top row";
              }
-             if (overflow) out["note"] = "more distinct tiles than symbols: the extras show as '?' (give a legend to choose)";
+             if (overflow)
+                 out["note"] = "More distinct cells than symbols: '" + std::string(1, overflow_marker) +
+                               "' is an unbound placeholder. Use a smaller region or supply more legend symbols before stamping.";
              if (OptBool(args, "solid", false)) {
                  const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
                  if (!tileset) throw ToolError("\"solid\" needs the map's tileset to be in the project");

@@ -2302,6 +2302,52 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", {{{"set", {1, 1}}, {"cell", "lava"}}}}}).is_error);
     AETHER_CHECK(h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", Json::array()}}).is_error);
 
+    // The text inspector must never hand a lossy copy to the ASCII stamper.
+    const char* dense = "Levels/Distinct.atilemap";
+    const char* target = "Levels/StampTarget.atilemap";
+    AETHER_CHECK(!h.Call("tileset_create", {{"path", "Tilesets/Dense"}, {"texture", "Textures/tiles.tga"},
+                 {"tile_width", 8}, {"tile_height", 8}}).is_error);
+    for (const char* path : {dense, target}) {
+        AETHER_CHECK(!h.Call("tilemap_create", {{"path", path}, {"tileset", "Tilesets/Dense.atileset"},
+                     {"width", 64}, {"height", 1}}).is_error);
+    }
+    Json distinct_ops = Json::array();
+    for (int x = 0; x < 64; ++x) distinct_ops.push_back({{"set", {x, 0}}, {"cell", x}});
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", dense}, {"ops", distinct_ops}}).is_error);
+    const auto stamp = [&](const Json& ascii) {
+        return h.Call("tilemap_paint", {{"asset", target}, {"ops",
+                      {{{"set", {0, 0}}, {"cell", 9}}, {{"ascii", ascii["rows"]}, {"legend", ascii["legend"]}}}}});
+    };
+    const auto overflowed = h.Call("tilemap_ascii", {{"asset", dense}});
+    const auto custom_overflow = h.Call("tilemap_ascii", {{"asset", dense}, {"legend", {{"?", 0}}}});
+    const auto untouched = [&] {
+        return h.Call("tilemap_info", {{"asset", target}}).value["layers"][0]["cells_used"] == 0;
+    };
+    AETHER_CHECK(!overflowed.is_error && !custom_overflow.is_error);
+    if (!overflowed.is_error && !custom_overflow.is_error) {
+        AETHER_CHECK(overflowed.value["stampable"] == false && !overflowed.value["legend"].contains("?"));
+        AETHER_CHECK(overflowed.value["rows"][0].get<std::string>().substr(62) == "??");
+        AETHER_CHECK(stamp(overflowed.value).is_error && untouched());
+        AETHER_CHECK(custom_overflow.value["stampable"] == false && custom_overflow.value["legend"]["?"] == 0);
+        AETHER_CHECK(custom_overflow.value["rows"][0].get<std::string>()[0] == '?');
+        AETHER_CHECK(stamp(custom_overflow.value).is_error && untouched());
+    }
+    AETHER_CHECK(h.Call("tilemap_ascii", {{"asset", dense}, {"legend", {{".", 0}}}}).is_error);
+    AETHER_CHECK(h.Call("tilemap_ascii", {{"asset", dense}, {"legend", {{" ", 0}}}}).is_error);
+    const auto boundary = h.Call("tilemap_ascii", {{"asset", dense},
+                                  {"region", {{"x", 0}, {"y", 0}, {"width", 62}, {"height", 1}}}});
+    AETHER_CHECK(!boundary.is_error && boundary.value["stampable"] == true);
+    if (!boundary.is_error) AETHER_CHECK(!stamp(boundary.value).is_error);
+    const Json complete_legend = {{"?", 62}, {"!", 63}};
+    const auto complete_ascii = h.Call("tilemap_ascii", {{"asset", dense}, {"legend", complete_legend}});
+    AETHER_CHECK(!complete_ascii.is_error && complete_ascii.value["stampable"] == true);
+    if (!complete_ascii.is_error) {
+        AETHER_CHECK(!stamp(complete_ascii.value).is_error);
+        const auto copied = h.Call("tilemap_ascii", {{"asset", target}, {"legend", complete_legend}});
+        AETHER_CHECK(!copied.is_error && copied.value["rows"] == complete_ascii.value["rows"] &&
+                     copied.value["legend"] == complete_ascii.value["legend"]);
+    }
+
     // The other operations: fill, line, replace, clear, layers, resize.
     AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"layer", "Props"}, {"ops", {{{"fill", {1, 1, 2, 2}}, {"cell", 6}}}}}).is_error);
     AETHER_CHECK(h.Call("tilemap_info", {{"asset", "Levels/Cave.atilemap"}}).value["layers"][1]["cells_used"] == 4);
