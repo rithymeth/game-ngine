@@ -171,11 +171,35 @@ usize LayerIndex(const sp::TilemapData& m, const Json& args) {
 std::string CellName(i32 cell) { return cell == sp::kEmpty ? "empty" : (sp::IsAutotileCell(cell) ? "autotile:" + std::to_string(sp::AutotileIndex(cell)) : std::to_string(cell)); }
 
 // What is wrong with a map against its tileset (a missing tileset gives no tile checks).
-Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset) {
+// Mutating tools request bounded samples so a successful save can always
+// report its result; the inspectors still get the complete diagnostics.
+Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset, bool* truncated = nullptr) {
     Json problems = Json::array();
-    if (m.width == 0 || m.height == 0) problems.push_back("the map has no size");
+    constexpr usize kPaintWarningLimit = 128;
+    usize bytes_left = 64 * 1024;
+    if (truncated) *truncated = false;
+    const auto append = [&](std::string warning) {
+        if (truncated) {
+            if (problems.size() >= kPaintWarningLimit || warning.size() >= bytes_left) {
+                *truncated = true;
+                return false;
+            }
+            // Budget the escaped JSON string and its separator, not raw text.
+            const usize bytes = Json(warning).dump().size() + 1;
+            if (bytes > bytes_left) {
+                *truncated = true;
+                return false;
+            }
+            bytes_left -= bytes;
+        }
+        problems.push_back(std::move(warning));
+        return true;
+    };
+    if ((m.width == 0 || m.height == 0) && !append("the map has no size")) return problems;
     for (const sp::TileLayer& layer : m.layers) {
-        if (layer.cells.size() != static_cast<usize>(m.width) * m.height) problems.push_back("layer \"" + layer.name + "\" has " + std::to_string(layer.cells.size()) + " cells, not width x height");
+        if (layer.cells.size() != static_cast<usize>(m.width) * m.height &&
+            !append("layer \"" + layer.name + "\" has " + std::to_string(layer.cells.size()) + " cells, not width x height"))
+            return problems;
     }
     if (tileset == nullptr) return problems;
     const u32 tiles = tileset->TileCount();
@@ -184,10 +208,12 @@ Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset) {
         for (const i32 cell : layer.cells) {
             if (cell == sp::kEmpty) continue;
             if (sp::IsAutotileCell(cell)) {
-                if (sp::AutotileIndex(cell) >= tileset->autotiles.size() && reported.insert("a" + std::to_string(cell)).second)
-                    problems.push_back("layer \"" + layer.name + "\" uses autotile " + std::to_string(sp::AutotileIndex(cell)) + ", but the tileset has " + std::to_string(tileset->autotiles.size()));
-            } else if (tiles > 0 && static_cast<u32>(cell) >= tiles && reported.insert("t" + std::to_string(cell)).second) {
-                problems.push_back("layer \"" + layer.name + "\" uses tile " + std::to_string(cell) + ", but the tileset has " + std::to_string(tiles) + " tiles (0 to " + std::to_string(tiles - 1) + ")");
+                if (sp::AutotileIndex(cell) >= tileset->autotiles.size() && reported.insert("a" + std::to_string(cell)).second &&
+                    !append("layer \"" + layer.name + "\" uses autotile " + std::to_string(sp::AutotileIndex(cell)) + ", but the tileset has " + std::to_string(tileset->autotiles.size())))
+                    return problems;
+            } else if (tiles > 0 && static_cast<u32>(cell) >= tiles && reported.insert("t" + std::to_string(cell)).second &&
+                       !append("layer \"" + layer.name + "\" uses tile " + std::to_string(cell) + ", but the tileset has " + std::to_string(tiles) + " tiles (0 to " + std::to_string(tiles - 1) + ")")) {
+                return problems;
             }
         }
     }
@@ -505,7 +531,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "{replace: {from, to}} (every cell of one kind); {ascii: [rows, top first], legend: {symbol: cell}, at: [x, y]} stamps text with its bottom-left at `at` (default [0, 0]; "
          "symbols missing from the legend are an error; '.' is empty unless the legend says otherwise); {clear: true}; {resize: [width, height]} (keeps what fits); {add_layer: name}. "
          "Resize and add-layer operations share the same 16,777,216-cell budget as creation. "
-         "Returns the cells changed and warnings for tile numbers the tileset lacks.",
+         "Returns the cells changed and warnings for tile numbers the tileset lacks. Warnings are sampled if large (warnings_truncated is true).",
          Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index for the operations (default: the first)"}}}, {"ops", {{"type", "array"}, {"description", "[{op...}, ...]"}}}}, {"asset", "ops"}),
          [host](const Json& args) -> Json {
              OpenProject& p = host->Require();
@@ -643,7 +669,8 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  }
              }
              const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
-             Json warnings = MapProblems(m, tileset ? &*tileset : nullptr);
+             bool warnings_truncated = false;
+             Json warnings = MapProblems(m, tileset ? &*tileset : nullptr, &warnings_truncated);
              const bool resized = m.width != old_w || m.height != old_h;
              const usize layers_added = m.layers.size() - old_layers;
              // A repeated or reversed edit need not rewrite the source or
@@ -651,7 +678,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (changed != 0 || resized || layers_added != 0)
                  SaveWithScan(p, asset_path, [&](const fs::path& f, std::string* e) { return sp::SaveTilemap(f, m, e); });
              return {{"path", asset_path}, {"ops_run", ops_run}, {"cells_changed", changed}, {"width", m.width}, {"height", m.height}, {"resized", resized},
-                     {"layers_added", layers_added}, {"warnings", warnings}};
+                     {"layers_added", layers_added}, {"warnings", std::move(warnings)}, {"warnings_truncated", warnings_truncated}};
          }});
 
     server.AddTool(

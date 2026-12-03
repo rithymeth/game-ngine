@@ -2513,7 +2513,8 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
                  {"ops", {{{"set", {3, 2}}, {"cell", 99}}}}}).is_error);
     const auto reverted = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Front"},
                         {"ops", {{{"set", {0, 0}}, {"cell", 2}}, {{"set", {0, 0}}, {"cell", -1}}}}});
-    AETHER_CHECK(!reverted.is_error && reverted.value["cells_changed"] == 0);
+    AETHER_CHECK(!reverted.is_error && reverted.value["cells_changed"] == 0 &&
+                 !reverted.value.value("warnings_truncated", true));
     if (!reverted.is_error) {
         const auto& warnings = reverted.value["warnings"];
         AETHER_CHECK(warnings.size() == 1);
@@ -2534,6 +2535,38 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     const auto corner_after_regrow = h.Call("tilemap_ascii", {{"asset", layered}, {"layer", "Back"},
                          {"region", {{"x", 3}, {"y", 2}, {"width", 1}, {"height", 1}}}});
     AETHER_CHECK(!corner_after_regrow.is_error && corner_after_regrow.value["rows"] == Json::array({"."}));
+
+    // A paint receipt still reports the saved result when the map has many warnings.
+    const char* noisy = "Levels/Noisy.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", noisy}, {"tileset", "Tilesets/Ground.atileset"},
+                                           {"width", 132}, {"height", 1}}).is_error);
+    Json noisy_ops = Json::array();
+    for (int x = 0; x < 132; ++x) noisy_ops.push_back({{"set", {x, 0}}, {"cell", 16 + x}});
+    const auto noisy_edit = h.Call("tilemap_paint", {{"asset", noisy}, {"ops", noisy_ops}});
+    AETHER_CHECK(!noisy_edit.is_error && noisy_edit.value["cells_changed"] == 132 &&
+                 noisy_edit.value.value("warnings_truncated", false) && noisy_edit.value["warnings"].size() == 128);
+    if (!noisy_edit.is_error && noisy_edit.value["warnings"].size() == 128) {
+        AETHER_CHECK(noisy_edit.value["warnings"][0] == "layer \"Ground\" uses tile 16, but the tileset has 16 tiles (0 to 15)");
+        AETHER_CHECK(noisy_edit.value["warnings"][127] == "layer \"Ground\" uses tile 143, but the tileset has 16 tiles (0 to 15)");
+    }
+    const auto saved_layer = h.Call("tilemap_paint", {{"asset", noisy}, {"layer", "New"},
+                       {"ops", {{{"add_layer", "New"}}, {{"set", {0, 0}}, {"cell", 3}}}}});
+    AETHER_CHECK(!saved_layer.is_error && saved_layer.value.value("warnings_truncated", false) &&
+                 saved_layer.value["layers_added"] == 1 && saved_layer.value["cells_changed"] == 1);
+    const auto full_diagnostics = h.Call("tilemap_info", {{"asset", noisy}});
+    AETHER_CHECK(!full_diagnostics.is_error && full_diagnostics.value["layers"].size() == 2 &&
+                 full_diagnostics.value["problems"].size() == 132);
+
+    // Escapes count toward the serialized budget, not just source string length.
+    const char* long_names = "Levels/LongNames.atilemap";
+    const std::string escaped_name(11000, '\n');
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", long_names}, {"tileset", "Tilesets/Ground.atileset"},
+                 {"width", 4}, {"height", 1}, {"layers", {escaped_name}}}).is_error);
+    const auto long_edit = h.Call("tilemap_paint", {{"asset", long_names},
+                        {"ops", {{{"set", {0, 0}}, {"cell", 16}}, {{"set", {1, 0}}, {"cell", 17}},
+                                 {{"set", {2, 0}}, {"cell", 18}}, {{"set", {3, 0}}, {"cell", 19}}}}});
+    AETHER_CHECK(!long_edit.is_error && long_edit.value["cells_changed"] == 4 &&
+                 long_edit.value.value("warnings_truncated", false) && long_edit.value["warnings"].size() == 2);
 
     stdfs::remove_all(dir, g_cleanup_error);
 }
