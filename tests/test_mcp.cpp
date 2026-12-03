@@ -2470,6 +2470,30 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(h.Call("kit_list", {{"type", "tilemap"}}).value[0]["valid"] == true);
     AETHER_CHECK(h.Call("kit_list", {{"type", "tileset"}}).value[0]["valid"] == true);
     AETHER_CHECK(h.Call("kit_validate", {{"type", "tilemap"}, {"definition", {{"$type", "Nonsense"}}}}).value["ok"] == false);
+    // The authoring budget is shared by the layers, not a million cells per layer.
+    Json big = {{"path", "Levels/Big"}, {"tileset", "Tilesets/Ground.atileset"},
+                {"width", 1024}, {"height", 1024}, {"layers", {"Ground", "Details"}}};
+    const auto big_map = h.Call("tilemap_create", big);
+    AETHER_CHECK(!big_map.is_error);
+    if (!big_map.is_error) {
+        AETHER_CHECK(big_map.value["width"] == 1024 && big_map.value["height"] == 1024);
+        AETHER_CHECK(big_map.value["layers"] == big["layers"]);
+        const auto corner = h.Call("tilemap_ascii", {{"asset", "Levels/Big.atilemap"}, {"layer", "Details"},
+                                  {"region", {{"x", 1022}, {"y", 1022}, {"width", 2}, {"height", 2}}}});
+        AETHER_CHECK(!corner.is_error && corner.value["rows"] == Json::array({"..", ".."}));
+    }
+    big["path"] = "Levels/TooBig";
+    big["width"] = 4096;
+    big["height"] = 4096;
+    AETHER_CHECK(h.Call("tilemap_create", big).is_error); // two layers exceed the total budget
+    big.erase("layers");
+    big["width"] = 4097;
+    AETHER_CHECK(h.Call("tilemap_create", big).is_error); // one layer exceeds the format limit
+    big["width"] = 16777217;
+    big["height"] = 1;
+    AETHER_CHECK(h.Call("tilemap_create", big).is_error); // axis exceeds the limit
+    AETHER_CHECK(!stdfs::exists(paths.content / "Levels/TooBig.atilemap"));
+
     stdfs::remove_all(dir, g_cleanup_error);
 }
 

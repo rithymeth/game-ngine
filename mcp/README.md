@@ -288,7 +288,7 @@ bottom row. Both are real asset types, so they also go through the `kit_*` tools
 | Tool | What it does |
 | --- | --- |
 | `tileset_create` / `tileset_info` / `tileset_set` | Make a tileset from a texture in the project (its size is read from the file) with a tile size, margin and spacing; read its grid, solid tiles and autotiles; change the solid tiles (replace, add, remove) and the autotile rules, with every tile number checked against the grid |
-| `tilemap_create` | A map over a tileset: width x height cells with named layers, all empty |
+| `tilemap_create` | A map over a tileset: width x height cells with named layers, all empty. Up to 16,777,216 cells total across all layers (e.g. 4,096 x 4,096 with one layer). |
 | `tilemap_ascii` | A layer as text, top row first: `.` for empty, a symbol per distinct tile in order of first use, `~ = + *` for autotiles; returns the legend; with `solid`, a second grid of the cells that block. Optional `region: {x, y, width, height}` matches `tilemap_preview`; stamp the rows and legend with `at: [x, y]`. |
 | `tilemap_paint` | Edit with a list of operations that run on a copy and are saved only if all succeed: `set`, `fill`, `line`, `replace`, `ascii` (stamp text rows with a legend at a position), `clear`, `resize` (keeps what fits), `add_layer`; returns the cells changed and warnings for tiles the tileset lacks. Batches with no net change do not rewrite the file. |
 | `tilemap_info` | Size, layers, how often each tile and autotile is used, and problems (a tile the tileset does not have, a missing autotile, a layer of the wrong size, a tileset not in the project) |
