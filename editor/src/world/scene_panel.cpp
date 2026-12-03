@@ -667,7 +667,7 @@ void ScenePanel::Draw() {
         ImGui::SameLine();
         if (ImGui::BeginChild("##scene_viewport", ImVec2(middle, 0.0f), true)) {
             record_pane(layout_.viewport_min, layout_.viewport_max);
-            view_->Draw(document_, &bounds_, content_root_, false);
+            view_->Draw(document_, &bounds_, content_root_, false, ContentIndex());
         }
         ImGui::EndChild();
         ImGui::SameLine();
@@ -1081,7 +1081,7 @@ void ScenePanel::DrawNode(Entity entity, const HierarchyIndex& index, const std:
             }
             // A model or a prefab from the Content Browser goes in under this entity, at its origin, as one undo step.
             if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kContentPathPayload); payload != nullptr && payload->Data != nullptr) {
-                status_ = PlaceContentAsset(document_, content_root_, static_cast<const char*>(payload->Data), Vec3(0.0f, 0.0f, 0.0f), nullptr, entity);
+                status_ = PlaceContentAsset(document_, content_root_, static_cast<const char*>(payload->Data), Vec3(0.0f, 0.0f, 0.0f), nullptr, entity, ContentIndex());
             }
             ImGui::EndDragDropTarget();
         }
@@ -1197,7 +1197,7 @@ void ScenePanel::DrawHierarchyFooter() {
         }
         // An asset dropped on the count is placed at the root, at the scene's origin.
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kContentPathPayload); payload != nullptr && payload->Data != nullptr) {
-            status_ = PlaceContentAsset(document_, content_root_, static_cast<const char*>(payload->Data), Vec3(0.0f, 0.0f, 0.0f));
+            status_ = PlaceContentAsset(document_, content_root_, static_cast<const char*>(payload->Data), Vec3(0.0f, 0.0f, 0.0f), nullptr, kNullEntity, ContentIndex());
         }
         ImGui::EndDragDropTarget();
     }

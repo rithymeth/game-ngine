@@ -2287,9 +2287,10 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(automatic["legend"]["0"] == 5 && automatic["legend"]["1"] == 1 && automatic["legend"]["~"] == "autotile:0");
     AETHER_CHECK(automatic["solid_rows"] == Json::array({"........", "........", "#......#", "........"})); // tile 1 blocks, 5 and the autotile do not
     Json usage = h.Call("tilemap_info", {{"asset", "Levels/Cave.atilemap"}}).value;
-    AETHER_CHECK(usage["layers"][0]["usage"]["5"] == 2 && usage["layers"][0]["usage"]["1"] == 2 && usage["layers"][0]["usage"]["autotile:0"] == 8);
+    const Json expected_usage = {{"1", 2}, {"5", 2}, {"autotile:0", 8}};
+    AETHER_CHECK(usage["layers"][0]["usage"] == expected_usage);
     AETHER_CHECK(usage["layers"][0]["cells_used"] == 12);
-    AETHER_CHECK(usage["layers"][1]["cells_used"] == 0);
+    AETHER_CHECK(usage["layers"][1]["cells_used"] == 0 && usage["layers"][1]["usage"] == Json::object());
     AETHER_CHECK(usage["tileset"] == "Tilesets/Ground.atileset" && usage["tileset_tiles"] == 16);
 
     // A failed operation saves nothing.
@@ -2301,6 +2302,52 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"layer", "Nothing"}, {"ops", {{{"clear", true}}}}}).is_error);
     AETHER_CHECK(h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", {{{"set", {1, 1}}, {"cell", "lava"}}}}}).is_error);
     AETHER_CHECK(h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", Json::array()}}).is_error);
+
+    // The text inspector must never hand a lossy copy to the ASCII stamper.
+    const char* dense = "Levels/Distinct.atilemap";
+    const char* target = "Levels/StampTarget.atilemap";
+    AETHER_CHECK(!h.Call("tileset_create", {{"path", "Tilesets/Dense"}, {"texture", "Textures/tiles.tga"},
+                 {"tile_width", 8}, {"tile_height", 8}}).is_error);
+    for (const char* path : {dense, target}) {
+        AETHER_CHECK(!h.Call("tilemap_create", {{"path", path}, {"tileset", "Tilesets/Dense.atileset"},
+                     {"width", 64}, {"height", 1}}).is_error);
+    }
+    Json distinct_ops = Json::array();
+    for (int x = 0; x < 64; ++x) distinct_ops.push_back({{"set", {x, 0}}, {"cell", x}});
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", dense}, {"ops", distinct_ops}}).is_error);
+    const auto stamp = [&](const Json& ascii) {
+        return h.Call("tilemap_paint", {{"asset", target}, {"ops",
+                      {{{"set", {0, 0}}, {"cell", 9}}, {{"ascii", ascii["rows"]}, {"legend", ascii["legend"]}}}}});
+    };
+    const auto overflowed = h.Call("tilemap_ascii", {{"asset", dense}});
+    const auto custom_overflow = h.Call("tilemap_ascii", {{"asset", dense}, {"legend", {{"?", 0}}}});
+    const auto untouched = [&] {
+        return h.Call("tilemap_info", {{"asset", target}}).value["layers"][0]["cells_used"] == 0;
+    };
+    AETHER_CHECK(!overflowed.is_error && !custom_overflow.is_error);
+    if (!overflowed.is_error && !custom_overflow.is_error) {
+        AETHER_CHECK(overflowed.value["stampable"] == false && !overflowed.value["legend"].contains("?"));
+        AETHER_CHECK(overflowed.value["rows"][0].get<std::string>().substr(62) == "??");
+        AETHER_CHECK(stamp(overflowed.value).is_error && untouched());
+        AETHER_CHECK(custom_overflow.value["stampable"] == false && custom_overflow.value["legend"]["?"] == 0);
+        AETHER_CHECK(custom_overflow.value["rows"][0].get<std::string>()[0] == '?');
+        AETHER_CHECK(stamp(custom_overflow.value).is_error && untouched());
+    }
+    AETHER_CHECK(h.Call("tilemap_ascii", {{"asset", dense}, {"legend", {{".", 0}}}}).is_error);
+    AETHER_CHECK(h.Call("tilemap_ascii", {{"asset", dense}, {"legend", {{" ", 0}}}}).is_error);
+    const auto boundary = h.Call("tilemap_ascii", {{"asset", dense},
+                                  {"region", {{"x", 0}, {"y", 0}, {"width", 62}, {"height", 1}}}});
+    AETHER_CHECK(!boundary.is_error && boundary.value["stampable"] == true);
+    if (!boundary.is_error) AETHER_CHECK(!stamp(boundary.value).is_error);
+    const Json complete_legend = {{"?", 62}, {"!", 63}};
+    const auto complete_ascii = h.Call("tilemap_ascii", {{"asset", dense}, {"legend", complete_legend}});
+    AETHER_CHECK(!complete_ascii.is_error && complete_ascii.value["stampable"] == true);
+    if (!complete_ascii.is_error) {
+        AETHER_CHECK(!stamp(complete_ascii.value).is_error);
+        const auto copied = h.Call("tilemap_ascii", {{"asset", target}, {"legend", complete_legend}});
+        AETHER_CHECK(!copied.is_error && copied.value["rows"] == complete_ascii.value["rows"] &&
+                     copied.value["legend"] == complete_ascii.value["legend"]);
+    }
 
     // The other operations: fill, line, replace, clear, layers, resize.
     AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"layer", "Props"}, {"ops", {{{"fill", {1, 1, 2, 2}}, {"cell", 6}}}}}).is_error);
@@ -2430,6 +2477,42 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(!h.Call("tileset_set", {{"asset", "Tilesets/Ground.atileset"}, {"add_solid", {10}}}).is_error);
     AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops",
                  {{{"set", {236, 237}}, {"cell", 5}}, {{"fill", {238, 236, 239, 236}}, {"cell", "autotile:0"}}}}}).is_error);
+    // Auto-scale by the longest side, including for a narrow portrait region
+    // that only fits at native size. Compare textured and collision-tinted PNGs
+    // against the explicit native preview at the very same coordinates.
+    const auto preview = [&](u32 width, u32 height, bool tint, u32 scale = 0) {
+        Json args = {{"asset", "Levels/Large.atilemap"}, {"show_solid", tint},
+                     {"region", {{"x", 236}, {"y", 236}, {"width", width}, {"height", height}}}};
+        if (scale) args["scale"] = scale;
+        return h.Rpc("tools/call", {{"name", "tilemap_preview"}, {"arguments", args}})["result"];
+    };
+    const auto portrait = preview(8, 64, true);
+    const auto native = preview(8, 64, true, 1);
+    const auto untinted = preview(8, 64, false, 1);
+    const auto explicit_double = preview(8, 64, true, 2);
+    const auto landscape = preview(64, 8, true);
+    const auto check_preview = [&](const Json& result, u32 width, u32 height) {
+        const bool has_image = result["isError"] == false && result["content"].size() == 2;
+        AETHER_CHECK(has_image);
+        if (has_image) {
+            const auto meta = Json::parse(result["content"][0]["text"].get<std::string>());
+            AETHER_CHECK(meta["width"] == width && meta["height"] == height);
+        }
+        return has_image;
+    };
+    const bool portrait_ok = check_preview(portrait, 128, 1024);
+    const bool native_ok = check_preview(native, 128, 1024);
+    const bool untinted_ok = check_preview(untinted, 128, 1024);
+    if (portrait_ok && native_ok && untinted_ok) {
+        AETHER_CHECK(portrait["content"][1]["data"] == native["content"][1]["data"]);
+        AETHER_CHECK(portrait["content"][1]["data"] != untinted["content"][1]["data"]);
+    }
+    check_preview(explicit_double, 256, 2048);
+    check_preview(landscape, 1024, 128);
+    // Use a top-right crop that fits within the 300x300 fixture.
+    const Json tall_args = {{"asset", "Levels/Large.atilemap"},
+                            {"region", {{"x", 236}, {"y", 170}, {"width", 8}, {"height", 129}}}};
+    check_preview(h.Rpc("tools/call", {{"name", "tilemap_preview"}, {"arguments", tall_args}})["result"], 128, 2064);
     const Json ascii_region = {{"x", 236}, {"y", 236}, {"width", 3}, {"height", 2}};
     const auto ascii_crop = h.Call("tilemap_ascii", {{"asset", "Levels/Large.atilemap"}, {"region", ascii_region}, {"solid", true}});
     AETHER_CHECK(!ascii_crop.is_error);
@@ -2504,6 +2587,88 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     big["height"] = 1;
     AETHER_CHECK(h.Call("tilemap_create", big).is_error); // axis exceeds the limit
     AETHER_CHECK(!stdfs::exists(paths.content / "Levels/TooBig.atilemap"));
+
+    // Layer-local edits still report warnings from layers they do not touch.
+    const char* layered = "Levels/Layered.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", layered}, {"tileset", "Tilesets/Ground.atileset"},
+                 {"width", 4}, {"height", 3}, {"layers", {"Back", "Front"}}}).is_error);
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Back"},
+                 {"ops", {{{"set", {3, 2}}, {"cell", 99}}}}}).is_error);
+    const auto reverted = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Front"},
+                        {"ops", {{{"set", {0, 0}}, {"cell", 2}}, {{"set", {0, 0}}, {"cell", -1}}}}});
+    AETHER_CHECK(!reverted.is_error && reverted.value["cells_changed"] == 0 &&
+                 !reverted.value.value("warnings_truncated", true));
+    if (!reverted.is_error) {
+        const auto& warnings = reverted.value["warnings"];
+        AETHER_CHECK(warnings.size() == 1);
+        if (warnings.size() == 1) AETHER_CHECK(warnings[0].get<std::string>().find("layer \"Back\" uses tile 99") != std::string::npos);
+    }
+
+    const auto added_and_painted = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "New"},
+                        {"ops", {{{"add_layer", "New"}}, {{"set", {0, 0}}, {"cell", 3}}}}});
+    AETHER_CHECK(!added_and_painted.is_error && added_and_painted.value["layers_added"] == 1 &&
+                 added_and_painted.value["cells_changed"] == 1);
+
+    // Cropping and regrowing to the same shape changes the unselected Back
+    // layer; comparing only the selected layer would fail to save that loss.
+    const auto regrown = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Front"},
+                         {"ops", {{{"resize", {3, 3}}}, {{"resize", {4, 3}}}}}});
+    AETHER_CHECK(!regrown.is_error && regrown.value["resized"] == false &&
+                 regrown.value["cells_changed"] == 1 && regrown.value["warnings"].empty());
+    const auto corner_after_regrow = h.Call("tilemap_ascii", {{"asset", layered}, {"layer", "Back"},
+                         {"region", {{"x", 3}, {"y", 2}, {"width", 1}, {"height", 1}}}});
+    AETHER_CHECK(!corner_after_regrow.is_error && corner_after_regrow.value["rows"] == Json::array({"."}));
+
+    // Repeated stale values across layers share a diagnostic, but tile IDs
+    // and autotile indices are distinct and retain first-encounter order.
+    const auto repeated_back = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Back"},
+        {"ops", {{{"set", {0, 0}}, {"cell", "autotile:99"}}, {{"set", {1, 0}}, {"cell", 99}},
+                 {{"set", {2, 0}}, {"cell", "autotile:99"}}}}});
+    const auto repeated_front = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Front"},
+        {"ops", {{{"set", {0, 0}}, {"cell", 99}}, {{"set", {1, 0}}, {"cell", "autotile:99"}}}}});
+    const auto repeated_info = h.Call("tilemap_info", {{"asset", layered}});
+    AETHER_CHECK(!repeated_back.is_error && !repeated_front.is_error && !repeated_info.is_error);
+    if (!repeated_front.is_error && !repeated_info.is_error) {
+        const auto& warnings = repeated_front.value["warnings"];
+        AETHER_CHECK(warnings == repeated_info.value["problems"] && warnings.size() == 2 &&
+                     !repeated_front.value.value("warnings_truncated", true));
+        if (warnings.size() == 2) {
+            AETHER_CHECK(warnings[0].get<std::string>().find("layer \"Back\" uses autotile 99,") == 0);
+            AETHER_CHECK(warnings[1].get<std::string>().find("layer \"Back\" uses tile 99,") == 0);
+        }
+    }
+
+    // A paint receipt still reports the saved result when the map has many warnings.
+    const char* noisy = "Levels/Noisy.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", noisy}, {"tileset", "Tilesets/Ground.atileset"},
+                                           {"width", 132}, {"height", 1}}).is_error);
+    Json noisy_ops = Json::array();
+    for (int x = 0; x < 132; ++x) noisy_ops.push_back({{"set", {x, 0}}, {"cell", 16 + x}});
+    const auto noisy_edit = h.Call("tilemap_paint", {{"asset", noisy}, {"ops", noisy_ops}});
+    AETHER_CHECK(!noisy_edit.is_error && noisy_edit.value["cells_changed"] == 132 &&
+                 noisy_edit.value.value("warnings_truncated", false) && noisy_edit.value["warnings"].size() == 128);
+    if (!noisy_edit.is_error && noisy_edit.value["warnings"].size() == 128) {
+        AETHER_CHECK(noisy_edit.value["warnings"][0] == "layer \"Ground\" uses tile 16, but the tileset has 16 tiles (0 to 15)");
+        AETHER_CHECK(noisy_edit.value["warnings"][127] == "layer \"Ground\" uses tile 143, but the tileset has 16 tiles (0 to 15)");
+    }
+    const auto saved_layer = h.Call("tilemap_paint", {{"asset", noisy}, {"layer", "New"},
+                       {"ops", {{{"add_layer", "New"}}, {{"set", {0, 0}}, {"cell", 3}}}}});
+    AETHER_CHECK(!saved_layer.is_error && saved_layer.value.value("warnings_truncated", false) &&
+                 saved_layer.value["layers_added"] == 1 && saved_layer.value["cells_changed"] == 1);
+    const auto full_diagnostics = h.Call("tilemap_info", {{"asset", noisy}});
+    AETHER_CHECK(!full_diagnostics.is_error && full_diagnostics.value["layers"].size() == 2 &&
+                 full_diagnostics.value["problems"].size() == 132);
+
+    // Escapes count toward the serialized budget, not just source string length.
+    const char* long_names = "Levels/LongNames.atilemap";
+    const std::string escaped_name(11000, '\n');
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", long_names}, {"tileset", "Tilesets/Ground.atileset"},
+                 {"width", 4}, {"height", 1}, {"layers", {escaped_name}}}).is_error);
+    const auto long_edit = h.Call("tilemap_paint", {{"asset", long_names},
+                        {"ops", {{{"set", {0, 0}}, {"cell", 16}}, {{"set", {1, 0}}, {"cell", 17}},
+                                 {{"set", {2, 0}}, {"cell", 18}}, {{"set", {3, 0}}, {"cell", 19}}}}});
+    AETHER_CHECK(!long_edit.is_error && long_edit.value["cells_changed"] == 4 &&
+                 long_edit.value.value("warnings_truncated", false) && long_edit.value["warnings"].size() == 2);
 
     stdfs::remove_all(dir, g_cleanup_error);
 }

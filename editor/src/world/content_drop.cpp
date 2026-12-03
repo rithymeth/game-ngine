@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace aether::editor {
 
@@ -49,12 +50,22 @@ std::string Create2DEntity(SceneDocument& document, const std::string& path, con
     return "Placed " + path;
 }
 
-std::string PlaceTilemap(SceneDocument& document, const std::filesystem::path& content_root,
-                         const std::string& path, const Vec3& at, bool* placed, Entity parent) {
-    if (content_root.empty()) return "Could not place " + path + ": no project Content folder.";
-    assets::AssetDatabase database(content_root);
-    database.Scan();
+bool IsCurrentSource(const assets::AssetDatabase& database, const assets::AssetRecord* record) {
+    if (!record || record->missing || record->IsSubAsset()) return false;
+    const auto source = database.SourcePath(record->guid);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(source, ec)) return false;
+    assets::AssetMeta meta;
+    if (!assets::LoadAssetMeta(database.MetaPath(record->guid), meta) || meta.guid != record->guid) return false;
+    return (meta.importer.empty() ? assets::ImporterForExtension(source) : meta.importer) == record->importer;
+}
+
+// A stale or incomplete browser snapshot asks the caller for one fresh scan.
+std::optional<std::string> PlaceIndexedTilemap(SceneDocument& document, const assets::AssetDatabase& database,
+                                              bool snapshot, const std::string& path, const Vec3& at,
+                                              bool* placed, Entity parent) {
     const auto* record = database.FindByPath(path);
+    if (snapshot && !IsCurrentSource(database, record)) return std::nullopt;
     if (!record || record->missing || record->importer != "Tilemap" || record->guid.IsNull())
         return "Could not place " + path + ": tilemap not found.";
     sprite2d::TilemapData map;
@@ -62,6 +73,7 @@ std::string PlaceTilemap(SceneDocument& document, const std::filesystem::path& c
     if (!sprite2d::LoadTilemap(database.SourcePath(record->guid), map, &error))
         return "Could not place " + path + ": " + error;
     const auto* tileset = database.Find(map.tileset);
+    if (snapshot && !IsCurrentSource(database, tileset)) return std::nullopt;
     if (!tileset || tileset->missing || tileset->importer != "Tileset")
         return "Could not place " + path + ": its tileset is missing.";
     sprite2d::Tileset tileset_data;
@@ -70,6 +82,7 @@ std::string PlaceTilemap(SceneDocument& document, const std::filesystem::path& c
     const bool textured = !tileset_data.texture.IsNull();
     if (textured) {
         const auto* texture = database.Find(tileset_data.texture);
+        if (snapshot && !IsCurrentSource(database, texture)) return std::nullopt;
         const auto dependency = "Could not place " + path + ": " + tileset->path + " references ";
         if (!texture)
             return dependency + "a missing texture (" + assets::ToString(tileset_data.texture) + ").";
@@ -100,6 +113,18 @@ std::string PlaceTilemap(SceneDocument& document, const std::filesystem::path& c
     sprite2d::TilemapRenderer renderer;
     renderer.tilemap.guid = record->guid;
     return Create2DEntity(document, path, at, renderer, placed, parent);
+}
+
+std::string PlaceTilemap(SceneDocument& document, const std::filesystem::path& content_root,
+                         const std::string& path, const Vec3& at, bool* placed, Entity parent,
+                         const assets::AssetDatabase* index) {
+    if (content_root.empty()) return "Could not place " + path + ": no project Content folder.";
+    if (index && index->ContentRoot() == content_root) {
+        if (auto result = PlaceIndexedTilemap(document, *index, true, path, at, placed, parent)) return *result;
+    }
+    assets::AssetDatabase database(content_root);
+    database.Scan();
+    return *PlaceIndexedTilemap(document, database, false, path, at, placed, parent);
 }
 
 std::string PlaceSpriteAtlas(SceneDocument& document, const std::filesystem::path& content_root,
@@ -137,9 +162,9 @@ Vec3 DropPoint(const SceneViewCamera& camera, const ImVec2& origin, const ImVec2
     return ground;
 }
 
-std::string PlaceContentAsset(SceneDocument& document, const std::filesystem::path& content_root, const std::string& content_path, const Vec3& at, bool* placed, Entity parent) {
+std::string PlaceContentAsset(SceneDocument& document, const std::filesystem::path& content_root, const std::string& content_path, const Vec3& at, bool* placed, Entity parent, const assets::AssetDatabase* index) {
     if (placed) *placed = false;
-    if (IsTilemap(content_path)) return PlaceTilemap(document, content_root, content_path, at, placed, parent);
+    if (IsTilemap(content_path)) return PlaceTilemap(document, content_root, content_path, at, placed, parent, index);
     if (IsSpriteAtlas(content_path)) return PlaceSpriteAtlas(document, content_root, content_path, at, placed, parent);
     if (IsPlaceablePrefab(content_path)) {
         if (content_root.empty()) return "Could not place " + content_path;
@@ -158,7 +183,8 @@ std::string PlaceContentAsset(SceneDocument& document, const std::filesystem::pa
     return "Only models (.gltf, .glb), prefabs (.aprefab), tilemaps (.atilemap), and sprite atlases (.aatlas) can be placed in the scene.";
 }
 
-void ContentDrop::Accept(SceneDocument& document, const std::filesystem::path& content_root, const SceneViewCamera& camera, const ImVec2& origin, const ImVec2& size, f32 snap_step) {
+void ContentDrop::Accept(SceneDocument& document, const std::filesystem::path& content_root, const SceneViewCamera& camera, const ImVec2& origin, const ImVec2& size, f32 snap_step,
+                         const assets::AssetDatabase* index) {
     preview = false;
     if (!ImGui::BeginDragDropTarget()) return;
     if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kContentPathPayload, ImGuiDragDropFlags_AcceptBeforeDelivery)) {
@@ -168,7 +194,7 @@ void ContentDrop::Accept(SceneDocument& document, const std::filesystem::path& c
         const Vec3 at = asset_2d ? Drop2DPoint(camera, origin, size, mouse, snap_step)
                                 : DropPoint(camera, origin, size, mouse, snap_step);
         if (payload->IsDelivery()) {
-            note = PlaceContentAsset(document, content_root, path, at);
+            note = PlaceContentAsset(document, content_root, path, at, nullptr, kNullEntity, index);
         } else if (asset_2d || IsPlaceableModel(path) || IsPlaceablePrefab(path)) {
             preview = true; // still being dragged: a marker where it would land
             point = at;

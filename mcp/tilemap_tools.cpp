@@ -171,23 +171,51 @@ usize LayerIndex(const sp::TilemapData& m, const Json& args) {
 std::string CellName(i32 cell) { return cell == sp::kEmpty ? "empty" : (sp::IsAutotileCell(cell) ? "autotile:" + std::to_string(sp::AutotileIndex(cell)) : std::to_string(cell)); }
 
 // What is wrong with a map against its tileset (a missing tileset gives no tile checks).
-Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset) {
+// Mutating tools request bounded samples so a successful save can always
+// report its result; the inspectors still get the complete diagnostics.
+Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset, bool* truncated = nullptr) {
     Json problems = Json::array();
-    if (m.width == 0 || m.height == 0) problems.push_back("the map has no size");
+    constexpr usize kPaintWarningLimit = 128;
+    usize bytes_left = 64 * 1024;
+    if (truncated) *truncated = false;
+    const auto append = [&](std::string warning) {
+        if (truncated) {
+            if (problems.size() >= kPaintWarningLimit || warning.size() >= bytes_left) {
+                *truncated = true;
+                return false;
+            }
+            // Budget the escaped JSON string and its separator, not raw text.
+            const usize bytes = Json(warning).dump().size() + 1;
+            if (bytes > bytes_left) {
+                *truncated = true;
+                return false;
+            }
+            bytes_left -= bytes;
+        }
+        problems.push_back(std::move(warning));
+        return true;
+    };
+    if ((m.width == 0 || m.height == 0) && !append("the map has no size")) return problems;
     for (const sp::TileLayer& layer : m.layers) {
-        if (layer.cells.size() != static_cast<usize>(m.width) * m.height) problems.push_back("layer \"" + layer.name + "\" has " + std::to_string(layer.cells.size()) + " cells, not width x height");
+        if (layer.cells.size() != static_cast<usize>(m.width) * m.height &&
+            !append("layer \"" + layer.name + "\" has " + std::to_string(layer.cells.size()) + " cells, not width x height"))
+            return problems;
     }
     if (tileset == nullptr) return problems;
     const u32 tiles = tileset->TileCount();
-    std::set<std::string> reported;
+    // Tile and autotile encodings occupy disjoint ranges. Format diagnostics
+    // only for the first occurrence of each invalid cell value.
+    std::set<i32> reported;
     for (const sp::TileLayer& layer : m.layers) {
         for (const i32 cell : layer.cells) {
             if (cell == sp::kEmpty) continue;
             if (sp::IsAutotileCell(cell)) {
-                if (sp::AutotileIndex(cell) >= tileset->autotiles.size() && reported.insert("a" + std::to_string(cell)).second)
-                    problems.push_back("layer \"" + layer.name + "\" uses autotile " + std::to_string(sp::AutotileIndex(cell)) + ", but the tileset has " + std::to_string(tileset->autotiles.size()));
-            } else if (tiles > 0 && static_cast<u32>(cell) >= tiles && reported.insert("t" + std::to_string(cell)).second) {
-                problems.push_back("layer \"" + layer.name + "\" uses tile " + std::to_string(cell) + ", but the tileset has " + std::to_string(tiles) + " tiles (0 to " + std::to_string(tiles - 1) + ")");
+                if (sp::AutotileIndex(cell) >= tileset->autotiles.size() && reported.insert(cell).second &&
+                    !append("layer \"" + layer.name + "\" uses autotile " + std::to_string(sp::AutotileIndex(cell)) + ", but the tileset has " + std::to_string(tileset->autotiles.size())))
+                    return problems;
+            } else if (tiles > 0 && static_cast<u32>(cell) >= tiles && reported.insert(cell).second &&
+                       !append("layer \"" + layer.name + "\" uses tile " + std::to_string(cell) + ", but the tileset has " + std::to_string(tiles) + " tiles (0 to " + std::to_string(tiles - 1) + ")")) {
+                return problems;
             }
         }
     }
@@ -406,15 +434,16 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const std::optional<sp::Tileset> tileset = TilesetOf(p, m, &tileset_path);
              Json layers = Json::array();
              for (const sp::TileLayer& layer : m.layers) {
-                 std::map<std::string, usize> use;
+                 // Count encoded cells and format each distinct key once.
+                 std::map<i32, usize> use;
                  usize used = 0;
                  for (const i32 cell : layer.cells) {
                      if (cell == sp::kEmpty) continue;
                      ++used;
-                     ++use[CellName(cell)];
+                     ++use[cell];
                  }
                  Json histogram = Json::object();
-                 for (const auto& [name, n] : use) histogram[name] = n;
+                 for (const auto& [cell, n] : use) histogram[CellName(cell)] = n;
                  layers.push_back({{"name", layer.name}, {"collides", layer.collides}, {"cells_used", used}, {"usage", histogram}});
              }
              Json problems = MapProblems(m, tileset ? &*tileset : nullptr);
@@ -428,7 +457,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
     server.AddTool(
         {"tilemap_ascii",
          "A layer as text, top row first (so it reads like the level looks): one symbol per cell, '.' for empty, a letter or digit per distinct tile (in order of first use) and "
-         "~ = + * for autotiles. Returns the rows and the legend (symbol -> cell), so tilemap_paint's ascii operation can write it back. With `solid`, a second grid marks cells "
+         "~ = + * for autotiles. Returns the rows and the legend (symbol -> cell). If `stampable` is true, tilemap_paint's ascii operation can write the rows back. With `solid`, a second grid marks cells "
          "that block ('#') through the tileset's solid tiles on the colliding layers. `legend` fixes symbols you choose: {\"#\": 5, \"~\": \"autotile:0\"}. "
          "`region` limits both grids to a rectangle in tile coordinates.",
          Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index (default: the first)"}}}, {"solid", {{"type", "boolean"}}}, {"legend", {{"type", "object"}}},
@@ -446,8 +475,25 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  if (!args["legend"].is_object()) throw ToolError("\"legend\" must be an object of symbol to cell");
                  for (auto& [sym, value] : args["legend"].items()) {
                      if (sym.size() != 1) throw ToolError("Legend symbols are single characters");
-                     symbol_of[ParseCell(value, "A legend value")] = sym[0];
+                     const i32 cell = ParseCell(value, "A legend value");
+                     if (sym[0] == ' ' || (sym[0] == '.' && cell != sp::kEmpty))
+                         throw ToolError("Use '.' only for empty cells; a space skips a cell when stamping");
+                     symbol_of[cell] = sym[0];
                      taken.insert(sym[0]);
+                 }
+             }
+             const std::string_view tile_pool = kSymbols, auto_pool = kAutotileSymbols;
+             // An overflow placeholder must never be bound in the returned
+             // legend, even when the caller explicitly uses '?' for a tile.
+             char overflow_marker = '?';
+             if (taken.count(overflow_marker)) {
+                 overflow_marker = 0;
+                 for (char c = '!'; c <= '~'; ++c) {
+                     if (!taken.count(c) && tile_pool.find(c) == std::string_view::npos &&
+                         auto_pool.find(c) == std::string_view::npos) {
+                         overflow_marker = c;
+                         break;
+                     }
                  }
              }
              usize next_tile = 0, next_auto = 0;
@@ -455,13 +501,17 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              auto assign = [&](i32 cell) {
                  const auto it = symbol_of.find(cell);
                  if (it != symbol_of.end()) return it->second;
-                 const std::string pool = sp::IsAutotileCell(cell) ? std::string(kAutotileSymbols) : std::string(kSymbols);
-                 usize& cursor = sp::IsAutotileCell(cell) ? next_auto : next_tile;
+                 const bool autotile = sp::IsAutotileCell(cell);
+                 const std::string_view pool = autotile ? auto_pool : tile_pool;
+                 usize& cursor = autotile ? next_auto : next_tile;
                  while (cursor < pool.size() && taken.count(pool[cursor])) ++cursor;
-                 char c = '?';
-                 if (cursor < pool.size()) c = pool[cursor++];
-                 else overflow = true;
-                 if (c != '?') taken.insert(c);
+                 if (cursor == pool.size()) {
+                     if (!overflow_marker) throw ToolError("Not enough distinct ASCII symbols; use a smaller region or adjust the legend");
+                     overflow = true;
+                     return overflow_marker;
+                 }
+                 const char c = pool[cursor++];
+                 taken.insert(c);
                  symbol_of[cell] = c;
                  return c;
              };
@@ -477,13 +527,15 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              Json legend = Json::object();
              for (const auto& [cell, sym] : symbol_of) legend[std::string(1, sym)] = CellJson(cell);
              legend["."] = -1;
-             Json out = {{"layer", m.layers[layer].name}, {"width", cols}, {"height", row_count}, {"rows", rows}, {"legend", legend}, {"origin", "the bottom-left cell is x 0, y 0; the first row is the top row"}};
+             Json out = {{"layer", m.layers[layer].name}, {"width", cols}, {"height", row_count}, {"rows", rows}, {"legend", legend}, {"stampable", !overflow}, {"origin", "the bottom-left cell is x 0, y 0; the first row is the top row"}};
              if (args.contains("region")) {
                  out["region"] = region.ToJson();
                  out["origin"] = "the bottom-left cell is x " + std::to_string(x0) + ", y " + std::to_string(y0) +
                                  "; the first row is the top row";
              }
-             if (overflow) out["note"] = "more distinct tiles than symbols: the extras show as '?' (give a legend to choose)";
+             if (overflow)
+                 out["note"] = "More distinct cells than symbols: '" + std::string(1, overflow_marker) +
+                               "' is an unbound placeholder. Use a smaller region or supply more legend symbols before stamping.";
              if (OptBool(args, "solid", false)) {
                  const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
                  if (!tileset) throw ToolError("\"solid\" needs the map's tileset to be in the project");
@@ -505,7 +557,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "{replace: {from, to}} (every cell of one kind); {ascii: [rows, top first], legend: {symbol: cell}, at: [x, y]} stamps text with its bottom-left at `at` (default [0, 0]; "
          "symbols missing from the legend are an error; '.' is empty unless the legend says otherwise); {clear: true}; {resize: [width, height]} (keeps what fits); {add_layer: name}. "
          "Resize and add-layer operations share the same 16,777,216-cell budget as creation. "
-         "Returns the cells changed and warnings for tile numbers the tileset lacks.",
+         "Returns the cells changed and warnings for tile numbers the tileset lacks. Warnings are sampled if large (warnings_truncated is true).",
          Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index for the operations (default: the first)"}}}, {"ops", {{"type", "array"}, {"description", "[{op...}, ...]"}}}}, {"asset", "ops"}),
          [host](const Json& args) -> Json {
              OpenProject& p = host->Require();
@@ -513,17 +565,24 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const std::string asset_path = r.path; // copied: the scan after saving rebuilds the records
              sp::TilemapData m = LoadTilemapAsset(p, r);
              if (!args["ops"].is_array() || args["ops"].empty() || args["ops"].size() > 500) throw ToolError("\"ops\" must be 1 to 500 operations");
-             const std::vector<std::vector<i32>> before = [&] {
-                 std::vector<std::vector<i32>> v;
-                 for (const sp::TileLayer& l : m.layers) v.push_back(l.cells);
-                 return v;
-             }();
+             // Only resize can modify existing layers other than the selected one.
+             // Preserve the full original shape for every resize batch, even if
+             // the final dimensions return to their original values.
+             const bool has_resize = std::any_of(args["ops"].begin(), args["ops"].end(),
+                                                 [](const Json& op) { return op.contains("resize"); });
+             std::vector<std::vector<i32>> before_resize;
+             if (has_resize) {
+                 before_resize.reserve(m.layers.size());
+                 for (const sp::TileLayer& l : m.layers) before_resize.push_back(l.cells);
+             }
+             std::vector<i32> before_layer;
              const u32 old_w = m.width, old_h = m.height, old_layers = static_cast<u32>(m.layers.size());
              usize layer = 0;
              bool have_layer = false;
              auto current = [&]() -> usize {
                  if (!have_layer) {
                      layer = LayerIndex(m, args);
+                     if (!has_resize && layer < old_layers) before_layer = m.layers[layer].cells;
                      have_layer = true;
                  }
                  return layer;
@@ -611,18 +670,33 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  }
                  ++ops_run;
              }
-             // Cells whose value differs from before, matched by position (so a resize alone changes nothing that was kept).
              usize changed = 0;
-             for (usize l = 0; l < m.layers.size(); ++l) {
-                 for (u32 y = 0; y < m.height; ++y) {
-                     for (u32 x = 0; x < m.width; ++x) {
-                         const i32 was = (l < before.size() && x < old_w && y < old_h) ? before[l][static_cast<usize>(y) * old_w + x] : sp::kEmpty;
-                         if (was != m.layers[l].cells[static_cast<usize>(y) * m.width + x]) ++changed;
+             if (has_resize) {
+                 // Compare by coordinate: kept cells do not become edits
+                 // just because their storage offsets changed.
+                 for (usize l = 0; l < m.layers.size(); ++l) {
+                     for (u32 y = 0; y < m.height; ++y) {
+                         for (u32 x = 0; x < m.width; ++x) {
+                             const i32 was = (l < before_resize.size() && x < old_w && y < old_h)
+                                 ? before_resize[l][static_cast<usize>(y) * old_w + x] : sp::kEmpty;
+                             if (was != m.layers[l].cells[static_cast<usize>(y) * m.width + x]) ++changed;
+                         }
                      }
+                 }
+             } else if (have_layer) {
+                 const auto& cells = m.layers[layer].cells;
+                 if (layer < old_layers) {
+                     for (usize i = 0; i < cells.size(); ++i)
+                         changed += cells[i] != before_layer[i];
+                 } else {
+                     // Layers added during this batch started with empty cells.
+                     changed = static_cast<usize>(std::count_if(cells.begin(), cells.end(),
+                                                               [](i32 cell) { return cell != sp::kEmpty; }));
                  }
              }
              const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
-             Json warnings = MapProblems(m, tileset ? &*tileset : nullptr);
+             bool warnings_truncated = false;
+             Json warnings = MapProblems(m, tileset ? &*tileset : nullptr, &warnings_truncated);
              const bool resized = m.width != old_w || m.height != old_h;
              const usize layers_added = m.layers.size() - old_layers;
              // A repeated or reversed edit need not rewrite the source or
@@ -630,14 +704,14 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (changed != 0 || resized || layers_added != 0)
                  SaveWithScan(p, asset_path, [&](const fs::path& f, std::string* e) { return sp::SaveTilemap(f, m, e); });
              return {{"path", asset_path}, {"ops_run", ops_run}, {"cells_changed", changed}, {"width", m.width}, {"height", m.height}, {"resized", resized},
-                     {"layers_added", layers_added}, {"warnings", warnings}};
+                     {"layers_added", layers_added}, {"warnings", std::move(warnings)}, {"warnings_truncated", warnings_truncated}};
          }});
 
     server.AddTool(
         {"tilemap_preview",
          "See a tilemap: a PNG returned as an image (and saved to `path` if given), drawn from the real tile pictures of the tileset's texture, layers in order, autotiles resolved "
          "to the tile each cell would show. With `show_solid`, the cells that block are tinted red. If the texture cannot be read, tiles are drawn as coloured blocks. `scale` "
-         "enlarges (default: as large as fits in about 1024 pixels). Use `region` to preview part of a large map.",
+         "enlarges (default: fit the longest side in about 1024 pixels when enlarging). Use `region` to preview part of a large map.",
          Schema({{"asset", {{"type", "string"}}}, {"scale", {{"type", "integer"}, {"description", "1-16"}}}, {"show_solid", {{"type", "boolean"}}}, {"layers", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Only these layers"}}},
                  {"region", TileRegionSchema()},
                  {"path", {{"type", "string"}, {"description", "Also save the PNG here"}}}}, {"asset"}),
@@ -650,12 +724,14 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (m.width == 0 || m.height == 0) throw ToolError("The map has no size");
              const auto [x0, y0, cols, rows] = RequestedTileRegion(m, args);
              const u64 native_width = static_cast<u64>(cols) * tw;
-             u32 scale = static_cast<u32>(std::clamp<u64>(1024 / std::max(u64{1}, native_width), 1, 8));
+             const u64 native_height = static_cast<u64>(rows) * th;
+             const u64 longest_side = std::max({u64{1}, native_width, native_height});
+             u32 scale = static_cast<u32>(std::clamp<u64>(1024 / longest_side, 1, 8));
              if (args.contains("scale")) {
                  if (!args["scale"].is_number_integer() || args["scale"].get<long long>() < 1 || args["scale"].get<long long>() > 16) throw ToolError("\"scale\" must be an integer from 1 to 16");
                  scale = args["scale"].get<u32>();
              }
-             const u64 width = native_width * scale, height = static_cast<u64>(rows) * th * scale;
+             const u64 width = native_width * scale, height = native_height * scale;
              constexpr u64 max_pixels = 16ull * 1024 * 1024;
              if (width == 0 || height == 0 || width > max_pixels / height)
                  throw ToolError("The picture would be " + std::to_string(width) + " x " + std::to_string(height) +

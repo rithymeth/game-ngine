@@ -19,6 +19,8 @@
 #include <unordered_set>
 #include <vector>
 
+namespace aether::assets { class AssetDatabase; }
+
 namespace aether::editor {
 
 class CommandRegistry;
@@ -110,6 +112,9 @@ public:
     // The folder scene paths are relative to (the open project's Content folder). Changing it leaves the open scene alone.
     void SetContentRoot(std::filesystem::path content_root) { content_root_ = std::move(content_root); bounds_.SetContentRoot(content_root_); }
     const std::filesystem::path& ContentRoot() const { return content_root_; }
+    // Ask at the point of use: refreshing the browser can replace its index.
+    void SetContentIndexProvider(std::function<const assets::AssetDatabase*()> provider) { content_index_ = std::move(provider); }
+    const assets::AssetDatabase* ContentIndex() const { return content_index_ ? content_index_() : nullptr; }
     // The extents of the models the scene names, read from the content folder (for picking and outlines). Refreshed when a scene is opened.
     ModelBoundsCache& ModelBounds() { return bounds_; }
     const ModelBoundsCache& ModelBounds() const { return bounds_; }
@@ -301,6 +306,7 @@ private:
     InspectorHeader inspector_header_;
     const std::vector<std::string>* layer_names_ = nullptr;
     std::filesystem::path content_root_;
+    std::function<const assets::AssetDatabase*()> content_index_;
     ModelBoundsCache bounds_;
     RecentScenes recent_scenes_;
     std::filesystem::path recent_scenes_file_;
