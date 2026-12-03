@@ -428,6 +428,79 @@ AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
     CHECK(sprite2d::LoadTilemap(paths.content / "Damaged.atilemap", map, &error));
 }
 
+AETHER_TEST(Cook_ValidatesTileReferencesInLegacyKeyedLayers) {
+    const auto root = stdfs::temp_directory_path() / "aether_cook_legacy_keyed_layers";
+    ProjectPaths paths;
+    std::string error;
+    if (!CreateProject(root, "Legacy Tiles", &paths, &error)) { CHECK(false); return; }
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Start.ascene";
+    settings.always_cook = {"World.atilemap"};
+    WriteText(paths.content / settings.startup_scene, R"({"$type":"Scene","$version":1,"entities":[]})");
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+
+    const auto png = assets::EncodePngRgba8(8, 8, std::vector<u8>(8 * 8 * 4, 255));
+    std::ofstream(paths.content / "Ground.png", std::ios::binary)
+        .write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    const auto texture = GuidOf(paths.content, "Ground.png");
+    if (texture.empty()) { CHECK(false); return; }
+    WriteText(paths.content / "Ground.atileset",
+              json({{"$type", "Tileset"}, {"$version", 1}, {"texture", texture},
+                    {"texture_size", {8, 8}}, {"tile_size", {8, 8}}}).dump());
+    const auto tileset = GuidOf(paths.content, "Ground.atileset");
+    if (tileset.empty()) { CHECK(false); return; }
+    const auto source = paths.content / "World.atilemap";
+    const auto write = [&](int cell, bool keyed) {
+        const json lower = {{"name", "Floor"}, {"cells", {0, -1, -1, -1}}};
+        const json upper = {{"name", "Detail"}, {"cells", {-1, -1, -1, cell}}};
+        const json layers = keyed ? json{{"z_detail", upper}, {"a_floor", lower}} : json::array({lower, upper});
+        WriteText(source, json({{"$type", "Tilemap"}, {"$version", 1}, {"tileset", tileset},
+                                {"size", {2, 2}}, {"layers", layers}}).dump());
+    };
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    options.output_dir = root / "Strict";
+    const std::string prefix = "World.atilemap: layer 1 cell (1, 1) ";
+    const std::string bad_tile = prefix + "uses tile index 1 outside the 1-tile grid in Ground.atileset";
+    for (bool keyed : {false, true}) {
+        write(1, keyed);
+        const auto failed = cook::Cook(options);
+        CHECK(!failed.ok && failed.warnings == std::vector<std::string>{bad_tile});
+        CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+    }
+    write(-2, true);
+    const auto bad_rule = cook::Cook(options);
+    CHECK(!bad_rule.ok && bad_rule.warnings ==
+          std::vector<std::string>{prefix + "uses missing autotile rule 0 in Ground.atileset"});
+
+    options.strict_validation = false;
+    options.configuration = cook::BuildConfiguration::Development;
+    options.output_dir = root / "Development";
+    write(1, true);
+    const auto warned = cook::Cook(options);
+    CHECK(warned.ok && warned.warnings == std::vector<std::string>{bad_tile});
+
+    options.strict_validation = true;
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.output_dir = root / "Compatible";
+    write(0, true);
+    const auto good = cook::Cook(options);
+    CHECK(good.ok && good.warnings.empty());
+    pak::PakReader archive;
+    std::vector<u8> bytes;
+    if (!archive.Open(good.pak_file.string(), &error) || !archive.Read("Content/World.atilemap", bytes)) {
+        CHECK(false);
+        return;
+    }
+    sprite2d::TilemapData loaded;
+    CHECK(sprite2d::TilemapFromBytes(bytes, loaded, &error));
+    CHECK(loaded.layers.size() == 2 && loaded.layers[0].name == "Floor" && loaded.layers[1].name == "Detail");
+    CHECK(loaded.Get(1, 1, 1) == 0);
+}
+
 AETHER_TEST(Cook_RejectsTilesetsThatDisagreeWithCookedTextureDimensions) {
     const auto root = stdfs::temp_directory_path() / "aether_cook_tileset_dimensions";
     ProjectPaths paths;
