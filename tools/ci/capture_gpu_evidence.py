@@ -33,10 +33,30 @@ def inspect_bmp(path):
     pixel_offset = struct.unpack_from("<I", data, 10)[0]
     dib_size = struct.unpack_from("<I", data, 14)[0]
     width, height = struct.unpack_from("<ii", data, 18)
+    planes = struct.unpack_from("<H", data, 26)[0]
     bits_per_pixel = struct.unpack_from("<H", data, 28)[0]
-    if dib_size < 40 or width <= 0 or height == 0 or bits_per_pixel not in (24, 32):
+    compression = struct.unpack_from("<I", data, 30)[0]
+    if (dib_size < 40 or width <= 0 or height == 0 or planes != 1 or
+            bits_per_pixel not in (24, 32) or compression != 0):
         raise ValueError("the BMP capture has unsupported dimensions or pixels")
-    if pixel_offset >= len(data) or len(set(data[pixel_offset:])) < 2:
+    if pixel_offset < 14 + dib_size:
+        raise ValueError("the BMP capture has an invalid pixel offset")
+    bytes_per_pixel = bits_per_pixel // 8
+    row_stride = ((width * bits_per_pixel + 31) // 32) * 4
+    pixel_size = row_stride * abs(height)
+    if pixel_offset > len(data) or pixel_size > len(data) - pixel_offset:
+        raise ValueError("the BMP capture has truncated pixel data")
+    colors = set()
+    for row in range(abs(height)):
+        start = pixel_offset + row * row_stride
+        for column in range(width):
+            offset = start + column * bytes_per_pixel
+            colors.add(data[offset:offset + bytes_per_pixel])
+            if len(colors) > 1:
+                break
+        if len(colors) > 1:
+            break
+    if len(colors) < 2:
         raise ValueError("the BMP capture has no varied pixel evidence")
     return {"width": width, "height": abs(height), "bits_per_pixel": bits_per_pixel}
 

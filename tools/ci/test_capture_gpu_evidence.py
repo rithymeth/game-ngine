@@ -20,7 +20,9 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
 
-    def player(self, receipt, *, code=0, screenshot=True):
+    def player(self, receipt, *, code=0, screenshot=True, pixels=None):
+        if pixels is None:
+            pixels = bytes([0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 255, 255, 0, 0, 0, 255])
         path = self.root / "shipping_player.py"
         path.write_text(textwrap.dedent(f"""\
             import json
@@ -31,7 +33,7 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
             if {screenshot!r}:
                 target = Path(sys.argv[sys.argv.index('--screenshot') + 1])
                 width, height = 2, 2
-                pixels = bytes([0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 255, 255, 0, 0, 0, 255])
+                pixels = {pixels!r}
                 header = bytearray(54)
                 header[:2] = b'BM'
                 struct.pack_into('<I', header, 2, len(header) + len(pixels))
@@ -102,6 +104,15 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         for index, (receipt, code, screenshot, extra, message) in enumerate(cases):
             with self.subTest(index=index):
                 result, output = self.run_capture(self.player(receipt, code=code, screenshot=screenshot), *extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stdout + result.stderr)
+                self.assertFalse(output.exists())
+
+        for pixels, message in ((bytes([0, 0, 0, 255]) * 4, "no varied pixel evidence"),
+                                (bytes([0, 0, 0, 255, 1, 0, 0, 255]), "truncated pixel data")):
+            with self.subTest(message=message):
+                result, output = self.run_capture(
+                    self.player(self.receipt(), pixels=pixels), "--driver-version", "1")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stdout + result.stderr)
                 self.assertFalse(output.exists())
