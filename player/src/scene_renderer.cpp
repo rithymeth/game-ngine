@@ -2891,13 +2891,15 @@ void SceneRenderer::Draw(Game& game, ICommandList& commands, u32 frame_index) {
                 }
                 return &it->second;
             };
-            resolvers.tilemaps = [&renderer, &read_json](const assets::AssetGuid& guid) -> const sprite2d::TilemapData* {
+            resolvers.tilemaps = [&renderer](const assets::AssetGuid& guid) -> const sprite2d::TilemapData* {
                 const std::string key = assets::ToString(guid);
                 auto it = renderer.sprite_tilemaps.find(key);
                 if (it == renderer.sprite_tilemaps.end()) {
                     sprite2d::TilemapData map;
-                    const nlohmann::json json = read_json(guid);
-                    if (json.is_discarded() || json.is_null() || !sprite2d::TilemapFromJson(json, map)) return nullptr;
+                    const auto* asset = renderer.package.FindAssetByGuid(key);
+                    std::vector<u8> bytes;
+                    if (!asset || !renderer.package.ReadContent(asset->path, bytes) ||
+                        !sprite2d::TilemapFromBytes(bytes, map)) return nullptr;
                     it = renderer.sprite_tilemaps.emplace(key, std::move(map)).first;
                 }
                 return &it->second;

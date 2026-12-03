@@ -6741,6 +6741,7 @@
   bool SaveTilemap(const std::filesystem::path&file,const TilemapData&map,std::string*error=nullptr)
   bool SaveTileset(const std::filesystem::path&file,const Tileset&tileset,std::string*error=nullptr)
   bool Set(usize layer,i32 x,i32 y,i32 cell)
+  bool TilemapFromBytes(std::span<const u8>bytes,TilemapData&out,std::string*error=nullptr)
   bool TilemapFromJson(const nlohmann::json&data,TilemapData&out,std::string*error=nullptr)
   bool TilesetFromJson(const nlohmann::json&data,Tileset&out,std::string*error=nullptr)
   bool Uv(i32 tile,f32 out[4])const

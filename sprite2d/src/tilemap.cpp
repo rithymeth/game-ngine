@@ -339,8 +339,8 @@ bool TilemapFromJsonImpl(const nlohmann::json& data, TilemapData& out, std::stri
 class TilemapFileCells {
 public:
     struct Legacy {};
-    struct Limit {};
     TileCells layers;
+    bool exceeded_limit = false;
     bool projected = false;
 
     bool Parse(int depth, nlohmann::json::parse_event_t event, const nlohmann::json& value) {
@@ -349,8 +349,8 @@ public:
             i32 cell = 0;
             if (event != Event::value || !ReadSigned(value, cell)) throw Legacy{};
             auto& cells = layers.back();
-            if (cells.size() >= kMaxTilemapCells) throw Limit{};
-            cells.push_back(cell);
+            if (cells.size() >= kMaxTilemapCells) exceeded_limit = true;
+            else cells.push_back(cell);
             return false; // Do not add the numeric node to the DOM.
         }
         if (depth == 1 && event == Event::key) {
@@ -383,10 +383,45 @@ private:
     bool seen_layers_ = false, layers_key_ = false, in_layers_ = false;
     bool seen_cells_ = false, cells_key_ = false, in_cells_ = false;
 };
+
+template <typename Parse, typename InputOk>
+bool LoadTilemapInput(Parse parse, InputOk input_ok, const std::string& source, TilemapData& out, std::string* error) {
+    return GuardJsonLoader(error, "tilemap", [&] {
+        const auto validate_json = [&](const nlohmann::json& data) {
+            if (!data.is_discarded() && input_ok()) return true;
+            if (error) *error = source + " isn't valid JSON";
+            return false;
+        };
+        try {
+            TilemapFileCells cells;
+            const auto data = parse([&](int depth, nlohmann::json::parse_event_t event, nlohmann::json& value) {
+                return cells.Parse(depth, event, value);
+            });
+            if (!validate_json(data)) return false;
+            // A later duplicate can replace even an oversized array. Decide
+            // only after parsing, so it still reaches the legacy last-wins path.
+            if (cells.exceeded_limit) {
+                if (error) *error = "the map is too large";
+                return false;
+            }
+            return TilemapFromJsonImpl(data, out, error, cells.projected ? &cells.layers : nullptr);
+        } catch (const TilemapFileCells::Legacy&) {
+            const auto data = parse(nullptr);
+            return validate_json(data) && TilemapFromJsonImpl(data, out, error);
+        }
+    });
+}
 } // namespace
 
 bool TilemapFromJson(const nlohmann::json& data, TilemapData& out, std::string* error) {
     return GuardJsonLoader(error, "tilemap", [&] { return TilemapFromJsonImpl(data, out, error); });
+}
+
+bool TilemapFromBytes(std::span<const u8> bytes, TilemapData& out, std::string* error) {
+    const auto parse = [&](nlohmann::json::parser_callback_t callback) {
+        return nlohmann::json::parse(bytes.begin(), bytes.end(), std::move(callback), false);
+    };
+    return LoadTilemapInput(parse, [] { return true; }, "Tilemap content", out, error);
 }
 
 bool LoadTilemap(const std::filesystem::path& file, TilemapData& out, std::string* error) {
@@ -395,30 +430,14 @@ bool LoadTilemap(const std::filesystem::path& file, TilemapData& out, std::strin
         if (error) *error = "Couldn't read " + file.string();
         return false;
     }
-    return GuardJsonLoader(error, "tilemap", [&] {
-        const auto validate_json = [&](const nlohmann::json& data) {
-            if (!data.is_discarded() && !stream.bad()) return true;
-            if (error) *error = file.string() + " isn't valid JSON";
-            return false;
-        };
-        try {
-            TilemapFileCells cells;
-            const auto callback = [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json& value) {
-                return cells.Parse(depth, event, value);
-            };
-            const auto data = nlohmann::json::parse(stream, callback, false);
-            return validate_json(data) && TilemapFromJsonImpl(data, out, error, cells.projected ? &cells.layers : nullptr);
-        } catch (const TilemapFileCells::Legacy&) {
-            // Keep the existing interpretation of duplicate keys and noncanonical values.
+    const auto parse = [&](nlohmann::json::parser_callback_t callback) {
+        if (!callback) {
             stream.clear();
             stream.seekg(0);
-            const auto data = nlohmann::json::parse(stream, nullptr, false);
-            return validate_json(data) && TilemapFromJsonImpl(data, out, error);
-        } catch (const TilemapFileCells::Limit&) {
-            if (error) *error = "the map is too large";
-            return false;
         }
-    });
+        return nlohmann::json::parse(stream, std::move(callback), false);
+    };
+    return LoadTilemapInput(parse, [&] { return !stream.bad(); }, file.string(), out, error);
 }
 bool SaveTilemap(const std::filesystem::path& file, const TilemapData& m, std::string* error) {
     // Validate the same dimensions and layer lengths as the reader before
