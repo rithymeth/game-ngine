@@ -203,15 +203,17 @@ Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset, bool* tru
     }
     if (tileset == nullptr) return problems;
     const u32 tiles = tileset->TileCount();
-    std::set<std::string> reported;
+    // Tile and autotile encodings occupy disjoint ranges. Format diagnostics
+    // only for the first occurrence of each invalid cell value.
+    std::set<i32> reported;
     for (const sp::TileLayer& layer : m.layers) {
         for (const i32 cell : layer.cells) {
             if (cell == sp::kEmpty) continue;
             if (sp::IsAutotileCell(cell)) {
-                if (sp::AutotileIndex(cell) >= tileset->autotiles.size() && reported.insert("a" + std::to_string(cell)).second &&
+                if (sp::AutotileIndex(cell) >= tileset->autotiles.size() && reported.insert(cell).second &&
                     !append("layer \"" + layer.name + "\" uses autotile " + std::to_string(sp::AutotileIndex(cell)) + ", but the tileset has " + std::to_string(tileset->autotiles.size())))
                     return problems;
-            } else if (tiles > 0 && static_cast<u32>(cell) >= tiles && reported.insert("t" + std::to_string(cell)).second &&
+            } else if (tiles > 0 && static_cast<u32>(cell) >= tiles && reported.insert(cell).second &&
                        !append("layer \"" + layer.name + "\" uses tile " + std::to_string(cell) + ", but the tileset has " + std::to_string(tiles) + " tiles (0 to " + std::to_string(tiles - 1) + ")")) {
                 return problems;
             }

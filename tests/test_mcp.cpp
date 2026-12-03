@@ -2536,6 +2536,25 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
                          {"region", {{"x", 3}, {"y", 2}, {"width", 1}, {"height", 1}}}});
     AETHER_CHECK(!corner_after_regrow.is_error && corner_after_regrow.value["rows"] == Json::array({"."}));
 
+    // Repeated stale values across layers share a diagnostic, but tile IDs
+    // and autotile indices are distinct and retain first-encounter order.
+    const auto repeated_back = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Back"},
+        {"ops", {{{"set", {0, 0}}, {"cell", "autotile:99"}}, {{"set", {1, 0}}, {"cell", 99}},
+                 {{"set", {2, 0}}, {"cell", "autotile:99"}}}}});
+    const auto repeated_front = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Front"},
+        {"ops", {{{"set", {0, 0}}, {"cell", 99}}, {{"set", {1, 0}}, {"cell", "autotile:99"}}}}});
+    const auto repeated_info = h.Call("tilemap_info", {{"asset", layered}});
+    AETHER_CHECK(!repeated_back.is_error && !repeated_front.is_error && !repeated_info.is_error);
+    if (!repeated_front.is_error && !repeated_info.is_error) {
+        const auto& warnings = repeated_front.value["warnings"];
+        AETHER_CHECK(warnings == repeated_info.value["problems"] && warnings.size() == 2 &&
+                     !repeated_front.value.value("warnings_truncated", true));
+        if (warnings.size() == 2) {
+            AETHER_CHECK(warnings[0].get<std::string>().find("layer \"Back\" uses autotile 99,") == 0);
+            AETHER_CHECK(warnings[1].get<std::string>().find("layer \"Back\" uses tile 99,") == 0);
+        }
+    }
+
     // A paint receipt still reports the saved result when the map has many warnings.
     const char* noisy = "Levels/Noisy.atilemap";
     AETHER_CHECK(!h.Call("tilemap_create", {{"path", noisy}, {"tileset", "Tilesets/Ground.atileset"},
