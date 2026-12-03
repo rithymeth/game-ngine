@@ -283,10 +283,19 @@ std::string CheckTilemapDimensionsAndLayerSizes(const json& document) {
         const bool not_array = cells != layer.end() && !cells->is_array();
         // Like the runtime loader, an absent field means no cells.
         const usize actual = cells == layer.end() ? 0 : cells->size();
-        if (!not_array && actual == expected) continue;
         if (not_array) return label() + " needs a cells array";
-        return label() + " has " + std::to_string(actual) + " cells, expected " + std::to_string(expected) +
-               " for a " + std::to_string(*width) + "x" + std::to_string(*height) + " map";
+        if (actual != expected)
+            return label() + " has " + std::to_string(actual) + " cells, expected " + std::to_string(expected) +
+                   " for a " + std::to_string(*width) + "x" + std::to_string(*height) + " map";
+        if (actual == 0) continue;
+        const auto& values = cells->get_ref<const json::array_t&>();
+        for (usize offset = 0; offset < values.size(); ++offset) {
+            const auto& value = values[offset];
+            // The runtime's legacy integer conversion also accepts booleans and fractions.
+            if (value.is_number() || value.is_boolean()) continue;
+            return label() + " cell (" + std::to_string(offset % *width) + ", " +
+                   std::to_string(offset / *width) + ") needs a number, found " + value.type_name();
+        }
     }
     return {};
 }

@@ -428,6 +428,59 @@ AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
     CHECK(sprite2d::LoadTilemap(paths.content / "Damaged.atilemap", map, &error));
 }
 
+AETHER_TEST(Cook_ReportsUnreadableTilemapCells) {
+    const auto root = stdfs::temp_directory_path() / "aether_cook_tilemap_cell_types";
+    ProjectPaths paths;
+    std::string error;
+    if (!CreateProject(root, "Tiles", &paths, &error)) { CHECK(false); return; }
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Start.ascene";
+    settings.always_cook = {"Canal.atilemap"};
+    WriteText(paths.content / settings.startup_scene, R"({"$type":"Scene","$version":1,"entities":[]})");
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+
+    const auto source = paths.content / "Canal.atilemap";
+    const auto write = [&](json cell, bool keyed) {
+        const json layer = {{"name", "Bridge"}, {"cells", {-1, -1, std::move(cell), -1}}};
+        const json layers = keyed ? json{{"legacy_bridge", layer}} : json::array({layer});
+        WriteText(source, json({{"$type", "Tilemap"}, {"size", {2, 2}}, {"layers", layers}}).dump());
+    };
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    options.output_dir = root / "Strict";
+    const std::string prefix = "Canal.atilemap: layer 'Bridge' cell (0, 1) needs a number";
+    sprite2d::TilemapData map;
+    for (const auto& cell : {json(nullptr), json("2"), json::array(), json::object()}) {
+        write(cell, cell.is_object());
+        CHECK(!sprite2d::LoadTilemap(source, map, &error));
+        const auto report = cook::Cook(options);
+        CHECK(!report.ok && report.error.find(prefix) != std::string::npos);
+        CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+    }
+
+    options.strict_validation = false;
+    options.configuration = cook::BuildConfiguration::Development;
+    options.output_dir = root / "Development";
+    const auto warning = cook::Cook(options);
+    CHECK(warning.ok && warning.warnings.size() == 1);
+    if (warning.warnings.size() == 1)
+        CHECK(warning.warnings.front().starts_with(prefix));
+
+    options.strict_validation = true;
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.output_dir = root / "Compatible";
+    // Legacy DOM decoding accepts booleans, fractional, and wide integers.
+    for (const auto& cell : {json(true), json(2.5), json(2147483648ull)}) {
+        write(cell, false);
+        CHECK(sprite2d::LoadTilemap(source, map, &error));
+        const auto report = cook::Cook(options);
+        CHECK(report.ok && report.warnings.empty());
+    }
+}
+
 AETHER_TEST(Cook_ValidatesTileReferencesInLegacyKeyedLayers) {
     const auto root = stdfs::temp_directory_path() / "aether_cook_legacy_keyed_layers";
     ProjectPaths paths;
