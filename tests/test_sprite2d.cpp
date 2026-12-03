@@ -847,7 +847,7 @@ AETHER_TEST(Sprite2D_TileSavesReportInvalidNamesWithoutOverwritingFiles) {
     CHECK(bytes(map_file) == old_map && bytes(set_file) == old_set);
 }
 
-AETHER_TEST(Sprite2D_TilemapFileLoadPreservesLegacyJson) {
+AETHER_TEST(Sprite2D_TilemapFileAndByteLoadPreserveLegacyJson) {
     const auto dir = std::filesystem::temp_directory_path() / "aether_sprite2d";
     std::filesystem::create_directories(dir);
     const auto file = dir / "legacy-order.atilemap";
@@ -857,15 +857,20 @@ AETHER_TEST(Sprite2D_TilemapFileLoadPreservesLegacyJson) {
         stream.close();
         CHECK(stream.good());
     };
+    const auto bytes = [](std::string_view text) {
+        return std::span<const u8>(reinterpret_cast<const u8*>(text.data()), text.size());
+    };
     // The layers may precede the dimensions. Unknown nested keys must not get
     // confused with a layer's own cells, and escaped keys are valid JSON.
     const std::string text = R"({"layers":[{"meta":{"cells":[90]},"ce\u006cls":[-2147483648,-2,2147483647],"name":"a"},
         {"name":"b","collides":false,"cells":[1,2,3]}],"ignored":{"layers":[{"cells":[99]}]},"size":[3,1],"$type":"Tilemap"})";
     write(text);
-    TilemapData expected, loaded;
+    TilemapData expected, loaded, packaged;
     std::string error;
     CHECK(TilemapFromJson(nlohmann::json::parse(text), expected, &error));
     CHECK(LoadTilemap(file, loaded, &error));
+    CHECK(TilemapFromBytes(bytes(text), packaged, &error));
+    CHECK(TilemapToJson(packaged) == TilemapToJson(expected));
     CHECK(TilemapToJson(loaded) == TilemapToJson(expected));
 
     // Preserve the DOM reader's last-wins behavior for duplicate keys and the
@@ -875,6 +880,8 @@ AETHER_TEST(Sprite2D_TilemapFileLoadPreservesLegacyJson) {
     write(legacy);
     CHECK(TilemapFromJson(nlohmann::json::parse(legacy), expected, &error));
     CHECK(LoadTilemap(file, loaded, &error));
+    CHECK(TilemapFromBytes(bytes(legacy), packaged, &error));
+    CHECK(TilemapToJson(packaged) == TilemapToJson(expected));
     CHECK(TilemapToJson(loaded) == TilemapToJson(expected) && loaded.Get(0, 0, 0) == 2);
 
     // Legacy conversion also applies without duplicate keys when a cell
@@ -885,6 +892,8 @@ AETHER_TEST(Sprite2D_TilemapFileLoadPreservesLegacyJson) {
         write(unusual);
         CHECK(TilemapFromJson(nlohmann::json::parse(unusual), expected, &error));
         CHECK(LoadTilemap(file, loaded, &error));
+        CHECK(TilemapFromBytes(bytes(unusual), packaged, &error));
+        CHECK(TilemapToJson(packaged) == TilemapToJson(expected));
         CHECK(TilemapToJson(loaded) == TilemapToJson(expected));
     }
 
@@ -900,6 +909,9 @@ AETHER_TEST(Sprite2D_TilemapFileLoadPreservesLegacyJson) {
         error.clear();
         CHECK(!LoadTilemap(file, loaded, &error));
         CHECK(!error.empty() && TilemapToJson(loaded) == previous);
+        error.clear();
+        CHECK(!TilemapFromBytes(bytes(invalid), packaged, &error));
+        CHECK(!error.empty() && TilemapToJson(packaged) == previous);
     }
 }
 

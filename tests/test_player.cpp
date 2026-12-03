@@ -1,6 +1,7 @@
 #include "aether/assets/asset_guid.h"
 #include "aether/core/log.h"
 #include "aether/sprite2d/components.h"
+#include "aether/sprite2d/physics2d.h"
 #include "aether/audio/sound.h"
 #include "aether/audio/backend.h"
 #include "aether/audio/audio_system.h"
@@ -197,6 +198,40 @@ stdfs::path MakeAudioPak(const stdfs::path& dir, bool sequence = false, bool bou
     CHECK(writer.Write(path.string()));
     return path;
 }
+}
+
+AETHER_TEST(Player_PackagedTilemapResolvesSolidCells) {
+    const auto dir = TestDir("PackagedTilemap");
+    const auto map_guid = assets::NewAssetGuid(), tileset_guid = assets::NewAssetGuid();
+    json manifest = Manifest("Scenes/start.ascene", "unused");
+    manifest["configuration"] = "Shipping";
+    manifest["assets"].push_back({{"guid", assets::ToString(map_guid)}, {"path", "World.atilemap"}, {"importer", "Tilemap"}});
+    manifest["assets"].push_back({{"guid", assets::ToString(tileset_guid)}, {"path", "Ground.atileset"}, {"importer", "Tileset"}});
+    const json scene = {{"$type", "Scene"}, {"$version", 1}, {"entities", json::array()}};
+    const json map = {{"$type", "Tilemap"}, {"$version", 1}, {"tileset", assets::ToString(tileset_guid)},
+                      {"size", {2, 1}}, {"layers", json::array({{{"cells", {-1, 0}}}})}};
+    sprite2d::Tileset tileset;
+    tileset.texture_width = tileset.texture_height = tileset.tile_width = tileset.tile_height = 16;
+    tileset.SetSolid(0, true);
+    pak::PakWriter writer;
+    CHECK(writer.Add("Manifest.json", manifest.dump()));
+    CHECK(writer.Add("Content/Scenes/start.ascene", scene.dump()));
+    CHECK(writer.Add("Content/World.atilemap", map.dump()));
+    CHECK(writer.Add("Content/Ground.atileset", sprite2d::TilesetToJson(tileset).dump()));
+    const auto pak_file = dir / "Game.apak";
+    if (!writer.Write(pak_file.string())) { CHECK(false); return; }
+
+    GamePackage package;
+    if (!package.Mount(pak_file.string())) { CHECK(false); return; }
+    Game game(package);
+    if (!game.LoadStartupScene() || !game.Physics2D()) { CHECK(false); return; }
+    sprite2d::TilemapRenderer renderer;
+    renderer.tilemap.guid = map_guid;
+    game.GetWorld().CreateEntity(Transform{Vec3(), Quaternion::Identity()}, renderer);
+    sprite2d::RayHit2D hit;
+    CHECK(!game.Physics2D()->Raycast({0.5f, 2.0f}, {0.0f, -1.0f}, 3.0f, hit));
+    CHECK(game.Physics2D()->Raycast({1.5f, 2.0f}, {0.0f, -1.0f}, 3.0f, hit));
+    CHECK(hit.tile && hit.tile_x == 1 && hit.tile_y == 0 && std::abs(hit.distance - 1.0f) < 0.0001f);
 }
 
 AETHER_TEST(Player_BadSpriteAnimationAtlasExplainsTheProblemOnlyOnce) {

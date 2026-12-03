@@ -7,6 +7,7 @@
 
 #include <array>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,8 @@ struct TilemapData {
 
 nlohmann::json TilemapToJson(const TilemapData& map);
 bool TilemapFromJson(const nlohmann::json& data, TilemapData& out, std::string* error = nullptr);
+// Decode archive content without building a JSON node for every ordinary cell.
+bool TilemapFromBytes(std::span<const u8> bytes, TilemapData& out, std::string* error = nullptr);
 bool LoadTilemap(const std::filesystem::path& file, TilemapData& out, std::string* error = nullptr);
 bool SaveTilemap(const std::filesystem::path& file, const TilemapData& map, std::string* error = nullptr);
 

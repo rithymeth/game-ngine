@@ -658,13 +658,14 @@ bool Game::LoadScene(const std::string& path, std::string* error) {
         if (!asset || !package_.ReadContent(asset->path, bytes)) return {};
         return nlohmann::json::parse(bytes.begin(), bytes.end(), nullptr, false);
     };
-    tiles.tilemaps = [this, read_json](const assets::AssetGuid& guid) -> const sprite2d::TilemapData* {
+    tiles.tilemaps = [this](const assets::AssetGuid& guid) -> const sprite2d::TilemapData* {
         auto it = tilemaps_.find(guid);
         if (it == tilemaps_.end()) {
             auto map = std::make_unique<sprite2d::TilemapData>();
-            const nlohmann::json data = read_json(guid);
-            std::string why;
-            if (data.is_discarded() || data.is_null() || !sprite2d::TilemapFromJson(data, *map, &why)) map.reset();
+            const auto* asset = package_.FindAssetByGuid(assets::ToString(guid));
+            std::vector<u8> bytes;
+            if (!asset || !package_.ReadContent(asset->path, bytes) || !sprite2d::TilemapFromBytes(bytes, *map))
+                map.reset();
             it = tilemaps_.emplace(guid, std::move(map)).first;
         }
         return it->second.get();
