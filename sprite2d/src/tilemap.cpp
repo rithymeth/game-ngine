@@ -15,7 +15,7 @@ namespace aether::sprite2d {
 
 namespace {
 constexpr int kTilesetFormatVersion = 1;
-constexpr int kTilemapFormatVersion = 1;
+using assets::kTilemapFormatVersion;
 using assets::kMaxTilemapCells;
 
 bool ReadUnsigned(const nlohmann::json& value, u32& out, u32 maximum = std::numeric_limits<u32>::max()) {

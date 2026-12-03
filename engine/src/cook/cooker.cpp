@@ -9,6 +9,7 @@
 #include "aether/assets/tileset_format.h"
 #include "aether/cook/mesh_cook.h"
 #include "aether/cook/texture_cook.h"
+#include "aether/core/json_util.h"
 #include "aether/core/log.h"
 #include "aether/core/version.h"
 #include "aether/platform/filesystem.h"
@@ -339,6 +340,9 @@ std::string Check2DReference(const AssetRecord& record, const std::vector<u8>& b
     const auto type = document.find("$type");
     if (!document.is_object() || type == document.end() || *type != record.importer)
         return "expected a " + record.importer + " JSON object";
+    if (tilemap && JsonVersion(document) > assets::kTilemapFormatVersion)
+        return "saved by a newer version of the engine (tilemap format " + std::to_string(JsonVersion(document)) +
+               ", supported up to " + std::to_string(assets::kTilemapFormatVersion) + ")";
     if (record.importer == "SpriteAtlas") {
         StoredAtlasNames names{record.path, CollectAtlasNames(document, "frames"), CollectAtlasNames(document, "clips")};
         const auto& stored = checks.atlases.emplace(record.guid, std::move(names)).first->second;

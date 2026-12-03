@@ -227,6 +227,55 @@ AETHER_TEST(Cook_CooksWhatTheGameReaches) {
 // importer claims. A font's licence, a readme, a data file a script opens by
 // name: none of those is an asset, and every one of them used to be left out of
 // the package without a word.
+AETHER_TEST(Cook_ReportsUnsupportedTilemapFormatVersion) {
+    const auto root = stdfs::temp_directory_path() / "aether_cook_tilemap_format_version";
+    ProjectPaths paths;
+    std::string error;
+    if (!CreateProject(root, "Tiles", &paths, &error)) { CHECK(false); return; }
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Start.ascene";
+    settings.always_cook = {"World.atilemap"};
+    WriteText(paths.content / settings.startup_scene, R"({"$type":"Scene","$version":1,"entities":[]})");
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+
+    const auto map_file = paths.content / "World.atilemap";
+    json document = {{"$type", "Tilemap"}, {"$version", 2}, {"size", {1, 1}},
+                     {"layers", json::array({{{"cells", {-1}}}})}};
+    WriteText(map_file, document.dump());
+    sprite2d::TilemapData tilemap;
+    CHECK(!sprite2d::LoadTilemap(map_file, tilemap, &error));
+    CHECK(error.find("saved by a newer version of the engine") != std::string::npos);
+
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.output_dir = root / "Strict";
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    const std::string warning = "World.atilemap: saved by a newer version of the engine (tilemap format 2, supported up to 1)";
+    const auto rejected = cook::Cook(options);
+    CHECK(!rejected.ok && rejected.error.find(warning) != std::string::npos);
+    CHECK(!stdfs::exists(options.output_dir / "Game.apak"));
+
+    options.strict_validation = false;
+    options.configuration = cook::BuildConfiguration::Development;
+    options.output_dir = root / "Development";
+    const auto development = cook::Cook(options);
+    CHECK(development.ok && development.warnings == std::vector<std::string>{warning});
+
+    options.strict_validation = true;
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.output_dir = root / "Compatible";
+    for (const bool legacy : {false, true}) {
+        if (legacy) document.erase("$version");
+        else document["$version"] = 1;
+        WriteText(map_file, document.dump());
+        CHECK(sprite2d::LoadTilemap(map_file, tilemap, &error));
+        const auto compatible = cook::Cook(options);
+        CHECK(compatible.ok && compatible.warnings.empty());
+    }
+}
+
 AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
     const auto root = stdfs::temp_directory_path() / "aether_cook_tilemap_layer_sizes";
     ProjectPaths paths;
