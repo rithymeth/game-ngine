@@ -2430,6 +2430,42 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(!h.Call("tileset_set", {{"asset", "Tilesets/Ground.atileset"}, {"add_solid", {10}}}).is_error);
     AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops",
                  {{{"set", {236, 237}}, {"cell", 5}}, {{"fill", {238, 236, 239, 236}}, {"cell", "autotile:0"}}}}}).is_error);
+    // Auto-scale by the longest side, including for a narrow portrait region
+    // that only fits at native size. Compare textured and collision-tinted PNGs
+    // against the explicit native preview at the very same coordinates.
+    const auto preview = [&](u32 width, u32 height, bool tint, u32 scale = 0) {
+        Json args = {{"asset", "Levels/Large.atilemap"}, {"show_solid", tint},
+                     {"region", {{"x", 236}, {"y", 236}, {"width", width}, {"height", height}}}};
+        if (scale) args["scale"] = scale;
+        return h.Rpc("tools/call", {{"name", "tilemap_preview"}, {"arguments", args}})["result"];
+    };
+    const auto portrait = preview(8, 64, true);
+    const auto native = preview(8, 64, true, 1);
+    const auto untinted = preview(8, 64, false, 1);
+    const auto explicit_double = preview(8, 64, true, 2);
+    const auto landscape = preview(64, 8, true);
+    const auto check_preview = [&](const Json& result, u32 width, u32 height) {
+        const bool has_image = result["isError"] == false && result["content"].size() == 2;
+        AETHER_CHECK(has_image);
+        if (has_image) {
+            const auto meta = Json::parse(result["content"][0]["text"].get<std::string>());
+            AETHER_CHECK(meta["width"] == width && meta["height"] == height);
+        }
+        return has_image;
+    };
+    const bool portrait_ok = check_preview(portrait, 128, 1024);
+    const bool native_ok = check_preview(native, 128, 1024);
+    const bool untinted_ok = check_preview(untinted, 128, 1024);
+    if (portrait_ok && native_ok && untinted_ok) {
+        AETHER_CHECK(portrait["content"][1]["data"] == native["content"][1]["data"]);
+        AETHER_CHECK(portrait["content"][1]["data"] != untinted["content"][1]["data"]);
+    }
+    check_preview(explicit_double, 256, 2048);
+    check_preview(landscape, 1024, 128);
+    // Use a top-right crop that fits within the 300x300 fixture.
+    const Json tall_args = {{"asset", "Levels/Large.atilemap"},
+                            {"region", {{"x", 236}, {"y", 170}, {"width", 8}, {"height", 129}}}};
+    check_preview(h.Rpc("tools/call", {{"name", "tilemap_preview"}, {"arguments", tall_args}})["result"], 128, 2064);
     const Json ascii_region = {{"x", 236}, {"y", 236}, {"width", 3}, {"height", 2}};
     const auto ascii_crop = h.Call("tilemap_ascii", {{"asset", "Levels/Large.atilemap"}, {"region", ascii_region}, {"solid", true}});
     AETHER_CHECK(!ascii_crop.is_error);

@@ -687,7 +687,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
         {"tilemap_preview",
          "See a tilemap: a PNG returned as an image (and saved to `path` if given), drawn from the real tile pictures of the tileset's texture, layers in order, autotiles resolved "
          "to the tile each cell would show. With `show_solid`, the cells that block are tinted red. If the texture cannot be read, tiles are drawn as coloured blocks. `scale` "
-         "enlarges (default: as large as fits in about 1024 pixels). Use `region` to preview part of a large map.",
+         "enlarges (default: fit the longest side in about 1024 pixels when enlarging). Use `region` to preview part of a large map.",
          Schema({{"asset", {{"type", "string"}}}, {"scale", {{"type", "integer"}, {"description", "1-16"}}}, {"show_solid", {{"type", "boolean"}}}, {"layers", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Only these layers"}}},
                  {"region", TileRegionSchema()},
                  {"path", {{"type", "string"}, {"description", "Also save the PNG here"}}}}, {"asset"}),
@@ -700,12 +700,14 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (m.width == 0 || m.height == 0) throw ToolError("The map has no size");
              const auto [x0, y0, cols, rows] = RequestedTileRegion(m, args);
              const u64 native_width = static_cast<u64>(cols) * tw;
-             u32 scale = static_cast<u32>(std::clamp<u64>(1024 / std::max(u64{1}, native_width), 1, 8));
+             const u64 native_height = static_cast<u64>(rows) * th;
+             const u64 longest_side = std::max({u64{1}, native_width, native_height});
+             u32 scale = static_cast<u32>(std::clamp<u64>(1024 / longest_side, 1, 8));
              if (args.contains("scale")) {
                  if (!args["scale"].is_number_integer() || args["scale"].get<long long>() < 1 || args["scale"].get<long long>() > 16) throw ToolError("\"scale\" must be an integer from 1 to 16");
                  scale = args["scale"].get<u32>();
              }
-             const u64 width = native_width * scale, height = static_cast<u64>(rows) * th * scale;
+             const u64 width = native_width * scale, height = native_height * scale;
              constexpr u64 max_pixels = 16ull * 1024 * 1024;
              if (width == 0 || height == 0 || width > max_pixels / height)
                  throw ToolError("The picture would be " + std::to_string(width) + " x " + std::to_string(height) +
