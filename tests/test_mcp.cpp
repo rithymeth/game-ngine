@@ -2505,6 +2505,36 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(h.Call("tilemap_create", big).is_error); // axis exceeds the limit
     AETHER_CHECK(!stdfs::exists(paths.content / "Levels/TooBig.atilemap"));
 
+    // Layer-local edits still report warnings from layers they do not touch.
+    const char* layered = "Levels/Layered.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", layered}, {"tileset", "Tilesets/Ground.atileset"},
+                 {"width", 4}, {"height", 3}, {"layers", {"Back", "Front"}}}).is_error);
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Back"},
+                 {"ops", {{{"set", {3, 2}}, {"cell", 99}}}}}).is_error);
+    const auto reverted = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Front"},
+                        {"ops", {{{"set", {0, 0}}, {"cell", 2}}, {{"set", {0, 0}}, {"cell", -1}}}}});
+    AETHER_CHECK(!reverted.is_error && reverted.value["cells_changed"] == 0);
+    if (!reverted.is_error) {
+        const auto& warnings = reverted.value["warnings"];
+        AETHER_CHECK(warnings.size() == 1);
+        if (warnings.size() == 1) AETHER_CHECK(warnings[0].get<std::string>().find("layer \"Back\" uses tile 99") != std::string::npos);
+    }
+
+    const auto added_and_painted = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "New"},
+                        {"ops", {{{"add_layer", "New"}}, {{"set", {0, 0}}, {"cell", 3}}}}});
+    AETHER_CHECK(!added_and_painted.is_error && added_and_painted.value["layers_added"] == 1 &&
+                 added_and_painted.value["cells_changed"] == 1);
+
+    // Cropping and regrowing to the same shape changes the unselected Back
+    // layer; comparing only the selected layer would fail to save that loss.
+    const auto regrown = h.Call("tilemap_paint", {{"asset", layered}, {"layer", "Front"},
+                         {"ops", {{{"resize", {3, 3}}}, {{"resize", {4, 3}}}}}});
+    AETHER_CHECK(!regrown.is_error && regrown.value["resized"] == false &&
+                 regrown.value["cells_changed"] == 1 && regrown.value["warnings"].empty());
+    const auto corner_after_regrow = h.Call("tilemap_ascii", {{"asset", layered}, {"layer", "Back"},
+                         {"region", {{"x", 3}, {"y", 2}, {"width", 1}, {"height", 1}}}});
+    AETHER_CHECK(!corner_after_regrow.is_error && corner_after_regrow.value["rows"] == Json::array({"."}));
+
     stdfs::remove_all(dir, g_cleanup_error);
 }
 

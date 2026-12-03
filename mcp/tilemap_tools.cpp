@@ -513,17 +513,24 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const std::string asset_path = r.path; // copied: the scan after saving rebuilds the records
              sp::TilemapData m = LoadTilemapAsset(p, r);
              if (!args["ops"].is_array() || args["ops"].empty() || args["ops"].size() > 500) throw ToolError("\"ops\" must be 1 to 500 operations");
-             const std::vector<std::vector<i32>> before = [&] {
-                 std::vector<std::vector<i32>> v;
-                 for (const sp::TileLayer& l : m.layers) v.push_back(l.cells);
-                 return v;
-             }();
+             // Only resize can modify existing layers other than the selected one.
+             // Preserve the full original shape for every resize batch, even if
+             // the final dimensions return to their original values.
+             const bool has_resize = std::any_of(args["ops"].begin(), args["ops"].end(),
+                                                 [](const Json& op) { return op.contains("resize"); });
+             std::vector<std::vector<i32>> before_resize;
+             if (has_resize) {
+                 before_resize.reserve(m.layers.size());
+                 for (const sp::TileLayer& l : m.layers) before_resize.push_back(l.cells);
+             }
+             std::vector<i32> before_layer;
              const u32 old_w = m.width, old_h = m.height, old_layers = static_cast<u32>(m.layers.size());
              usize layer = 0;
              bool have_layer = false;
              auto current = [&]() -> usize {
                  if (!have_layer) {
                      layer = LayerIndex(m, args);
+                     if (!has_resize && layer < old_layers) before_layer = m.layers[layer].cells;
                      have_layer = true;
                  }
                  return layer;
@@ -611,14 +618,28 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  }
                  ++ops_run;
              }
-             // Cells whose value differs from before, matched by position (so a resize alone changes nothing that was kept).
              usize changed = 0;
-             for (usize l = 0; l < m.layers.size(); ++l) {
-                 for (u32 y = 0; y < m.height; ++y) {
-                     for (u32 x = 0; x < m.width; ++x) {
-                         const i32 was = (l < before.size() && x < old_w && y < old_h) ? before[l][static_cast<usize>(y) * old_w + x] : sp::kEmpty;
-                         if (was != m.layers[l].cells[static_cast<usize>(y) * m.width + x]) ++changed;
+             if (has_resize) {
+                 // Compare by coordinate: kept cells do not become edits
+                 // just because their storage offsets changed.
+                 for (usize l = 0; l < m.layers.size(); ++l) {
+                     for (u32 y = 0; y < m.height; ++y) {
+                         for (u32 x = 0; x < m.width; ++x) {
+                             const i32 was = (l < before_resize.size() && x < old_w && y < old_h)
+                                 ? before_resize[l][static_cast<usize>(y) * old_w + x] : sp::kEmpty;
+                             if (was != m.layers[l].cells[static_cast<usize>(y) * m.width + x]) ++changed;
+                         }
                      }
+                 }
+             } else if (have_layer) {
+                 const auto& cells = m.layers[layer].cells;
+                 if (layer < old_layers) {
+                     for (usize i = 0; i < cells.size(); ++i)
+                         changed += cells[i] != before_layer[i];
+                 } else {
+                     // Layers added during this batch started with empty cells.
+                     changed = static_cast<usize>(std::count_if(cells.begin(), cells.end(),
+                                                               [](i32 cell) { return cell != sp::kEmpty; }));
                  }
              }
              const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
