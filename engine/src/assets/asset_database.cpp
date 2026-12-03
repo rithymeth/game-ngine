@@ -12,6 +12,7 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -452,22 +453,24 @@ namespace {
 // Every substring shaped like a UUID (8-4-4-4-12 hex digits) in `bytes`. JSON
 // and MessagePack both store strings as raw UTF-8, so this finds saved
 // AssetRef GUIDs in either scene format without parsing it.
-std::vector<AssetGuid> FindGuidStrings(const std::vector<u8>& bytes) {
-    std::vector<AssetGuid> found;
-    constexpr usize kLength = 36;
-    for (usize i = 0; i + kLength <= bytes.size(); ++i) {
+constexpr usize kGuidTextBytes = 36;
+
+// Returns the first offset not examined, so a streaming caller can carry the
+// short tail to the next block without dropping or rescanning a GUID.
+usize AppendGuidStrings(const u8* bytes, usize size, std::vector<AssetGuid>& found) {
+    usize i = 0;
+    for (; i + kGuidTextBytes <= size; ++i) {
         // Check the rare fixed positions before examining any hex digits.
-        // Large tilemaps can contain tens of millions of ordinary numbers.
-        const u8* candidate = bytes.data() + i;
+        const u8* candidate = bytes + i;
         if (candidate[8] != '-' || candidate[13] != '-' ||
             candidate[18] != '-' || candidate[23] != '-') continue;
         AssetGuid guid;
-        if (ParseAssetGuid(std::string_view(reinterpret_cast<const char*>(bytes.data() + i), kLength), guid)) {
+        if (ParseAssetGuid(std::string_view(reinterpret_cast<const char*>(candidate), kGuidTextBytes), guid)) {
             found.push_back(guid);
-            i += kLength - 1;
+            i += kGuidTextBytes - 1;
         }
     }
-    return found;
+    return i;
 }
 
 // Reference discovery only examines strings and object fields. Tilemaps can
@@ -538,6 +541,30 @@ Json ParseTilemapDependencies(const std::vector<u8>& bytes) {
     return std::move(sax.root);
 }
 
+// A valid v1 tilemap can exceed the general document scan limit. Keep the
+// same two scans, but use bounded input buffers and the tilemap-specific SAX
+// projection instead of holding the whole source or all of its cells.
+bool ScanLargeTilemap(const std::string& path, std::vector<AssetGuid>& guids, Json& document) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file || file.tellg() <= static_cast<std::streamoff>(kMaxDependencyScanBytes)) return false;
+    if (!file.seekg(0)) return false;
+    std::array<u8, 64 * 1024> buffer;
+    usize tail = 0;
+    while (file.read(reinterpret_cast<char*>(buffer.data() + tail),
+                     static_cast<std::streamsize>(buffer.size() - tail)) || file.gcount() > 0) {
+        const usize size = tail + static_cast<usize>(file.gcount());
+        const usize consumed = AppendGuidStrings(buffer.data(), size, guids);
+        tail = size - consumed;
+        std::memmove(buffer.data(), buffer.data() + consumed, tail);
+    }
+    if (file.bad() || !file.eof()) return false;
+    file.clear();
+    if (!file.seekg(0)) return false;
+    TilemapDependencySax sax;
+    if (Json::sax_parse(file, &sax)) document = std::move(sax.root);
+    return !file.bad();
+}
+
 } // namespace
 
 void AssetDatabase::RebuildDependencies() {
@@ -593,14 +620,20 @@ void AssetDatabase::RebuildDependencies() {
             continue;
         }
         std::vector<u8> bytes;
+        std::vector<AssetGuid> guids;
+        Json document(Json::value_t::discarded);
         if (record.importer != "Model") {
             const std::string source_path = Absolute(record.path).string();
-            if (!fs::ReadFileBytes(source_path, bytes, kMaxDependencyScanBytes)) {
+            if (fs::ReadFileBytes(source_path, bytes, kMaxDependencyScanBytes)) {
+                AppendGuidStrings(bytes.data(), bytes.size(), guids);
+                document = record.importer == "Tilemap" ? ParseTilemapDependencies(bytes)
+                                                        : Json::parse(bytes.begin(), bytes.end(), nullptr, false);
+            } else if (record.importer != "Tilemap" || !ScanLargeTilemap(source_path, guids, document)) {
                 AETHER_LOG_WARN("Assets", "Skipping dependency scan for unreadable or oversized asset: %s", source_path.c_str());
                 continue;
             }
         }
-        for (const AssetGuid& referenced : FindGuidStrings(bytes)) {
+        for (const AssetGuid& referenced : guids) {
             // Entity GUIDs share the format; only known asset GUIDs count.
             if (referenced != guid && records_.count(referenced) != 0) {
                 record.dependencies.push_back(referenced);
@@ -608,12 +641,7 @@ void AssetDatabase::RebuildDependencies() {
         }
         // Paths written as plain strings are how several components name their
         // asset: a sound cue on an AudioSource, a widget's UI layout, a
-        // sequence's audio key. None of them is a GUID, so a packaged game used
-        // to lose them unless the folder happened to be on the always-cook list.
-        // The source formats that carry them are JSON, so a binary scene simply
-        // fails to parse here and keeps the old behaviour.
-        const Json document = record.importer == "Tilemap" ? ParseTilemapDependencies(bytes)
-                             : Json::parse(bytes.begin(), bytes.end(), nullptr, false);
+        // sequence's audio key. Binary scenes retain only their raw GUIDs.
         if (!document.is_discarded()) {
             // These explicit 2D fields name assets even when their GUIDs are no
             // longer indexed. Keep the missing edge so validation and strict

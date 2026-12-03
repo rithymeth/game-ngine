@@ -13,6 +13,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -227,6 +228,69 @@ AETHER_TEST(Cook_CooksWhatTheGameReaches) {
 // importer claims. A font's licence, a readme, a data file a script opens by
 // name: none of those is an asset, and every one of them used to be left out of
 // the package without a word.
+AETHER_TEST(Cook_LargeTilemapKeepsTilesetAndTextureDependencies) {
+    const auto root = stdfs::temp_directory_path() / "aether_cook_large_tilemap";
+    ProjectPaths paths;
+    std::string error;
+    if (!CreateProject(root, "Large Tilemap", &paths, &error)) { CHECK(false); return; }
+    ProjectSettings settings;
+    if (!LoadProject(paths.file, settings, &error)) { CHECK(false); return; }
+    settings.startup_scene = "Start.ascene";
+    settings.always_cook = {"World.atilemap"};
+    WriteText(paths.content / settings.startup_scene, R"({"$type":"Scene","$version":1,"entities":[]})");
+    if (!SaveProject(paths.file, settings, &error)) { CHECK(false); return; }
+
+    const auto png = assets::EncodePngRgba8(8, 8, std::vector<u8>(8 * 8 * 4, 255));
+    for (const auto* path : {"Ground.png", "RawReference.png", "PathReference.png"})
+        std::ofstream(paths.content / path, std::ios::binary)
+            .write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    const auto texture = GuidOf(paths.content, "Ground.png");
+    const auto raw = GuidOf(paths.content, "RawReference.png");
+    if (texture.empty() || raw.empty()) { CHECK(false); return; }
+    WriteText(paths.content / "Ground.atileset",
+              json({{"$type", "Tileset"}, {"$version", 1}, {"texture", texture},
+                    {"texture_size", {8, 8}}, {"tile_size", {8, 8}}}).dump());
+    const auto tileset = GuidOf(paths.content, "Ground.atileset");
+    if (tileset.empty()) { CHECK(false); return; }
+
+    constexpr usize kOldScanLimit = 64 * 1024 * 1024;
+    const auto map_file = paths.content / "World.atilemap";
+    {
+        std::ofstream map(map_file, std::ios::binary);
+        std::string header = R"({"$type":"Tilemap","$version":1,"size":[2,2],"layers":[{"cells":[0,0,0,0]}],"hint":)";
+        header.resize(64 * 1024 - 8, ' ');
+        header += R"("ref:)" + raw + R"(","tileset":")" + tileset + R"(","path":"PathReference.png"})";
+        map << header;
+        const std::string padding(64 * 1024, ' ');
+        usize remaining = kOldScanLimit + 1 - header.size();
+        while (remaining > 0 && map) {
+            const usize chunk = std::min(remaining, padding.size());
+            map.write(padding.data(), static_cast<std::streamsize>(chunk));
+            remaining -= chunk;
+        }
+        if (!map) { CHECK(false); return; }
+    }
+    CHECK(stdfs::file_size(map_file) == kOldScanLimit + 1);
+
+    cook::CookOptions options;
+    options.project_file = paths.file;
+    options.output_dir = root / "Shipping";
+    options.configuration = cook::BuildConfiguration::Shipping;
+    options.strict_validation = true;
+    const auto report = cook::Cook(options);
+    CHECK(report.ok && report.warnings.empty());
+    pak::PakReader pak;
+    if (!pak.Open(report.pak_file.string(), &error)) { CHECK(false); return; }
+    CHECK(pak.Contains("Content/World.atilemap"));
+    CHECK(pak.Contains("Content/Ground.atileset"));
+    CHECK(pak.Contains("Content/Ground.png"));
+    CHECK(pak.Contains("Cooked/" + texture + ".atex"));
+    // The GUID occurs inside a string, straddling the raw scanner's first block.
+    CHECK(pak.Contains("Content/RawReference.png"));
+    CHECK(pak.Contains("Content/PathReference.png"));
+    stdfs::remove_all(root);
+}
+
 AETHER_TEST(Cook_ReportsUnsupportedTilemapFormatVersion) {
     const auto root = stdfs::temp_directory_path() / "aether_cook_tilemap_format_version";
     ProjectPaths paths;
