@@ -2402,6 +2402,33 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
         AETHER_CHECK(large_meta["width"] == 1024 && large_meta["height"] == 1024);
     }
 
+    // The text inspector uses the same region coordinates as the image
+    // preview and reads autotile neighbors beyond the right edge.
+    AETHER_CHECK(!h.Call("tileset_set", {{"asset", "Tilesets/Ground.atileset"}, {"add_solid", {10}}}).is_error);
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops",
+                 {{{"set", {236, 237}}, {"cell", 5}}, {{"fill", {238, 236, 239, 236}}, {"cell", "autotile:0"}}}}}).is_error);
+    const Json ascii_region = {{"x", 236}, {"y", 236}, {"width", 3}, {"height", 2}};
+    const auto ascii_crop = h.Call("tilemap_ascii", {{"asset", "Levels/Large.atilemap"}, {"region", ascii_region}, {"solid", true}});
+    AETHER_CHECK(!ascii_crop.is_error);
+    if (!ascii_crop.is_error) {
+        const auto& read = ascii_crop.value;
+        AETHER_CHECK(read["width"] == 3 && read["height"] == 2 && read["region"] == ascii_region);
+        AETHER_CHECK(read["rows"] == Json::array({"0..", "..~"}));
+        AETHER_CHECK(read["legend"]["0"] == 5 && read["legend"]["~"] == "autotile:0");
+        AETHER_CHECK(read["solid_rows"] == Json::array({"...", "..#"})); // east neighbor outside the crop selects solid ID 10
+        AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops",
+                     {{{"ascii", read["rows"]}, {"legend", read["legend"]}, {"at", {10, 20}}}}}}).is_error);
+        const auto stamped = h.Call("tilemap_ascii", {{"asset", "Levels/Large.atilemap"}, {"solid", true},
+                                                   {"region", {{"x", 10}, {"y", 20}, {"width", 3}, {"height", 2}}}});
+        AETHER_CHECK(!stamped.is_error);
+        if (!stamped.is_error) {
+            AETHER_CHECK(stamped.value["rows"] == read["rows"] && stamped.value["legend"] == read["legend"]);
+            AETHER_CHECK(stamped.value["solid_rows"] == Json::array({"...", "..."})); // isolated autotile selects ID 9
+        }
+    }
+    AETHER_CHECK(h.Call("tilemap_ascii", {{"asset", "Levels/Large.atilemap"},
+                 {"region", {{"x", 299}, {"y", 0}, {"width", 2}, {"height", 1}}}}).is_error);
+
     // --- kit_* tools know both types
     for (const char* type : {"tileset", "tilemap"}) {
         Json schema = h.Call("kit_schema", {{"type", type}}).value;
