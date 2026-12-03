@@ -5,6 +5,7 @@
 #include "aether/assets/gltf_references.h"
 #include "aether/assets/image.h"
 #include "aether/assets/importer.h"
+#include "aether/assets/tilemap_format.h"
 #include "aether/assets/tileset_format.h"
 #include "aether/cook/mesh_cook.h"
 #include "aether/cook/texture_cook.h"
@@ -244,13 +245,25 @@ std::string CheckTilesetGridRefs(const json& document, u64 count) {
     return {};
 }
 
-std::string CheckTilemapLayerSizes(const json& document) {
-    const auto size = document.find("size"), layers = document.find("layers");
-    if (size == document.end() || !size->is_array() || size->size() != 2 ||
-        layers == document.end() || !layers->is_array()) return {};
-    const auto width = SheetPixels((*size)[0]), height = SheetPixels((*size)[1]);
-    if (!width || !height) return {};
+std::string CheckTilemapDimensionsAndLayerSizes(const json& document) {
+    const auto size = document.find("size");
+    if (size == document.end() || !size->is_array() || size->size() != 2)
+        return "a tilemap needs a size array with two dimensions";
+    const auto dimension = [](const json& value) -> std::optional<u32> {
+        if (!value.is_number_integer() || (!value.is_number_unsigned() && value.get<i64>() < 0))
+            return std::nullopt;
+        const auto count = value.get<u64>();
+        if (count > assets::kMaxTilemapCells) return std::nullopt;
+        return static_cast<u32>(count);
+    };
+    const auto width = dimension((*size)[0]), height = dimension((*size)[1]);
+    if (!width || !height)
+        return "tilemap size needs two non-negative integers no greater than " + std::to_string(assets::kMaxTilemapCells);
     const u64 expected = static_cast<u64>(*width) * *height;
+    if (expected > assets::kMaxTilemapCells)
+        return "tilemap size exceeds the " + std::to_string(assets::kMaxTilemapCells) + "-cell limit";
+    const auto layers = document.find("layers");
+    if (layers == document.end() || !layers->is_array()) return {};
     for (usize i = 0; i < layers->size(); ++i) {
         const auto& layer = (*layers)[i];
         if (!layer.is_object()) continue;
@@ -318,15 +331,12 @@ std::string Check2DReference(const AssetRecord& record, const std::vector<u8>& b
     const auto type = document.find("$type");
     if (!document.is_object() || type == document.end() || *type != record.importer)
         return "expected a " + record.importer + " JSON object";
-    if (tilemap) {
-        const auto layer_problem = CheckTilemapLayerSizes(document);
-        if (!layer_problem.empty()) return layer_problem;
-    } else if (record.importer == "SpriteAtlas") {
+    if (record.importer == "SpriteAtlas") {
         StoredAtlasNames names{record.path, CollectAtlasNames(document, "frames"), CollectAtlasNames(document, "clips")};
         const auto& stored = checks.atlases.emplace(record.guid, std::move(names)).first->second;
         const auto clip_problem = CheckSpriteClipFrames(document, stored.frames);
         if (!clip_problem.empty()) return clip_problem;
-    } else {
+    } else if (!tilemap) {
         // The file limit applies even to tilesets with no texture grid.
         if (const auto solid = document.find("solid"); solid != document.end() && solid->is_array()) {
             for (const auto& value : *solid) {
@@ -340,22 +350,27 @@ std::string Check2DReference(const AssetRecord& record, const std::vector<u8>& b
             checks.tileset_rule_counts.emplace(record.guid, rules == document.end() ? 0 : rules->size());
     }
 
+    // Preserve the specific diagnostic for an invalid typed reference.
+    const auto map_problem = [&] {
+        return tilemap ? CheckTilemapDimensionsAndLayerSizes(document) : std::string{};
+    };
     const std::string field = tilemap ? "tileset" : "texture";
     const std::string expected = tilemap ? "Tileset" : "Texture";
     const auto value = document.find(field);
-    if (value == document.end()) return {}; // Optional in the runtime schema.
+    if (value == document.end()) return map_problem(); // Optional in the runtime schema.
     if (!value->is_string()) return field + " is not a valid GUID";
     const auto& text = value->get_ref<const std::string&>();
-    if (text.empty()) return {};
+    if (text.empty()) return map_problem();
     AssetGuid guid;
     if (!assets::ParseAssetGuid(text, guid)) return field + " is not a valid GUID";
-    if (guid.IsNull()) return {};
+    if (guid.IsNull()) return map_problem();
     // Missing GUIDs are already reported by CollectCookSet.
     const AssetRecord* dependency = database.Find(guid);
     if (dependency && !dependency->missing) {
         if (dependency->importer != expected)
             return field + " expects " + expected + ", but " + dependency->path + " is " + dependency->importer;
         if (tilemap) {
+            if (auto problem = map_problem(); !problem.empty()) return problem;
             CollectTilemapCells(document, record, *dependency, checks);
             return {};
         }
@@ -386,7 +401,7 @@ std::string Check2DReference(const AssetRecord& record, const std::vector<u8>& b
             checks.extents.push_back({guid, record.path, dependency->path, width, height});
         }
     }
-    return {};
+    return map_problem();
 }
 
 // A sound is decoded by the audio module at run time, which the cooker does not link: check the container
