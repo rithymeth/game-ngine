@@ -264,6 +264,17 @@ AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
     write_map({{"name", "Bridge"}, {"cells", "not a cell array"}});
     check_rejected("layer 'Bridge' needs a cells array");
 
+    const auto check_layer = [&](json layer, const std::string& problem) {
+        write_map(std::move(layer));
+        sprite2d::TilemapData map;
+        CHECK(!sprite2d::LoadTilemap(paths.content / "Damaged.atilemap", map, &error));
+        check_rejected(problem);
+    };
+    check_layer(nullptr, "layer #1 must be an object");
+    check_layer({{"name", 7}, {"cells", {-1, 0, -1, -1}}}, "layer #1 needs a string name");
+    check_layer({{"name", "Bridge"}, {"collides", 0}, {"cells", {-1, 0, -1, -1}}},
+                "layer 'Bridge' needs a boolean collides flag");
+
     const auto check_dimension = [&](json width, json height, json cells, const std::string& problem) {
         write_map({{"name", "Bridge"}, {"cells", std::move(cells)}}, std::move(width), std::move(height));
         sprite2d::TilemapData map;
@@ -290,7 +301,7 @@ AETHER_TEST(Cook_ReportsTilemapLayerCellCountMismatches) {
 
     options.strict_validation = true;
     options.output_dir = root / "Valid";
-    write_map({{"name", "Bridge"}, {"cells", {-1, 0, -1, -1}}});
+    write_map({{"cells", {-1, 0, -1, -1}}});
     const auto repaired = cook::Cook(options);
     CHECK(repaired.ok && repaired.warnings.empty());
     pak::PakReader pak;

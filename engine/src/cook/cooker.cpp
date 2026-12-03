@@ -263,20 +263,28 @@ std::string CheckTilemapDimensionsAndLayerSizes(const json& document) {
     if (expected > assets::kMaxTilemapCells)
         return "tilemap size exceeds the " + std::to_string(assets::kMaxTilemapCells) + "-cell limit";
     const auto layers = document.find("layers");
-    if (layers == document.end() || !layers->is_array()) return {};
-    for (usize i = 0; i < layers->size(); ++i) {
-        const auto& layer = (*layers)[i];
-        if (!layer.is_object()) continue;
+    if (layers == document.end()) return {};
+    usize i = 0;
+    // Iterate as the loader does, including legacy keyed collections of layers.
+    for (const auto& layer : *layers) {
+        ++i;
+        const auto numbered = [&] { return "layer #" + std::to_string(i); };
+        if (!layer.is_object()) return numbered() + " must be an object";
+        const auto name = layer.find("name");
+        if (name != layer.end() && !name->is_string()) return numbered() + " needs a string name";
+        const auto label = [&] {
+            return name != layer.end() && !name->get_ref<const std::string&>().empty()
+                ? "layer '" + name->get<std::string>() + "'" : numbered();
+        };
+        const auto collides = layer.find("collides");
+        if (collides != layer.end() && !collides->is_boolean()) return label() + " needs a boolean collides flag";
         const auto cells = layer.find("cells");
         const bool not_array = cells != layer.end() && !cells->is_array();
         // Like the runtime loader, an absent field means no cells.
         const usize actual = cells == layer.end() ? 0 : cells->size();
         if (!not_array && actual == expected) continue;
-        const auto name = layer.find("name");
-        const std::string label = name != layer.end() && name->is_string() && !name->get_ref<const std::string&>().empty()
-            ? "layer '" + name->get<std::string>() + "'" : "layer #" + std::to_string(i + 1);
-        if (not_array) return label + " needs a cells array";
-        return label + " has " + std::to_string(actual) + " cells, expected " + std::to_string(expected) +
+        if (not_array) return label() + " needs a cells array";
+        return label() + " has " + std::to_string(actual) + " cells, expected " + std::to_string(expected) +
                " for a " + std::to_string(*width) + "x" + std::to_string(*height) + " map";
     }
     return {};
