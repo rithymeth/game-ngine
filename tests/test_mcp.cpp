@@ -2324,6 +2324,29 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(bad["warnings"].size() == 2);
     Json broken = h.Call("tilemap_info", {{"asset", "Levels/Cave.atilemap"}}).value;
     AETHER_CHECK(broken["ok"] == false && broken["problems"].size() == 2);
+    // A valid file can carry a different hand-authored layout. A batch
+    // whose edits cancel must preserve those exact bytes and still warn.
+    const auto cave_file = paths.content / "Levels/Cave.atilemap";
+    {
+        std::ofstream out(cave_file, std::ios::binary | std::ios::app);
+        out << "\n  \n";
+        AETHER_CHECK(out.good());
+    }
+    const auto read_cave = [&] {
+        std::ifstream in(cave_file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const std::string unchanged = read_cave();
+    const auto noop = h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops",
+                  {{{"ascii", {"Z"}}, {"legend", {{"Z", 99}}}, {"at", {0, 0}}},
+                   {{"set", {0, 0}}, {"cell", 5}}, {{"set", {0, 0}}, {"cell", 99}}}}});
+    AETHER_CHECK(!noop.is_error);
+    if (!noop.is_error) {
+        AETHER_CHECK(noop.value["cells_changed"] == 0 && noop.value["ops_run"] == 3);
+        AETHER_CHECK(noop.value["warnings"] == bad["warnings"]);
+    }
+    AETHER_CHECK(!unchanged.empty() && read_cave() == unchanged);
+
     const Json fix_ops = Json::array({Json{{"replace", Json{{"from", 99}, {"to", 5}}}}, Json{{"replace", Json{{"from", "autotile:3"}, {"to", -1}}}}});
     AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", fix_ops}}).is_error);
     AETHER_CHECK(h.Call("tilemap_info", {{"asset", "Levels/Cave.atilemap"}}).value["ok"] == true);
@@ -2428,6 +2451,15 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     }
     AETHER_CHECK(h.Call("tilemap_ascii", {{"asset", "Levels/Large.atilemap"},
                  {"region", {{"x", 299}, {"y", 0}, {"width", 2}, {"height", 1}}}}).is_error);
+
+    // A shape-only edit must still save, even with no changed retained cells.
+    const auto shrink = h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops", {{{"resize", {299, 300}}}}}});
+    AETHER_CHECK(!shrink.is_error && shrink.value["cells_changed"] == 0 && shrink.value["resized"] == true);
+    const auto layer_add = h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops", {{{"add_layer", "Empty"}}}}});
+    AETHER_CHECK(!layer_add.is_error && layer_add.value["cells_changed"] == 0 && layer_add.value["layers_added"] == 1);
+    const auto shape = h.Call("tilemap_info", {{"asset", "Levels/Large.atilemap"}}).value;
+    AETHER_CHECK(shape["width"] == 299 && shape["height"] == 300 && shape["layers"].size() == 2);
+    AETHER_CHECK(shape["layers"][1]["name"] == "Empty" && shape["layers"][1]["cells_used"] == 0);
 
     // --- kit_* tools know both types
     for (const char* type : {"tileset", "tilemap"}) {

@@ -283,10 +283,19 @@ std::string CheckTilemapDimensionsAndLayerSizes(const json& document) {
         const bool not_array = cells != layer.end() && !cells->is_array();
         // Like the runtime loader, an absent field means no cells.
         const usize actual = cells == layer.end() ? 0 : cells->size();
-        if (!not_array && actual == expected) continue;
         if (not_array) return label() + " needs a cells array";
-        return label() + " has " + std::to_string(actual) + " cells, expected " + std::to_string(expected) +
-               " for a " + std::to_string(*width) + "x" + std::to_string(*height) + " map";
+        if (actual != expected)
+            return label() + " has " + std::to_string(actual) + " cells, expected " + std::to_string(expected) +
+                   " for a " + std::to_string(*width) + "x" + std::to_string(*height) + " map";
+        if (actual == 0) continue;
+        const auto& values = cells->get_ref<const json::array_t&>();
+        for (usize offset = 0; offset < values.size(); ++offset) {
+            const auto& value = values[offset];
+            // The runtime's legacy integer conversion also accepts booleans and fractions.
+            if (value.is_number() || value.is_boolean()) continue;
+            return label() + " cell (" + std::to_string(offset % *width) + ", " +
+                   std::to_string(offset / *width) + ") needs a number, found " + value.type_name();
+        }
     }
     return {};
 }
@@ -295,14 +304,16 @@ void CollectTilemapCells(const json& document, const AssetRecord& record,
                          const AssetRecord& tileset, Cook2DChecks& checks) {
     const auto size = document.find("size"), layers = document.find("layers");
     if (size == document.end() || !size->is_array() || size->size() != 2 ||
-        layers == document.end() || !layers->is_array()) return;
+        layers == document.end() || (!layers->is_array() && !layers->is_object())) return;
     const auto w = SheetPixels((*size)[0]), h = SheetPixels((*size)[1]);
     if (!w || !h || *w == 0 || *h == 0) return;
     const u64 cell_count = static_cast<u64>(*w) * *h;
     struct CellWitness { usize layer, offset; u32 index; };
     std::optional<CellWitness> highest_tile, highest_rule;
-    for (usize l = 0; l < layers->size(); ++l) {
-        const auto& layer = (*layers)[l];
+    // Match the loader's iteration order for legacy keyed layers too.
+    usize layer_index = 0;
+    for (const auto& layer : *layers) {
+        const usize l = layer_index++;
         const auto cells = layer.find("cells");
         if (cells == layer.end() || !cells->is_array() || cells->size() != cell_count) continue;
         for (usize i = 0; i < cells->size(); ++i) {

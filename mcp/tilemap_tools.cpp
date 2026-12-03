@@ -477,7 +477,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
 
     server.AddTool(
         {"tilemap_paint",
-         "Edit a tilemap and save it: `ops` run in order on a copy, and the file is written only if every one succeeds. A cell is a tile number, -1 for empty or \"autotile:N\". "
+         "Edit a tilemap: `ops` run in order on a copy, and the file is written only if all succeed and the final map differs. A cell is a tile number, -1 for empty or \"autotile:N\". "
          "Operations (one key each): {set: [x, y], cell}; {fill: [x0, y0, x1, y1], cell} (a rectangle, clamped to the map); {line: [x0, y0, x1, y1], cell}; "
          "{replace: {from, to}} (every cell of one kind); {ascii: [rows, top first], legend: {symbol: cell}, at: [x, y]} stamps text with its bottom-left at `at` (default [0, 0]; "
          "symbols missing from the legend are an error; '.' is empty unless the legend says otherwise); {clear: true}; {resize: [width, height]} (keeps what fits); {add_layer: name}. "
@@ -594,9 +594,14 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              }
              const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
              Json warnings = MapProblems(m, tileset ? &*tileset : nullptr);
-             SaveWithScan(p, asset_path, [&](const fs::path& f, std::string* e) { return sp::SaveTilemap(f, m, e); });
-             return {{"path", asset_path}, {"ops_run", ops_run}, {"cells_changed", changed}, {"width", m.width}, {"height", m.height}, {"resized", m.width != old_w || m.height != old_h},
-                     {"layers_added", m.layers.size() - old_layers}, {"warnings", warnings}};
+             const bool resized = m.width != old_w || m.height != old_h;
+             const usize layers_added = m.layers.size() - old_layers;
+             // A repeated or reversed edit need not rewrite the source or
+             // rescan the project. Shape changes still save without cell edits.
+             if (changed != 0 || resized || layers_added != 0)
+                 SaveWithScan(p, asset_path, [&](const fs::path& f, std::string* e) { return sp::SaveTilemap(f, m, e); });
+             return {{"path", asset_path}, {"ops_run", ops_run}, {"cells_changed", changed}, {"width", m.width}, {"height", m.height}, {"resized", resized},
+                     {"layers_added", layers_added}, {"warnings", warnings}};
          }});
 
     server.AddTool(
