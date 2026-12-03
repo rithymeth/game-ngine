@@ -2287,9 +2287,10 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(automatic["legend"]["0"] == 5 && automatic["legend"]["1"] == 1 && automatic["legend"]["~"] == "autotile:0");
     AETHER_CHECK(automatic["solid_rows"] == Json::array({"........", "........", "#......#", "........"})); // tile 1 blocks, 5 and the autotile do not
     Json usage = h.Call("tilemap_info", {{"asset", "Levels/Cave.atilemap"}}).value;
-    AETHER_CHECK(usage["layers"][0]["usage"]["5"] == 2 && usage["layers"][0]["usage"]["1"] == 2 && usage["layers"][0]["usage"]["autotile:0"] == 8);
+    const Json expected_usage = {{"1", 2}, {"5", 2}, {"autotile:0", 8}};
+    AETHER_CHECK(usage["layers"][0]["usage"] == expected_usage);
     AETHER_CHECK(usage["layers"][0]["cells_used"] == 12);
-    AETHER_CHECK(usage["layers"][1]["cells_used"] == 0);
+    AETHER_CHECK(usage["layers"][1]["cells_used"] == 0 && usage["layers"][1]["usage"] == Json::object());
     AETHER_CHECK(usage["tileset"] == "Tilesets/Ground.atileset" && usage["tileset_tiles"] == 16);
 
     // A failed operation saves nothing.

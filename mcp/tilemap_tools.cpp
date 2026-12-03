@@ -434,15 +434,16 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const std::optional<sp::Tileset> tileset = TilesetOf(p, m, &tileset_path);
              Json layers = Json::array();
              for (const sp::TileLayer& layer : m.layers) {
-                 std::map<std::string, usize> use;
+                 // Count encoded cells and format each distinct key once.
+                 std::map<i32, usize> use;
                  usize used = 0;
                  for (const i32 cell : layer.cells) {
                      if (cell == sp::kEmpty) continue;
                      ++used;
-                     ++use[CellName(cell)];
+                     ++use[cell];
                  }
                  Json histogram = Json::object();
-                 for (const auto& [name, n] : use) histogram[name] = n;
+                 for (const auto& [cell, n] : use) histogram[CellName(cell)] = n;
                  layers.push_back({{"name", layer.name}, {"collides", layer.collides}, {"cells_used", used}, {"usage", histogram}});
              }
              Json problems = MapProblems(m, tileset ? &*tileset : nullptr);
