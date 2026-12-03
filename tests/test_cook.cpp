@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 // Phase 25 step 2: the cooker - what it cooks (reachable from the startup
@@ -504,7 +505,7 @@ AETHER_TEST(Cook_ValidatesTileReferencesInLegacyKeyedLayers) {
     const auto tileset = GuidOf(paths.content, "Ground.atileset");
     if (tileset.empty()) { CHECK(false); return; }
     const auto source = paths.content / "World.atilemap";
-    const auto write = [&](int cell, bool keyed) {
+    const auto write = [&](json cell, bool keyed) {
         const json lower = {{"name", "Floor"}, {"cells", {0, -1, -1, -1}}};
         const json upper = {{"name", "Detail"}, {"cells", {-1, -1, -1, cell}}};
         const json layers = keyed ? json{{"z_detail", upper}, {"a_floor", lower}} : json::array({lower, upper});
@@ -529,6 +530,19 @@ AETHER_TEST(Cook_ValidatesTileReferencesInLegacyKeyedLayers) {
     CHECK(!bad_rule.ok && bad_rule.warnings ==
           std::vector<std::string>{prefix + "uses missing autotile rule 0 in Ground.atileset"});
 
+    const auto missing_rule = prefix + "uses missing autotile rule 0 in Ground.atileset";
+    for (const auto& [cell, decoded, diagnostic] : {
+             std::tuple{json(true), 1, bad_tile},
+             std::tuple{json(1.5), 1, bad_tile},
+             std::tuple{json(-2.5), -2, missing_rule},
+         }) {
+        write(cell, true);
+        sprite2d::TilemapData legacy;
+        CHECK(sprite2d::LoadTilemap(source, legacy, &error) && legacy.Get(1, 1, 1) == decoded);
+        const auto rejected = cook::Cook(options);
+        CHECK(!rejected.ok && rejected.warnings == std::vector<std::string>{diagnostic});
+    }
+
     options.strict_validation = false;
     options.configuration = cook::BuildConfiguration::Development;
     options.output_dir = root / "Development";
@@ -539,6 +553,15 @@ AETHER_TEST(Cook_ValidatesTileReferencesInLegacyKeyedLayers) {
     options.strict_validation = true;
     options.configuration = cook::BuildConfiguration::Shipping;
     options.output_dir = root / "Compatible";
+    for (const auto& [cell, decoded] : {
+             std::pair{json(false), 0}, std::pair{json(0.5), 0}, std::pair{json(-1.9), -1},
+         }) {
+        write(cell, true);
+        sprite2d::TilemapData legacy;
+        CHECK(sprite2d::LoadTilemap(source, legacy, &error) && legacy.Get(1, 1, 1) == decoded);
+        const auto accepted = cook::Cook(options);
+        CHECK(accepted.ok && accepted.warnings.empty());
+    }
     write(0, true);
     const auto good = cook::Cook(options);
     CHECK(good.ok && good.warnings.empty());
