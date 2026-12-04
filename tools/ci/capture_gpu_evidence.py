@@ -241,6 +241,8 @@ def main(argv=None):
     (release, release_manifest, cook_manifest, player_hash, toolchain,
      pak_evidence, pak_files) = verify_release_provenance(
          player, release_manifest, args.engine_sha, args.config)
+    release_manifest_hash = digest(release_manifest)
+    cook_manifest_hash = digest(cook_manifest)
 
     launcher = [sys.executable, str(player)] if player.suffix.lower() == ".py" else [str(player)]
     # Do not rediscover archives relative to bin/ (or mount unverified files).
@@ -255,6 +257,13 @@ def main(argv=None):
     log = run.stdout + run.stderr
     if run.returncode != 0:
         raise SystemExit(f"hardware player exited {run.returncode}:\n{log}")
+    (_, post_release_manifest, post_cook_manifest, post_player_hash, _,
+     post_pak_evidence, _) = verify_release_provenance(
+         player, release_manifest, args.engine_sha, args.config)
+    if (digest(post_release_manifest) != release_manifest_hash or
+            digest(post_cook_manifest) != cook_manifest_hash or
+            post_player_hash != player_hash or post_pak_evidence != pak_evidence):
+        raise SystemExit("installed release changed during the hardware run")
 
     lines = [line.removeprefix(RECEIPT_PREFIX) for line in log.splitlines()
              if line.startswith(RECEIPT_PREFIX)]
@@ -306,8 +315,8 @@ def main(argv=None):
         "driver_version": str(driver),
         "driver_version_source": driver_source,
         "release": {"build_id": release.get("build_id"), "git_rev": release.get("git_rev"),
-                    "manifest": release_manifest.name, "manifest_sha256": digest(release_manifest),
-                    "cook_manifest": cook_manifest.name, "cook_manifest_sha256": digest(cook_manifest),
+                    "manifest": release_manifest.name, "manifest_sha256": release_manifest_hash,
+                    "cook_manifest": cook_manifest.name, "cook_manifest_sha256": cook_manifest_hash,
                     "toolchain": toolchain, "paks": pak_evidence},
         "player": {"name": player.name, "sha256": player_hash},
         "capture": {"name": screenshot.name, "sha256": digest(screenshot), **capture},

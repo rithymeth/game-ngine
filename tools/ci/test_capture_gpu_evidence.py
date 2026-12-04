@@ -24,7 +24,7 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         self.release.mkdir()
 
     def player(self, receipt, *, code=0, screenshot=True, pixels=None, layout=".",
-               name="shipping_player.py", expected_paks=None):
+               name="shipping_player.py", expected_paks=None, mutate_pack=False):
         if pixels is None:
             pixels = bytes([0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 255, 255, 0, 0, 0, 255])
         path = self.release / layout / name
@@ -41,6 +41,8 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                 paks = [sys.argv[i + 1] for i, flag in enumerate(sys.argv) if flag == '--pak']
                 if paks != expected or not all(Path(path).is_file() for path in paks):
                     raise SystemExit('player did not receive the exact verified pack files')
+                if {mutate_pack!r}:
+                    Path(paks[0]).write_bytes(b'mutated during capture')
             if {screenshot!r}:
                 target = Path(sys.argv[sys.argv.index('--screenshot') + 1])
                 width, height = 2, 2
@@ -318,6 +320,14 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stdout + result.stderr)
                 player = self.player(self.receipt())
+
+    def test_rejects_release_mutation_during_capture(self):
+        expected = [str(self.release / "Paks" / "Game.apak")]
+        player = self.player(self.receipt(), expected_paks=expected, mutate_pack=True)
+        result, output = self.run_capture(player, "--driver-version", "1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pak does not match", result.stdout + result.stderr)
+        self.assertFalse(output.exists())
 
     def test_rejects_listed_executable_that_is_not_platform_player(self):
         player = self.player(self.receipt(driver_version_raw=1234))
