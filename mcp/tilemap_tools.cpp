@@ -18,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <utility>
 
 namespace aether::mcp {
 
@@ -592,6 +593,8 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  std::vector<i32> out;
                  for (const Json& v : j) {
                      if (!v.is_number_integer()) throw ToolError(std::string(what) + " must be integers");
+                     if (v.is_number_unsigned() ? !std::in_range<i32>(v.get<u64>()) : !std::in_range<i32>(v.get<i64>()))
+                         throw ToolError(std::string(what) + " coordinates must fit in a signed 32-bit integer");
                      out.push_back(v.get<i32>());
                  }
                  return out;

@@ -2303,6 +2303,18 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", {{{"set", {1, 1}}, {"cell", "lava"}}}}}).is_error);
     AETHER_CHECK(h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", Json::array()}}).is_error);
 
+    const char* clipped = "Levels/Clipped.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", clipped}, {"tileset", "Tilesets/Ground.atileset"},
+                 {"width", 3}, {"height", 2}}).is_error);
+    const auto clipped_fill = h.Call("tilemap_paint", {{"asset", clipped},
+                          {"ops", {{{"fill", {-2, -3, 0, 0}}, {"cell", 2}}}}});
+    AETHER_CHECK(!clipped_fill.is_error && clipped_fill.value["cells_changed"] == 1);
+    const auto clipped_stamp = h.Call("tilemap_paint", {{"asset", clipped},
+                            {"ops", {{{"at", {-1, 1}}, {"ascii", {" a"}}, {"legend", {{"a", 3}}}}}}});
+    AETHER_CHECK(!clipped_stamp.is_error && clipped_stamp.value["cells_changed"] == 1);
+    const auto clipped_cells = h.Call("tilemap_ascii", {{"asset", clipped}, {"legend", {{"a", 3}, {"b", 2}}}});
+    AETHER_CHECK(!clipped_cells.is_error && clipped_cells.value["rows"] == Json::array({"a..", "b.."}));
+
     // The text inspector must never hand a lossy copy to the ASCII stamper.
     const char* dense = "Levels/Distinct.atilemap";
     const char* target = "Levels/StampTarget.atilemap";
