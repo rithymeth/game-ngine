@@ -133,23 +133,29 @@ Json CellJson(i32 cell) {
 }
 
 i32 ParseCell(const Json& j, const std::string& what) {
-    if (j.is_number_integer()) {
-        const long long v = j.get<long long>();
-        if (v < -1 || v > 1000000) throw ToolError(what + " must be a tile number (0 or more), -1 for empty, or \"autotile:N\"");
-        return static_cast<i32>(v);
-    }
-    if (j.is_string()) {
+    if (j.is_number_unsigned()) {
+        if (j.get<u64>() <= 1000000) return j.get<i32>();
+    } else if (j.is_number_integer()) {
+        const i64 v = j.get<i64>();
+        if (v >= -1 && v <= 1000000) return static_cast<i32>(v);
+    } else if (j.is_string()) {
         const std::string s = j.get<std::string>();
         if (s == "empty" || s == ".") return sp::kEmpty;
         if (s.rfind("autotile:", 0) == 0) {
             try {
-                const int n = std::stoi(s.substr(9));
-                if (n >= 0 && n < 10000) return sp::AutotileCell(static_cast<usize>(n));
+                const std::string suffix = s.substr(9);
+                usize consumed = 0;
+                const int n = std::stoi(suffix, &consumed);
+                if (consumed == suffix.size() && n >= 0 && n < 10000) return sp::AutotileCell(static_cast<usize>(n));
             } catch (...) {}
         }
-    }
-    if (j.is_object() && j.contains("autotile") && j["autotile"].is_number_integer() && j["autotile"].get<long long>() >= 0) {
-        return sp::AutotileCell(static_cast<usize>(j["autotile"].get<long long>()));
+    } else if (j.is_object() && j.contains("autotile")) {
+        const auto& rule = j["autotile"];
+        // The encoded cell kAutotileBase - index must fit in a signed i32.
+        constexpr u64 max_index = static_cast<i64>(sp::kAutotileBase) - std::numeric_limits<i32>::min();
+        if (rule.is_number_integer() && (rule.is_number_unsigned() || rule.get<i64>() >= 0) &&
+            rule.get<u64>() <= max_index)
+            return sp::AutotileCell(static_cast<usize>(rule.get<u64>()));
     }
     throw ToolError(what + " must be a tile number (0 or more), -1 for empty, or \"autotile:N\"");
 }
@@ -578,6 +584,15 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  before_resize.reserve(m.layers.size());
                  for (const sp::TileLayer& l : m.layers) before_resize.push_back(l.cells);
              }
+             // At most one coordinate per operation; keep only first-touch values.
+             const bool point_edits = std::all_of(ops.begin(), ops.end(), [](const Json& op) {
+                 return op.is_object() && op.size() == 2 && op.contains("set") && op.contains("cell");
+             });
+             // A lone replace or clear can count writes without reconciling
+             // changes that later operations might undo.
+             const bool single_bulk_edit = ops.size() == 1 && ops.front().size() == 1 &&
+                                           (ops.front().contains("replace") || ops.front().contains("clear"));
+             std::map<usize, i32> before_points;
              std::vector<i32> before_layer;
              const u32 old_w = m.width, old_h = m.height, old_layers = static_cast<u32>(m.layers.size());
              usize layer = 0;
@@ -585,7 +600,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              auto current = [&]() -> usize {
                  if (!have_layer) {
                      layer = LayerIndex(m, args);
-                     if (!has_resize && layer < old_layers) before_layer = m.layers[layer].cells;
+                     if (!has_resize && !point_edits && !single_bulk_edit && layer < old_layers) before_layer = m.layers[layer].cells;
                      have_layer = true;
                  }
                  return layer;
@@ -601,14 +616,18 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  }
                  return out;
              };
-             usize ops_run = 0;
+             usize ops_run = 0, changed = 0;
              for (const Json& op : ops) {
                  if (!op.is_object()) throw ToolError("Each operation must be an object");
                  const std::string where = "operation " + std::to_string(ops_run + 1);
                  if (op.contains("set")) {
                      const std::vector<i32> c = coords(op["set"], 2, "\"set\"");
                      if (!op.contains("cell")) throw ToolError(where + ": \"set\" needs \"cell\"");
-                     if (!m.Set(current(), c[0], c[1], ParseCell(op["cell"], "\"cell\""))) throw ToolError(where + ": (" + std::to_string(c[0]) + ", " + std::to_string(c[1]) + ") is outside the " + std::to_string(m.width) + " x " + std::to_string(m.height) + " map");
+                     const i32 cell = ParseCell(op["cell"], "\"cell\"");
+                     const usize active_layer = current();
+                     const i32 was = point_edits ? m.Get(active_layer, c[0], c[1]) : sp::kEmpty;
+                     if (!m.Set(active_layer, c[0], c[1], cell)) throw ToolError(where + ": (" + std::to_string(c[0]) + ", " + std::to_string(c[1]) + ") is outside the " + std::to_string(m.width) + " x " + std::to_string(m.height) + " map");
+                     if (point_edits) before_points.try_emplace(static_cast<usize>(c[1]) * m.width + c[0], was);
                  } else if (op.contains("fill")) {
                      const std::vector<i32> c = coords(op["fill"], 4, "\"fill\"");
                      if (!op.contains("cell")) throw ToolError(where + ": \"fill\" needs \"cell\"");
@@ -630,7 +649,18 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  } else if (op.contains("replace")) {
                      if (!op["replace"].is_object() || !op["replace"].contains("from") || !op["replace"].contains("to")) throw ToolError(where + ": \"replace\" needs {from, to}");
                      const i32 from = ParseCell(op["replace"]["from"], "\"from\""), to = ParseCell(op["replace"]["to"], "\"to\"");
-                     for (i32& cell : m.layers[current()].cells) if (cell == from) cell = to;
+                     auto& cells = m.layers[current()].cells;
+                     if (from != to) {
+                         if (single_bulk_edit) {
+                             for (i32& cell : cells) {
+                                 if (cell != from) continue;
+                                 cell = to;
+                                 ++changed;
+                             }
+                         } else {
+                             std::replace(cells.begin(), cells.end(), from, to);
+                         }
+                     }
                  } else if (op.contains("ascii")) {
                      if (!op["ascii"].is_array() || op["ascii"].empty()) throw ToolError(where + ": \"ascii\" must be an array of text rows");
                      std::map<char, i32> legend = {{'.', sp::kEmpty}};
@@ -656,7 +686,16 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                          }
                      }
                  } else if (op.contains("clear")) {
-                     for (i32& cell : m.layers[current()].cells) cell = sp::kEmpty;
+                     auto& cells = m.layers[current()].cells;
+                     if (single_bulk_edit) {
+                         for (i32& cell : cells) {
+                             if (cell == sp::kEmpty) continue;
+                             cell = sp::kEmpty;
+                             ++changed;
+                         }
+                     } else {
+                         std::fill(cells.begin(), cells.end(), sp::kEmpty);
+                     }
                  } else if (op.contains("resize")) {
                      const auto& size = op["resize"];
                      if (!size.is_array() || size.size() != 2)
@@ -675,7 +714,6 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  }
                  ++ops_run;
              }
-             usize changed = 0;
              if (compare_all_layers) {
                  // Compare by coordinate: kept cells do not become edits
                  // just because their storage offsets changed.
@@ -688,9 +726,11 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                          }
                      }
                  }
-             } else if (have_layer) {
+             } else if (have_layer && !single_bulk_edit) {
                  const auto& cells = m.layers[layer].cells;
-                 if (layer < old_layers) {
+                 if (point_edits) {
+                     for (const auto& [i, was] : before_points) changed += cells[i] != was;
+                 } else if (layer < old_layers) {
                      for (usize i = 0; i < cells.size(); ++i)
                          changed += cells[i] != before_layer[i];
                  } else {
@@ -749,17 +789,28 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (tileset) {
                  if (const AssetRecord* tex = p.database->Find(tileset->texture)) have_image = assets::DecodeImageFile(p.database->SourcePath(tex->guid).string(), image);
              }
-             std::vector<u8> rgba(static_cast<usize>(width * height) * 4, 255);
-             // The image's top-left offset in the full map keeps a crop's checkerboard unchanged.
+             const usize row_bytes = static_cast<usize>(width) * 4;
+             std::vector<u8> rgba(row_bytes * static_cast<usize>(height));
+             const u32 checker_size = 4 * scale;
+             // The full-map offset preserves the checkerboard phase under cropping.
+             // Generate at most one row per phase, then copy it for matching rows.
              const u64 image_x = static_cast<u64>(x0) * tw * scale;
              const u64 image_y = static_cast<u64>(static_cast<i32>(m.height) - y0 - rows) * th * scale;
+             std::array<const u8*, 2> checker_rows{};
              for (usize py = 0; py < height; ++py) {
+                 u8* dst = rgba.data() + py * row_bytes;
+                 const usize phase = ((image_y + py) / checker_size) & 1;
+                 if (const u8* row = checker_rows[phase]) {
+                     std::copy_n(row, row_bytes, dst);
+                     continue;
+                 }
+                 checker_rows[phase] = dst;
                  for (usize px = 0; px < width; ++px) {
-                     const bool checker = ((((image_x + px) / (4 * scale)) + ((image_y + py) / (4 * scale))) & 1) != 0;
+                     const bool checker = (((image_x + px) / checker_size) & 1) != phase;
                      const u8 v = checker ? 44 : 36;
-                     const usize o = (py * width + px) * 4;
-                     rgba[o] = rgba[o + 1] = v;
-                     rgba[o + 2] = static_cast<u8>(v + 6);
+                     dst[px * 4] = dst[px * 4 + 1] = v;
+                     dst[px * 4 + 2] = static_cast<u8>(v + 6);
+                     dst[px * 4 + 3] = 255;
                  }
              }
              auto block_color = [](i32 tile) {
@@ -783,20 +834,33 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                              sy = tileset->margin + (static_cast<u32>(tile) / tileset->Columns()) * (th + tileset->spacing);
                              sample = sx + tw <= image.width && sy + th <= image.height;
                          }
+                         if (!sample) {
+                             const auto color = block_color(tile);
+                             const std::array<u8, 3> edge_color = {static_cast<u8>(color[0] / 2),
+                                                                  static_cast<u8>(color[1] / 2),
+                                                                  static_cast<u8>(color[2] / 2)};
+                             for (u32 ty = 0; ty < th * scale; ++ty) {
+                                 for (u32 tx = 0; tx < tw * scale; ++tx) {
+                                     const auto& rgb = (tx < scale || ty < scale) ? edge_color : color;
+                                     const usize o = ((oy + ty) * width + (ox + tx)) * 4;
+                                     std::copy_n(rgb.data(), 3, rgba.data() + o);
+                                 }
+                             }
+                             continue;
+                         }
                          for (u32 ty = 0; ty < th * scale; ++ty) {
                              for (u32 tx = 0; tx < tw * scale; ++tx) {
-                                 std::array<u8, 4> c;
-                                 if (sample) {
-                                     const usize s = (static_cast<usize>(sy + ty / scale) * image.width + (sx + tx / scale)) * 4;
-                                     c = {image.pixels[s], image.pixels[s + 1], image.pixels[s + 2], image.pixels[s + 3]};
-                                 } else {
-                                     const std::array<u8, 3> b = block_color(tile);
-                                     const bool edge = tx < scale || ty < scale;
-                                     c = {static_cast<u8>(edge ? b[0] / 2 : b[0]), static_cast<u8>(edge ? b[1] / 2 : b[1]), static_cast<u8>(edge ? b[2] / 2 : b[2]), 255};
-                                 }
+                                 const usize s = (static_cast<usize>(sy + ty / scale) * image.width + (sx + tx / scale)) * 4;
+                                 const u8* pixel = image.pixels.data() + s;
+                                 if (pixel[3] == 0) continue;
                                  const usize o = ((oy + ty) * width + (ox + tx)) * 4;
-                                 const f32 a = static_cast<f32>(c[3]) / 255.0f;
-                                 for (int k = 0; k < 3; ++k) rgba[o + static_cast<usize>(k)] = static_cast<u8>(c[static_cast<usize>(k)] * a + rgba[o + static_cast<usize>(k)] * (1.0f - a));
+                                 if (pixel[3] == 255) {
+                                     std::copy_n(pixel, 3, rgba.data() + o);
+                                 } else {
+                                     const f32 a = static_cast<f32>(pixel[3]) / 255.0f;
+                                     for (usize k = 0; k < 3; ++k)
+                                         rgba[o + k] = static_cast<u8>(pixel[k] * a + rgba[o + k] * (1.0f - a));
+                                 }
                              }
                          }
                      }

@@ -433,6 +433,39 @@ class WindowsPackageTests(unittest.TestCase):
         return run("package", "--build", self.build, "--cooked", self.cooked, "--version", version, "--out", out,
                    "--name", "DEMO", "--project-dir", self.proj, "--platform", "windows-x64", *extra)
 
+    def test_package_refuses_colliding_pak_basenames_before_publishing(self):
+        out = os.path.join(self.tmp, "dist")
+        self.assertEqual(self.package(out, "1.0.0"), 0)
+        before = {item: ship.sha256_file(os.path.join(out, item)) for item in os.listdir(out)}
+        extras = os.path.join(self.tmp, "extras")
+        os.makedirs(extras)
+        for name in ("Game.apak", "game.apak"):
+            with self.subTest(name=name):
+                extra = os.path.join(extras, name)
+                with open(extra, "wb") as f:
+                    f.write(b"not the base pak")
+                stderr = io.StringIO()
+                with unittest.mock.patch("sys.stderr", stderr):
+                    self.assertNotEqual(self.package(out, "1.0.1", "--extra-pak", extra), 0)
+                self.assertIn("duplicate pak filename", stderr.getvalue())
+                self.assertIn(extra, stderr.getvalue())
+                self.assertIn(os.path.join(self.cooked, "Game.apak"), stderr.getvalue())
+                self.assertEqual(before, {
+                    item: ship.sha256_file(os.path.join(out, item)) for item in os.listdir(out)
+                })
+
+    def test_package_keeps_distinct_extra_pak_in_mount_order(self):
+        out = os.path.join(self.tmp, "dist")
+        extra = os.path.join(self.tmp, "Game_p1.apak")
+        with open(extra, "wb") as f:
+            f.write(b"patch data")
+        self.assertEqual(self.package(out, "1.0.0", "--extra-pak", extra), 0)
+        with zipfile.ZipFile(os.path.join(out, "DEMO-windows-x64.zip")) as z:
+            m = json.loads(z.read("DEMO/" + ship.MANIFEST))
+            self.assertEqual(m["paks"], ["Paks/Game.apak", "Paks/Game_p1.apak"])
+            self.assertEqual(z.read("DEMO/Paks/Game.apak"), b"base" * 100)
+            self.assertEqual(z.read("DEMO/Paks/Game_p1.apak"), b"patch data")
+
     def test_zip_package_symbols_patch_and_rollback(self):
         v1, v2 = os.path.join(self.tmp, "v1"), os.path.join(self.tmp, "v2")
         self.assertEqual(self.package(v1, "1.0.0"), 0)

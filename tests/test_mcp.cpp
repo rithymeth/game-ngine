@@ -2230,13 +2230,15 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(CreateProject(dir, "McpTiles", &paths, &error));
     {
         // A 64 x 64 sheet of 4 x 4 tiles of 16 px: tile n is a flat colour (n * 16 + 8, 255 - n * 16, 100).
+        // Tiles 13 and 14 have zero and half opacity for the blend check.
         std::ofstream out(dir / "tiles.tga", std::ios::binary);
         const unsigned char header[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 64, 0, 32, 0x28}; // top-left origin
         out.write(reinterpret_cast<const char*>(header), sizeof(header));
         for (int y = 0; y < 64; ++y) {
             for (int x = 0; x < 64; ++x) {
                 const int n = (y / 16) * 4 + (x / 16);
-                const unsigned char bgra[4] = {100, static_cast<unsigned char>(255 - n * 16), static_cast<unsigned char>(n * 16 + 8), 255};
+                const auto alpha = static_cast<unsigned char>(n == 13 ? 0 : n == 14 ? 128 : 255);
+                const unsigned char bgra[4] = {100, static_cast<unsigned char>(255 - n * 16), static_cast<unsigned char>(n * 16 + 8), alpha};
                 out.write(reinterpret_cast<const char*>(bgra), 4);
             }
         }
@@ -2314,6 +2316,53 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(!clipped_stamp.is_error && clipped_stamp.value["cells_changed"] == 1);
     const auto clipped_cells = h.Call("tilemap_ascii", {{"asset", clipped}, {"legend", {{"a", 3}, {"b", 2}}}});
     AETHER_CHECK(!clipped_cells.is_error && clipped_cells.value["rows"] == Json::array({"a..", "b.."}));
+
+    // Point-only edits count final differences against the first value.
+    const auto points = h.Call("tilemap_paint", {{"asset", clipped}, {"ops",
+        {{{"set", {0, 0}}, {"cell", 5}}, {{"set", {2, 1}}, {"cell", 7}},
+         {{"set", {2, 1}}, {"cell", 4}}, {{"set", {0, 0}}, {"cell", 2}}}}});
+    AETHER_CHECK(!points.is_error && points.value["cells_changed"] == 1);
+    const auto read_points_file = [&] {
+        std::ifstream file(paths.content / clipped, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto points_bytes = read_points_file();
+    AETHER_CHECK(!points_bytes.empty());
+    const auto points_rollback = h.Call("tilemap_paint", {{"asset", clipped}, {"ops",
+        {{{"set", {0, 0}}, {"cell", 5}}, {{"set", {3, 1}}, {"cell", 6}}}}});
+    AETHER_CHECK(points_rollback.is_error && read_points_file() == points_bytes);
+    const auto points_cells = h.Call("tilemap_ascii", {{"asset", clipped}, {"legend", {{"a", 3}, {"b", 2}, {"c", 4}}}});
+    AETHER_CHECK(!points_cells.is_error && points_cells.value["rows"] == Json::array({"a.c", "b.."}));
+
+    // Every cell parser caller rejects malformed values without committing
+    // earlier edits. Missing but representable rules still only warn.
+    const Json valid_first = {{"set", {0, 0}}, {"cell", 5}};
+    const auto reject_cell_edit = [&](const Json& op) {
+        const auto result = h.Call("tilemap_paint", {{"asset", clipped},
+                                   {"ops", Json::array({valid_first, op})}});
+        AETHER_CHECK(result.is_error && read_points_file() == points_bytes);
+    };
+    constexpr u64 max_rule = 2147483646ULL;
+    for (const auto& cell : {Json("autotile:1.5"), Json("autotile:2junk"), Json("autotile:10000"),
+                             Json(std::numeric_limits<u64>::max()), Json(1000001), Json(-2),
+                             Json{{"autotile", -1}}, Json{{"autotile", max_rule + 1}},
+                             Json{{"autotile", std::numeric_limits<u64>::max()}}}) {
+        reject_cell_edit({{"set", {2, 0}}, {"cell", cell}});
+    }
+    reject_cell_edit({{"ascii", {"X"}}, {"legend", {{"X", "autotile:1.5"}}}});
+    reject_cell_edit({{"replace", {{"from", 2}, {"to", "autotile:1.5"}}}});
+    const auto accepted_cells = h.Call("tilemap_paint", {{"asset", clipped}, {"ops",
+        {{{"set", {0, 0}}, {"cell", u64{1000000}}}, {{"set", {1, 0}}, {"cell", "autotile:9999"}},
+         {{"set", {2, 0}}, {"cell", {{"autotile", max_rule}}}}}}});
+    AETHER_CHECK(!accepted_cells.is_error && accepted_cells.value["cells_changed"] == 3 &&
+                 accepted_cells.value["warnings"].size() == 3);
+    const auto accepted_info = h.Call("tilemap_info", {{"asset", clipped}});
+    AETHER_CHECK(!accepted_info.is_error);
+    if (!accepted_info.is_error) {
+        const auto& counts = accepted_info.value["layers"][0]["usage"];
+        AETHER_CHECK(counts.is_object() && counts.value("1000000", 0) == 1 &&
+                     counts.value("autotile:9999", 0) == 1 && counts.value("autotile:2147483646", 0) == 1);
+    }
 
     // The text inspector must never hand a lossy copy to the ASCII stamper.
     const char* dense = "Levels/Distinct.atilemap";
@@ -2406,6 +2455,38 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     }
     AETHER_CHECK(!unchanged.empty() && read_cave() == unchanged);
 
+    // The single-operation count includes empty and autotile values and
+    // still diagnoses other layers. Exact no-ops leave the source alone.
+    const auto replace_op = [](const Json& from, const Json& to) {
+        return Json{{"replace", {{"from", from}, {"to", to}}}};
+    };
+    const auto edit_props = [&](const Json& ops) {
+        return h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"layer", "Props"}, {"ops", ops}});
+    };
+    const auto check_bulk_edit = [&](const auto& result, usize count, usize ops_run) {
+        AETHER_CHECK(!result.is_error);
+        if (!result.is_error) {
+            AETHER_CHECK(result.value["cells_changed"] == count && result.value["ops_run"] == ops_run);
+            AETHER_CHECK(result.value["warnings"] == bad["warnings"]);
+        }
+    };
+    check_bulk_edit(edit_props(Json::array({replace_op(-1, -1)})), 0, 1);
+    check_bulk_edit(edit_props(Json::array({replace_op(5, -1)})), 0, 1);
+    check_bulk_edit(edit_props(Json::array({replace_op(-1, "autotile:0"), replace_op("autotile:0", -1)})), 0, 2);
+    AETHER_CHECK(read_cave() == unchanged);
+    check_bulk_edit(edit_props(Json::array({replace_op(-1, "autotile:0")})), 50, 1);
+    check_bulk_edit(edit_props(Json::array({replace_op("autotile:0", -1)})), 50, 1);
+    const Json clear = {{"clear", true}};
+    const std::string empty_props = read_cave();
+    check_bulk_edit(edit_props(Json::array({clear})), 0, 1);
+    check_bulk_edit(edit_props(Json::array({{{"set", {0, 0}}, {"cell", 1}}, clear})), 0, 2);
+    AETHER_CHECK(read_cave() == empty_props);
+    check_bulk_edit(edit_props(Json::array({{{"set", {0, 0}}, {"cell", 1}},
+                                           {{"set", {9, 4}}, {"cell", "autotile:0"}}})), 2, 2);
+    check_bulk_edit(edit_props(Json::array({clear})), 2, 1);
+    AETHER_CHECK(read_cave() == empty_props);
+
+
     const Json fix_ops = Json::array({Json{{"replace", Json{{"from", 99}, {"to", 5}}}}, Json{{"replace", Json{{"from", "autotile:3"}, {"to", -1}}}}});
     AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", fix_ops}}).is_error);
     AETHER_CHECK(h.Call("tilemap_info", {{"asset", "Levels/Cave.atilemap"}}).value["ok"] == true);
@@ -2437,6 +2518,26 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(only_props["layers_drawn"] == Json::array({"Props"}));
     AETHER_CHECK(h.Call("tilemap_preview", {{"asset", "Levels/Cave.atilemap"}, {"scale", 99}}).is_error);
 
+    // A transparent upper tile keeps the layer below; partial opacity
+    // blends it, and an opaque tile replaces it entirely.
+    const char* alpha_map = "Levels/Alpha.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", alpha_map}, {"tileset", "Tilesets/Ground.atileset"},
+                 {"width", 3}, {"height", 1}, {"layers", {"Base", "Overlay"}}}).is_error);
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", alpha_map}, {"ops", {{{"fill", {0, 0, 2, 0}}, {"cell", 5}}}}}).is_error);
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", alpha_map}, {"layer", "Overlay"}, {"ops",
+        {{{"set", {0, 0}}, {"cell", 13}}, {{"set", {1, 0}}, {"cell", 14}}, {{"set", {2, 0}}, {"cell", 15}}}}}).is_error);
+    const auto alpha_path = dir / "alpha.png";
+    AETHER_CHECK(!h.Call("tilemap_preview", {{"asset", alpha_map}, {"scale", 1}, {"path", alpha_path.string()}}).is_error);
+    assets::ImageData alpha_img;
+    const bool alpha_decoded = assets::DecodeImageFile(alpha_path.string(), alpha_img);
+    AETHER_CHECK(alpha_decoded && alpha_img.width == 48 && alpha_img.height == 16);
+    if (alpha_decoded && alpha_img.width == 48 && alpha_img.height == 16) {
+        const auto* row = alpha_img.pixels.data() + (8 * 48 + 8) * 4;
+        AETHER_CHECK(row[0] == 88 && row[1] == 175 && row[3] == 255);
+        AETHER_CHECK(row[64] == 160 && row[65] == 102 && row[67] == 255);
+        AETHER_CHECK(row[128] == 248 && row[129] == 15 && row[131] == 255);
+    }
+
     // A region is a pixel-identical crop, including cells adjacent to
     // autotile neighbors outside the region and solid tint inside it.
     const Json region = {{"x", 1}, {"y", 0}, {"width", 5}, {"height", 2}};
@@ -2460,6 +2561,37 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
             AETHER_CHECK(identical);
         }
     }
+    // An empty region exposes the checkerboard. Odd tile dimensions make
+    // the crop start partway through a square, in the opposite row phase.
+    AETHER_CHECK(!h.Call("tileset_create", {{"path", "Tilesets/Checker"}, {"texture", "Textures/tiles.tga"},
+                 {"tile_width", 3}, {"tile_height", 1}}).is_error);
+    const char* checker_map = "Levels/Checker.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", checker_map}, {"tileset", "Tilesets/Checker.atileset"},
+                 {"width", 6}, {"height", 15}}).is_error);
+    const auto check_background = [&](u32 x0, u32 y0, u32 cols, u32 rows, u32 scale) {
+        const auto path = dir / "checker.png";
+        AETHER_CHECK(!h.Call("tilemap_preview", {{"asset", checker_map}, {"scale", scale}, {"path", path.string()},
+            {"region", {{"x", x0}, {"y", y0}, {"width", cols}, {"height", rows}}}}).is_error);
+        assets::ImageData image;
+        const bool decoded = assets::DecodeImageFile(path.string(), image);
+        AETHER_CHECK(decoded && image.width == cols * 3 * scale && image.height == rows * scale);
+        if (!decoded || image.width != cols * 3 * scale || image.height != rows * scale) return;
+        bool identical = true;
+        for (u32 y = 0; y < image.height; ++y) {
+            for (u32 x = 0; x < image.width; ++x) {
+                const u32 square_x = (3 * x0 + x / scale) / 4;
+                const u32 square_y = (15 - y0 - rows + y / scale) / 4;
+                const u8 v = (square_x + square_y) % 2 ? 44 : 36;
+                const usize o = (static_cast<usize>(y) * image.width + x) * 4;
+                identical &= image.pixels[o] == v && image.pixels[o + 1] == v &&
+                             image.pixels[o + 2] == v + 6 && image.pixels[o + 3] == 255;
+            }
+        }
+        AETHER_CHECK(identical);
+    };
+    check_background(1, 2, 5, 6, 3);
+    check_background(1, 7, 3, 1, 1);
+
     for (const Json& invalid : {Json::array({1, 0, 5, 2}),
                                Json{{"x", 1}, {"y", 0}, {"width", 5}},
                                Json{{"x", -1}, {"y", 0}, {"width", 5}, {"height", 2}},
