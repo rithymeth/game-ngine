@@ -146,28 +146,34 @@ def verify_release_provenance(player, release_path, engine_sha, config):
         raise SystemExit("release manifest pak list contains duplicates")
     pak_directories = {str(path.parent).casefold() for path in pak_paths}
     if (pak_directories != {"paks"} or
-            any(path.suffix.casefold() != ".apak" for path in pak_paths)):
+            any(path.suffix != ".apak" for path in pak_paths)):
         raise SystemExit("release manifest paks must be .apak files directly under Paks")
     pak_directory = root.joinpath(*pak_paths[0].parent.parts)
     installed_paks = []
+    if pak_directory.is_symlink():
+        raise SystemExit("installed Paks do not match release manifest: directory is a symlink")
     if pak_directory.is_dir():
         installed_paks = [path for path in pak_directory.iterdir()
-                          if path.is_file() and not path.is_symlink() and
-                          path.suffix.casefold() == ".apak"]
+                          if path.suffix.casefold() == ".apak" and (path.is_file() or path.is_symlink())]
+    if any(path.is_symlink() for path in installed_paks):
+        raise SystemExit("installed Paks do not match release manifest: symlinked pack")
     declared_names = {path.name.casefold() for path in pak_paths}
     installed_names = {path.name.casefold() for path in installed_paks}
     if (declared_names != installed_names or len(installed_names) != len(installed_paks) or
             any(path.parent != pak_paths[0].parent for path in pak_paths)):
         raise SystemExit("installed Paks do not match release manifest")
     pak_evidence = []
-    for relative in pak_paths:
+    pak_files = []
+    # The normal player sorts discovered archives lexically before mounting.
+    for relative in sorted(pak_paths, key=lambda path: path.name):
         path = root.joinpath(*relative.parts)
         entry = release_entry(release, str(relative), "pak")
         if (not path.is_file() or path.is_symlink() or
                 entry.get("bytes") != path.stat().st_size or entry.get("sha256") != digest(path)):
             raise SystemExit(f"pak does not match its release manifest entry: {relative}")
         pak_evidence.append({"path": str(relative), "sha256": entry["sha256"]})
-    return release, release_path, cook_path, player_hash, toolchain, pak_evidence
+        pak_files.append(path)
+    return release, release_path, cook_path, player_hash, toolchain, pak_evidence, pak_files
 
 
 def parser():
@@ -209,11 +215,13 @@ def main(argv=None):
         if path.exists():
             raise SystemExit(f"{label} already exists; use a clean evidence path: {path}")
     (release, release_manifest, cook_manifest, player_hash, toolchain,
-     pak_evidence) = verify_release_provenance(
+     pak_evidence, pak_files) = verify_release_provenance(
          player, release_manifest, args.engine_sha, args.config)
 
     launcher = [sys.executable, str(player)] if player.suffix.lower() == ".py" else [str(player)]
-    command = [*launcher, "--require-hardware-gpu", "--backend", args.backend,
+    # Do not rediscover archives relative to bin/ (or mount unverified files).
+    pak_arguments = [argument for pak in pak_files for argument in ("--pak", str(pak))]
+    command = [*launcher, *pak_arguments, "--require-hardware-gpu", "--backend", args.backend,
                "--frames", str(args.frames), "--size", args.size, "--report",
                "--screenshot", str(screenshot), "--user-dir", str(user_dir)]
     environment = dict(os.environ)
