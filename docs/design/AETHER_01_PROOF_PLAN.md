@@ -61,7 +61,8 @@ Install the archive into a fresh directory with
 Run `aether_ship.py verify --install <dir>` before and after the capture. Also
 keep the user profile, screenshot and receipt outside the install. The capture
 wrapper independently requires the regular `.apak` files directly under the
-installed `Paks` directory to exactly match the release manifest's `paks`
+single `Paks` directory declared by the release manifest (top-level on Windows
+and Linux, or inside the app bundle on macOS) to exactly match its `paks`
 entries, then verifies each pack's size and hash before launching the player.
 
 Set the compiler/version in `--config` from the actual build log and check it

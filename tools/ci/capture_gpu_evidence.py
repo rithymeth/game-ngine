@@ -145,13 +145,17 @@ def verify_release_provenance(player, release_path, engine_sha, config):
     if len({str(path).casefold() for path in pak_paths}) != len(pak_paths):
         raise SystemExit("release manifest pak list contains duplicates")
     pak_directories = {str(path.parent).casefold() for path in pak_paths}
-    if (pak_directories != {"paks"} or
-            any(path.suffix != ".apak" for path in pak_paths)):
-        raise SystemExit("release manifest paks must be .apak files directly under Paks")
-    pak_directory = root.joinpath(*pak_paths[0].parent.parts)
+    if (len(pak_directories) != 1 or pak_paths[0].parent.name.casefold() != "paks" or
+            any(path.suffix.casefold() != ".apak" for path in pak_paths)):
+        raise SystemExit("release manifest paks must be .apak files directly under one Paks directory")
+    pak_relative_directory = pak_paths[0].parent
+    pak_directory = root.joinpath(*pak_relative_directory.parts)
     installed_paks = []
-    if pak_directory.is_symlink():
-        raise SystemExit("installed Paks do not match release manifest: directory is a symlink")
+    directory = root
+    for part in pak_relative_directory.parts:
+        directory /= part
+        if directory.is_symlink():
+            raise SystemExit("installed Paks do not match release manifest: directory is a symlink")
     if pak_directory.is_dir():
         installed_paks = [path for path in pak_directory.iterdir()
                           if path.suffix.casefold() == ".apak" and (path.is_file() or path.is_symlink())]
@@ -160,7 +164,7 @@ def verify_release_provenance(player, release_path, engine_sha, config):
     declared_names = {path.name.casefold() for path in pak_paths}
     installed_names = {path.name.casefold() for path in installed_paks}
     if (declared_names != installed_names or len(installed_names) != len(installed_paks) or
-            any(path.parent != pak_paths[0].parent for path in pak_paths)):
+            any(str(path.parent).casefold() != str(pak_relative_directory).casefold() for path in pak_paths)):
         raise SystemExit("installed Paks do not match release manifest")
     pak_evidence = []
     pak_files = []

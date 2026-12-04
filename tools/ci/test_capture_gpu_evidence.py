@@ -54,8 +54,9 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
             """), encoding="utf-8")
         return path
 
-    def run_capture(self, player, *extra, config="Shipping; MSVC 19.44", pack_names=("Game.apak",)):
-        manifest = self.write_provenance(player, pack_names=pack_names)
+    def run_capture(self, player, *extra, config="Shipping; MSVC 19.44", pack_names=("Game.apak",),
+                    pack_dir="Paks"):
+        manifest = self.write_provenance(player, pack_names=pack_names, pack_dir=pack_dir)
         output = self.root / "evidence.json"
         shot = self.root / "capture.bmp"
         output.unlink(missing_ok=True)
@@ -67,14 +68,15 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                                 cwd=self.root, capture_output=True, text=True, timeout=10)
         return result, output
 
-    def write_provenance(self, player, *, sha=SHA, configuration="Shipping", pack_names=("Game.apak",)):
+    def write_provenance(self, player, *, sha=SHA, configuration="Shipping", pack_names=("Game.apak",),
+                         pack_dir="Paks"):
         cook = self.root / "CookManifest.json"
         cook.write_text(json.dumps({"$type": "CookManifest", "$version": 1,
                                     "configuration": configuration, "engine_version": "0.0.0"}),
                         encoding="utf-8")
 
-        paks = self.root / "Paks"
-        paks.mkdir(exist_ok=True)
+        paks = self.root / pack_dir
+        paks.mkdir(parents=True, exist_ok=True)
         packs = [paks / name for name in pack_names]
         for pak in packs:
             pak.write_bytes(b"fixture pak " + pak.name.encode("ascii"))
@@ -135,6 +137,18 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                 args = evidence["run"]["arguments"]
                 self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--pak"], ordered)
 
+    def test_passes_exact_verified_packs_in_macos_bundle_layout(self):
+        pack_dir = "AETHER-01.app/Contents/Resources/Paks"
+        names = ("Patch.apak", "Game.apak")
+        ordered = [str(self.root / pack_dir / name) for name in sorted(names)]
+        player = self.player(self.receipt(driver_version_raw=1234),
+                             layout="AETHER-01.app/Contents/MacOS", expected_paks=ordered)
+        result, output = self.run_capture(player, pack_names=names, pack_dir=pack_dir)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        evidence = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual([pak["path"] for pak in evidence["release"]["paks"]],
+                         [f"{pack_dir}/{name}" for name in sorted(names)])
+
     def test_rejects_unlisted_pack_symlink_before_launch(self):
         player = self.player(self.receipt())
         self.write_provenance(player)
@@ -146,6 +160,21 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         result, output = self.run_capture(player, "--driver-version", "1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("installed Paks do not match", result.stdout + result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_rejects_symlinked_ancestor_of_nested_paks_before_launch(self):
+        player = self.player(self.receipt(), layout="AETHER-01.app/Contents/MacOS")
+        resources = self.root / "AETHER-01.app" / "Contents" / "Resources"
+        real_resources = self.root / "RealResources"
+        real_resources.mkdir()
+        try:
+            resources.symlink_to(real_resources, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("test host cannot create directory symlinks")
+        pack_dir = "AETHER-01.app/Contents/Resources/Paks"
+        result, output = self.run_capture(player, "--driver-version", "1", pack_dir=pack_dir)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("directory is a symlink", result.stdout + result.stderr)
         self.assertFalse(output.exists())
 
     def test_accepts_driver_from_vulkan_style_receipt(self):
