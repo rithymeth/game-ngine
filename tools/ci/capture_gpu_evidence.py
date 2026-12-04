@@ -272,12 +272,13 @@ def main(argv=None):
     driver = None
     driver_source = None
     for field in ("driver_version", "driver_version_raw"):
-        if adapter.get(field) not in (None, ""):
-            driver = adapter[field]
+        value = adapter.get(field)
+        if value is not None and str(value).strip():
+            driver = str(value).strip()
             driver_source = "player"
             break
-    if driver is None and args.driver_version not in (None, ""):
-        driver = args.driver_version
+    if driver is None and args.driver_version is not None and args.driver_version.strip():
+        driver = args.driver_version.strip()
         driver_source = "operator"
     if driver is None:
         raise SystemExit("driver version is missing; pass --driver-version from the test machine")

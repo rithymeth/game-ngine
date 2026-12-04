@@ -238,6 +238,15 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence["driver_version"], "32.0.15.6094")
         self.assertEqual(evidence["driver_version_source"], "operator")
 
+    def test_rejects_blank_driver_provenance(self):
+        for receipt, extra in ((self.receipt(driver_version="   "), ()),
+                               (self.receipt(), ("--driver-version", "   "))):
+            with self.subTest(source="player" if receipt.get("driver_version") else "operator"):
+                result, output = self.run_capture(self.player(receipt), *extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("driver version is missing", result.stdout + result.stderr)
+                self.assertFalse(output.exists())
+
     def test_refuses_uncontrolled_or_incomplete_evidence(self):
         cases = [
             (self.receipt(kind="software"), 0, True, ["--driver-version", "1"], "requested hardware backend"),
