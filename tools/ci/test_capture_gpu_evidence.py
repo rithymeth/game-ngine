@@ -141,6 +141,14 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                 self.assertIn(message, result.stdout + result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_rejects_uniform_bgr_with_varying_unused_bytes(self):
+        pixels = bytes([5, 20, 95, 0, 5, 20, 95, 64, 5, 20, 95, 128, 5, 20, 95, 255])
+        result, output = self.run_capture(
+            self.player(self.receipt(), pixels=pixels), "--driver-version", "1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no varied pixel evidence", result.stdout + result.stderr)
+        self.assertFalse(output.exists())
+
     def test_rejects_ambiguous_sha_before_launch(self):
         player = self.player(self.receipt())
         result = subprocess.run([sys.executable, CAPTURE, player, "--engine-sha", "deadbeef",

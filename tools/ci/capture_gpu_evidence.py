@@ -53,7 +53,8 @@ def inspect_bmp(path):
         start = pixel_offset + row * row_stride
         for column in range(width):
             offset = start + column * bytes_per_pixel
-            colors.add(data[offset:offset + bytes_per_pixel])
+            # BI_RGB stores BGR in the first three bytes; 32-bit pixels' high byte is unused.
+            colors.add(data[offset:offset + 3])
             if len(colors) > 1:
                 break
         if len(colors) > 1:
