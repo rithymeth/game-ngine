@@ -566,13 +566,15 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const std::string asset_path = r.path; // copied: the scan after saving rebuilds the records
              sp::TilemapData m = LoadTilemapAsset(p, r);
              if (!args["ops"].is_array() || args["ops"].empty() || args["ops"].size() > 500) throw ToolError("\"ops\" must be 1 to 500 operations");
-             // Only resize can modify existing layers other than the selected one.
-             // Preserve the full original shape for every resize batch, even if
-             // the final dimensions return to their original values.
-             const bool has_resize = std::any_of(args["ops"].begin(), args["ops"].end(),
+             const auto& ops = args["ops"];
+             const bool has_resize = std::any_of(ops.begin(), ops.end(),
                                                  [](const Json& op) { return op.contains("resize"); });
+             // A lone resize preserves retained cells, introduces only empty
+             // cells, and doesn't count cropped cells. Mixed batches still
+             // need the original layers even if the final shape is unchanged.
+             const bool compare_all_layers = has_resize && !(ops.size() == 1 && ops.front().size() == 1);
              std::vector<std::vector<i32>> before_resize;
-             if (has_resize) {
+             if (compare_all_layers) {
                  before_resize.reserve(m.layers.size());
                  for (const sp::TileLayer& l : m.layers) before_resize.push_back(l.cells);
              }
@@ -600,7 +602,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  return out;
              };
              usize ops_run = 0;
-             for (const Json& op : args["ops"]) {
+             for (const Json& op : ops) {
                  if (!op.is_object()) throw ToolError("Each operation must be an object");
                  const std::string where = "operation " + std::to_string(ops_run + 1);
                  if (op.contains("set")) {
@@ -674,7 +676,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  ++ops_run;
              }
              usize changed = 0;
-             if (has_resize) {
+             if (compare_all_layers) {
                  // Compare by coordinate: kept cells do not become edits
                  // just because their storage offsets changed.
                  for (usize l = 0; l < m.layers.size(); ++l) {
