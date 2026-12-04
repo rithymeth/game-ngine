@@ -789,6 +789,10 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (tileset) {
                  if (const AssetRecord* tex = p.database->Find(tileset->texture)) have_image = assets::DecodeImageFile(p.database->SourcePath(tex->guid).string(), image);
              }
+             // PNG dimensions alone can include margins or other pixels
+             // outside the declared grid that the renderer will not sample.
+             const u32 columns = have_image ? tileset->Columns() : 0;
+             const u64 tile_count = columns != 0 ? static_cast<u64>(columns) * tileset->Rows() : 0;
              const usize row_bytes = static_cast<usize>(width) * 4;
              std::vector<u8> rgba(row_bytes * static_cast<usize>(height));
              const u32 checker_size = 4 * scale;
@@ -827,11 +831,11 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                          const i32 tile = tileset ? sp::ResolveTile(m, *tileset, li, x, y) : (m.Get(li, x, y) >= 0 ? m.Get(li, x, y) : sp::kEmpty);
                          if (tile < 0) continue;
                          const usize ox = static_cast<usize>(x - x0) * tw * scale, oy = static_cast<usize>(y0 + rows - 1 - y) * th * scale;
-                         u32 sx = 0, sy = 0;
+                         u64 sx = 0, sy = 0;
                          bool sample = false;
-                         if (have_image && tileset && tileset->Columns() > 0) {
-                             sx = tileset->margin + (static_cast<u32>(tile) % tileset->Columns()) * (tw + tileset->spacing);
-                             sy = tileset->margin + (static_cast<u32>(tile) / tileset->Columns()) * (th + tileset->spacing);
+                         if (static_cast<u32>(tile) < tile_count) {
+                             sx = tileset->margin + (static_cast<u32>(tile) % columns) * (static_cast<u64>(tw) + tileset->spacing);
+                             sy = tileset->margin + (static_cast<u32>(tile) / columns) * (static_cast<u64>(th) + tileset->spacing);
                              sample = sx + tw <= image.width && sy + th <= image.height;
                          }
                          if (!sample) {
