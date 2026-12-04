@@ -205,6 +205,8 @@ def main(argv=None):
     output = args.output.resolve()
     user_dir = args.user_dir.resolve()
     release_manifest = args.release_manifest.resolve()
+    if len({screenshot, output, user_dir}) != 3:
+        raise SystemExit("screenshot, output, and user directory must use distinct paths")
     release_root = release_manifest.parent
     for label, path in (("screenshot", screenshot), ("output", output), ("user directory", user_dir)):
         try:

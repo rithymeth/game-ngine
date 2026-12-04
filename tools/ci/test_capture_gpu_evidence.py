@@ -337,6 +337,21 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                 self.assertFalse(output.exists())
                 self.assertFalse(inside.exists())
 
+    def test_refuses_colliding_evidence_paths_before_launch(self):
+        player = self.player(self.receipt())
+        shot = self.root / "capture.bmp"
+        output_path = self.root / "evidence.json"
+        for argument, collision in (("--output", shot),
+                                    ("--user-dir", shot),
+                                    ("--user-dir", output_path)):
+            with self.subTest(argument=argument, collision=collision.name):
+                result, output = self.run_capture(
+                    player, "--driver-version", "1", argument, collision)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must use distinct paths", result.stdout + result.stderr)
+                self.assertFalse(output.exists())
+                self.assertFalse(shot.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
