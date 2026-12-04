@@ -760,17 +760,28 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (tileset) {
                  if (const AssetRecord* tex = p.database->Find(tileset->texture)) have_image = assets::DecodeImageFile(p.database->SourcePath(tex->guid).string(), image);
              }
-             std::vector<u8> rgba(static_cast<usize>(width * height) * 4, 255);
-             // The image's top-left offset in the full map keeps a crop's checkerboard unchanged.
+             const usize row_bytes = static_cast<usize>(width) * 4;
+             std::vector<u8> rgba(row_bytes * static_cast<usize>(height));
+             const u32 checker_size = 4 * scale;
+             // The full-map offset preserves the checkerboard phase under cropping.
+             // Generate at most one row per phase, then copy it for matching rows.
              const u64 image_x = static_cast<u64>(x0) * tw * scale;
              const u64 image_y = static_cast<u64>(static_cast<i32>(m.height) - y0 - rows) * th * scale;
+             std::array<const u8*, 2> checker_rows{};
              for (usize py = 0; py < height; ++py) {
+                 u8* dst = rgba.data() + py * row_bytes;
+                 const usize phase = ((image_y + py) / checker_size) & 1;
+                 if (const u8* row = checker_rows[phase]) {
+                     std::copy_n(row, row_bytes, dst);
+                     continue;
+                 }
+                 checker_rows[phase] = dst;
                  for (usize px = 0; px < width; ++px) {
-                     const bool checker = ((((image_x + px) / (4 * scale)) + ((image_y + py) / (4 * scale))) & 1) != 0;
+                     const bool checker = (((image_x + px) / checker_size) & 1) != phase;
                      const u8 v = checker ? 44 : 36;
-                     const usize o = (py * width + px) * 4;
-                     rgba[o] = rgba[o + 1] = v;
-                     rgba[o + 2] = static_cast<u8>(v + 6);
+                     dst[px * 4] = dst[px * 4 + 1] = v;
+                     dst[px * 4 + 2] = static_cast<u8>(v + 6);
+                     dst[px * 4 + 3] = 255;
                  }
              }
              auto block_color = [](i32 tile) {

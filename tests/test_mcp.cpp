@@ -2499,6 +2499,37 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
             AETHER_CHECK(identical);
         }
     }
+    // An empty region exposes the checkerboard. Odd tile dimensions make
+    // the crop start partway through a square, in the opposite row phase.
+    AETHER_CHECK(!h.Call("tileset_create", {{"path", "Tilesets/Checker"}, {"texture", "Textures/tiles.tga"},
+                 {"tile_width", 3}, {"tile_height", 1}}).is_error);
+    const char* checker_map = "Levels/Checker.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", checker_map}, {"tileset", "Tilesets/Checker.atileset"},
+                 {"width", 6}, {"height", 15}}).is_error);
+    const auto check_background = [&](u32 x0, u32 y0, u32 cols, u32 rows, u32 scale) {
+        const auto path = dir / "checker.png";
+        AETHER_CHECK(!h.Call("tilemap_preview", {{"asset", checker_map}, {"scale", scale}, {"path", path.string()},
+            {"region", {{"x", x0}, {"y", y0}, {"width", cols}, {"height", rows}}}}).is_error);
+        assets::ImageData image;
+        const bool decoded = assets::DecodeImageFile(path.string(), image);
+        AETHER_CHECK(decoded && image.width == cols * 3 * scale && image.height == rows * scale);
+        if (!decoded || image.width != cols * 3 * scale || image.height != rows * scale) return;
+        bool identical = true;
+        for (u32 y = 0; y < image.height; ++y) {
+            for (u32 x = 0; x < image.width; ++x) {
+                const u32 square_x = (3 * x0 + x / scale) / 4;
+                const u32 square_y = (15 - y0 - rows + y / scale) / 4;
+                const u8 v = (square_x + square_y) % 2 ? 44 : 36;
+                const usize o = (static_cast<usize>(y) * image.width + x) * 4;
+                identical &= image.pixels[o] == v && image.pixels[o + 1] == v &&
+                             image.pixels[o + 2] == v + 6 && image.pixels[o + 3] == 255;
+            }
+        }
+        AETHER_CHECK(identical);
+    };
+    check_background(1, 2, 5, 6, 3);
+    check_background(1, 7, 3, 1, 1);
+
     for (const Json& invalid : {Json::array({1, 0, 5, 2}),
                                Json{{"x", 1}, {"y", 0}, {"width", 5}},
                                Json{{"x", -1}, {"y", 0}, {"width", 5}, {"height", 2}},
