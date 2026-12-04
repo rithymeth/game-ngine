@@ -794,20 +794,33 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                              sy = tileset->margin + (static_cast<u32>(tile) / tileset->Columns()) * (th + tileset->spacing);
                              sample = sx + tw <= image.width && sy + th <= image.height;
                          }
+                         if (!sample) {
+                             const auto color = block_color(tile);
+                             const std::array<u8, 3> edge_color = {static_cast<u8>(color[0] / 2),
+                                                                  static_cast<u8>(color[1] / 2),
+                                                                  static_cast<u8>(color[2] / 2)};
+                             for (u32 ty = 0; ty < th * scale; ++ty) {
+                                 for (u32 tx = 0; tx < tw * scale; ++tx) {
+                                     const auto& rgb = (tx < scale || ty < scale) ? edge_color : color;
+                                     const usize o = ((oy + ty) * width + (ox + tx)) * 4;
+                                     std::copy_n(rgb.data(), 3, rgba.data() + o);
+                                 }
+                             }
+                             continue;
+                         }
                          for (u32 ty = 0; ty < th * scale; ++ty) {
                              for (u32 tx = 0; tx < tw * scale; ++tx) {
-                                 std::array<u8, 4> c;
-                                 if (sample) {
-                                     const usize s = (static_cast<usize>(sy + ty / scale) * image.width + (sx + tx / scale)) * 4;
-                                     c = {image.pixels[s], image.pixels[s + 1], image.pixels[s + 2], image.pixels[s + 3]};
-                                 } else {
-                                     const std::array<u8, 3> b = block_color(tile);
-                                     const bool edge = tx < scale || ty < scale;
-                                     c = {static_cast<u8>(edge ? b[0] / 2 : b[0]), static_cast<u8>(edge ? b[1] / 2 : b[1]), static_cast<u8>(edge ? b[2] / 2 : b[2]), 255};
-                                 }
+                                 const usize s = (static_cast<usize>(sy + ty / scale) * image.width + (sx + tx / scale)) * 4;
+                                 const u8* pixel = image.pixels.data() + s;
+                                 if (pixel[3] == 0) continue;
                                  const usize o = ((oy + ty) * width + (ox + tx)) * 4;
-                                 const f32 a = static_cast<f32>(c[3]) / 255.0f;
-                                 for (int k = 0; k < 3; ++k) rgba[o + static_cast<usize>(k)] = static_cast<u8>(c[static_cast<usize>(k)] * a + rgba[o + static_cast<usize>(k)] * (1.0f - a));
+                                 if (pixel[3] == 255) {
+                                     std::copy_n(pixel, 3, rgba.data() + o);
+                                 } else {
+                                     const f32 a = static_cast<f32>(pixel[3]) / 255.0f;
+                                     for (usize k = 0; k < 3; ++k)
+                                         rgba[o + k] = static_cast<u8>(pixel[k] * a + rgba[o + k] * (1.0f - a));
+                                 }
                              }
                          }
                      }

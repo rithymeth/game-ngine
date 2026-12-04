@@ -2230,13 +2230,15 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(CreateProject(dir, "McpTiles", &paths, &error));
     {
         // A 64 x 64 sheet of 4 x 4 tiles of 16 px: tile n is a flat colour (n * 16 + 8, 255 - n * 16, 100).
+        // Tiles 13 and 14 have zero and half opacity for the blend check.
         std::ofstream out(dir / "tiles.tga", std::ios::binary);
         const unsigned char header[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 64, 0, 32, 0x28}; // top-left origin
         out.write(reinterpret_cast<const char*>(header), sizeof(header));
         for (int y = 0; y < 64; ++y) {
             for (int x = 0; x < 64; ++x) {
                 const int n = (y / 16) * 4 + (x / 16);
-                const unsigned char bgra[4] = {100, static_cast<unsigned char>(255 - n * 16), static_cast<unsigned char>(n * 16 + 8), 255};
+                const auto alpha = static_cast<unsigned char>(n == 13 ? 0 : n == 14 ? 128 : 255);
+                const unsigned char bgra[4] = {100, static_cast<unsigned char>(255 - n * 16), static_cast<unsigned char>(n * 16 + 8), alpha};
                 out.write(reinterpret_cast<const char*>(bgra), 4);
             }
         }
@@ -2453,6 +2455,26 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     Json only_props = Json::parse(h.Rpc("tools/call", {{"name", "tilemap_preview"}, {"arguments", {{"asset", "Levels/Cave.atilemap"}, {"layers", {"Props"}}, {"scale", 1}}}})["result"]["content"][0]["text"].get<std::string>());
     AETHER_CHECK(only_props["layers_drawn"] == Json::array({"Props"}));
     AETHER_CHECK(h.Call("tilemap_preview", {{"asset", "Levels/Cave.atilemap"}, {"scale", 99}}).is_error);
+
+    // A transparent upper tile keeps the layer below; partial opacity
+    // blends it, and an opaque tile replaces it entirely.
+    const char* alpha_map = "Levels/Alpha.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", alpha_map}, {"tileset", "Tilesets/Ground.atileset"},
+                 {"width", 3}, {"height", 1}, {"layers", {"Base", "Overlay"}}}).is_error);
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", alpha_map}, {"ops", {{{"fill", {0, 0, 2, 0}}, {"cell", 5}}}}}).is_error);
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", alpha_map}, {"layer", "Overlay"}, {"ops",
+        {{{"set", {0, 0}}, {"cell", 13}}, {{"set", {1, 0}}, {"cell", 14}}, {{"set", {2, 0}}, {"cell", 15}}}}}).is_error);
+    const auto alpha_path = dir / "alpha.png";
+    AETHER_CHECK(!h.Call("tilemap_preview", {{"asset", alpha_map}, {"scale", 1}, {"path", alpha_path.string()}}).is_error);
+    assets::ImageData alpha_img;
+    const bool alpha_decoded = assets::DecodeImageFile(alpha_path.string(), alpha_img);
+    AETHER_CHECK(alpha_decoded && alpha_img.width == 48 && alpha_img.height == 16);
+    if (alpha_decoded && alpha_img.width == 48 && alpha_img.height == 16) {
+        const auto* row = alpha_img.pixels.data() + (8 * 48 + 8) * 4;
+        AETHER_CHECK(row[0] == 88 && row[1] == 175 && row[3] == 255);
+        AETHER_CHECK(row[64] == 160 && row[65] == 102 && row[67] == 255);
+        AETHER_CHECK(row[128] == 248 && row[129] == 15 && row[131] == 255);
+    }
 
     // A region is a pixel-identical crop, including cells adjacent to
     // autotile neighbors outside the region and solid tint inside it.
