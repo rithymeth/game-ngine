@@ -89,8 +89,9 @@ def release_relative_path(value, label):
     if not isinstance(value, str):
         raise SystemExit(f"release manifest {label} path is not a string")
     relative = PurePosixPath(value)
-    if (not value or "\\" in value or relative.is_absolute() or str(relative) in ("", ".") or
-            any(part in ("", ".", "..") for part in relative.parts)):
+    if (not value or any(char in value for char in ("\\", ":", "\0")) or relative.is_absolute() or
+            not relative.parts or relative.as_posix() != value or
+            any(part.endswith((" ", ".")) for part in relative.parts)):
         raise SystemExit(f"release manifest {label} path is unsafe: {value}")
     return relative
 
@@ -144,7 +145,7 @@ def verify_release_provenance(player, release_path, engine_sha, config):
     pak_paths = [release_relative_path(value, "pak") for value in paks]
     if len({str(path).casefold() for path in pak_paths}) != len(pak_paths):
         raise SystemExit("release manifest pak list contains duplicates")
-    pak_directories = {str(path.parent).casefold() for path in pak_paths}
+    pak_directories = {path.parent for path in pak_paths}
     if (len(pak_directories) != 1 or pak_paths[0].parent.name.casefold() != "paks" or
             any(path.suffix.casefold() != ".apak" for path in pak_paths)):
         raise SystemExit("release manifest paks must be .apak files directly under one Paks directory")
@@ -161,16 +162,15 @@ def verify_release_provenance(player, release_path, engine_sha, config):
                           if path.suffix.casefold() == ".apak" and (path.is_file() or path.is_symlink())]
     if any(path.is_symlink() for path in installed_paks):
         raise SystemExit("installed Paks do not match release manifest: symlinked pack")
-    declared_names = {path.name.casefold() for path in pak_paths}
-    installed_names = {path.name.casefold() for path in installed_paks}
-    if (declared_names != installed_names or len(installed_names) != len(installed_paks) or
-            any(str(path.parent).casefold() != str(pak_relative_directory).casefold() for path in pak_paths)):
+    declared_names = {path.name for path in pak_paths}
+    installed_names = {path.name for path in installed_paks}
+    if declared_names != installed_names:
         raise SystemExit("installed Paks do not match release manifest")
     pak_evidence = []
     pak_files = []
     # The normal player sorts discovered archives lexically before mounting.
     for relative in sorted(pak_paths, key=lambda path: path.name):
-        path = root.joinpath(*relative.parts)
+        path = pak_directory / relative.name
         entry = release_entry(release, str(relative), "pak")
         if (not path.is_file() or path.is_symlink() or
                 entry.get("bytes") != path.stat().st_size or entry.get("sha256") != digest(path)):

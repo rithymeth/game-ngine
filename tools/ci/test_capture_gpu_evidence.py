@@ -55,8 +55,9 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         return path
 
     def run_capture(self, player, *extra, config="Shipping; MSVC 19.44", pack_names=("Game.apak",),
-                    pack_dir="Paks"):
-        manifest = self.write_provenance(player, pack_names=pack_names, pack_dir=pack_dir)
+                    pack_dir="Paks", manifest=None):
+        if manifest is None:
+            manifest = self.write_provenance(player, pack_names=pack_names, pack_dir=pack_dir)
         output = self.root / "evidence.json"
         shot = self.root / "capture.bmp"
         output.unlink(missing_ok=True)
@@ -148,6 +149,37 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         evidence = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual([pak["path"] for pak in evidence["release"]["paks"]],
                          [f"{pack_dir}/{name}" for name in sorted(names)])
+
+    def test_rejects_inconsistent_directory_case_in_manifest(self):
+        player = self.player(self.receipt(driver_version_raw=1234))
+        manifest = self.write_provenance(player, pack_names=("Game.apak", "Patch.apak"))
+        second_directory = self.root / "paks"
+        if second_directory.exists():
+            self.skipTest("test host uses case-insensitive paths")
+        second_directory.mkdir()
+        patch = self.root / "Paks" / "Patch.apak"
+        (second_directory / patch.name).write_bytes(patch.read_bytes())
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["paks"][1] = "paks/Patch.apak"
+        next(entry for entry in data["files"] if entry["path"] == "Paks/Patch.apak")["path"] = data["paks"][1]
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        result, output = self.run_capture(player, manifest=manifest)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("under one Paks directory", result.stdout + result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_rejects_nonportable_pack_path_syntax(self):
+        player = self.player(self.receipt(driver_version_raw=1234))
+        for pack_path in ("C:/Paks/Game.apak", "C:Paks/Game.apak", "Paks/./Game.apak", "Paks//Game.apak"):
+            with self.subTest(pack_path=pack_path):
+                manifest = self.write_provenance(player)
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                data["paks"] = [pack_path]
+                manifest.write_text(json.dumps(data), encoding="utf-8")
+                result, output = self.run_capture(player, manifest=manifest)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("path is unsafe", result.stdout + result.stderr)
+                self.assertFalse(output.exists())
 
     def test_rejects_unlisted_pack_symlink_before_launch(self):
         player = self.player(self.receipt())
