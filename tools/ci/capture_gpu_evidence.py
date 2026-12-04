@@ -6,7 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import struct
@@ -85,6 +85,16 @@ def release_entry(manifest, relative, label):
     return matches[0]
 
 
+def release_relative_path(value, label):
+    if not isinstance(value, str):
+        raise SystemExit(f"release manifest {label} path is not a string")
+    relative = PurePosixPath(value)
+    if (not value or "\\" in value or relative.is_absolute() or str(relative) in ("", ".") or
+            any(part in ("", ".", "..") for part in relative.parts)):
+        raise SystemExit(f"release manifest {label} path is unsafe: {value}")
+    return relative
+
+
 def verify_release_provenance(player, release_path, engine_sha, config):
     release = read_json(release_path, "release manifest")
     if release.get("$type") != RELEASE_MANIFEST_TYPE or release.get("$version") != 1:
@@ -115,7 +125,49 @@ def verify_release_provenance(player, release_path, engine_sha, config):
         raise SystemExit("cook manifest configuration does not match the requested Shipping config")
     if release.get("engine_version") != cook.get("engine_version"):
         raise SystemExit("release and cook manifests disagree on the engine version")
-    return release, release_path, cook_path, player_hash
+
+    toolchain = release.get("toolchain")
+    if not isinstance(toolchain, dict):
+        raise SystemExit("release manifest has no toolchain metadata")
+    compiler = str(toolchain.get("compiler", "")).strip()
+    compiler_version = str(toolchain.get("compiler_version", "")).strip()
+    if not compiler or not compiler_version:
+        raise SystemExit("release manifest has incomplete toolchain metadata")
+    config_parts = [part.strip() for part in config.split(";")]
+    expected_toolchain = f"{compiler} {compiler_version}"
+    if len(config_parts) != 2 or config_parts[1].casefold() != expected_toolchain.casefold():
+        raise SystemExit("requested config toolchain does not match the release manifest")
+
+    paks = release.get("paks")
+    if not isinstance(paks, list) or not paks:
+        raise SystemExit("release manifest has no pak list")
+    pak_paths = [release_relative_path(value, "pak") for value in paks]
+    if len({str(path).casefold() for path in pak_paths}) != len(pak_paths):
+        raise SystemExit("release manifest pak list contains duplicates")
+    pak_directories = {str(path.parent).casefold() for path in pak_paths}
+    if (pak_directories != {"paks"} or
+            any(path.suffix.casefold() != ".apak" for path in pak_paths)):
+        raise SystemExit("release manifest paks must be .apak files directly under Paks")
+    pak_directory = root.joinpath(*pak_paths[0].parent.parts)
+    installed_paks = []
+    if pak_directory.is_dir():
+        installed_paks = [path for path in pak_directory.iterdir()
+                          if path.is_file() and not path.is_symlink() and
+                          path.suffix.casefold() == ".apak"]
+    declared_names = {path.name.casefold() for path in pak_paths}
+    installed_names = {path.name.casefold() for path in installed_paks}
+    if (declared_names != installed_names or len(installed_names) != len(installed_paks) or
+            any(path.parent != pak_paths[0].parent for path in pak_paths)):
+        raise SystemExit("installed Paks do not match release manifest")
+    pak_evidence = []
+    for relative in pak_paths:
+        path = root.joinpath(*relative.parts)
+        entry = release_entry(release, str(relative), "pak")
+        if (not path.is_file() or path.is_symlink() or
+                entry.get("bytes") != path.stat().st_size or entry.get("sha256") != digest(path)):
+            raise SystemExit(f"pak does not match its release manifest entry: {relative}")
+        pak_evidence.append({"path": str(relative), "sha256": entry["sha256"]})
+    return release, release_path, cook_path, player_hash, toolchain, pak_evidence
 
 
 def parser():
@@ -156,8 +208,9 @@ def main(argv=None):
     for label, path in (("screenshot", screenshot), ("output", output), ("user directory", user_dir)):
         if path.exists():
             raise SystemExit(f"{label} already exists; use a clean evidence path: {path}")
-    release, release_manifest, cook_manifest, player_hash = verify_release_provenance(
-        player, release_manifest, args.engine_sha, args.config)
+    (release, release_manifest, cook_manifest, player_hash, toolchain,
+     pak_evidence) = verify_release_provenance(
+         player, release_manifest, args.engine_sha, args.config)
 
     launcher = [sys.executable, str(player)] if player.suffix.lower() == ".py" else [str(player)]
     command = [*launcher, "--require-hardware-gpu", "--backend", args.backend,
@@ -215,7 +268,8 @@ def main(argv=None):
         "driver_version_source": driver_source,
         "release": {"build_id": release.get("build_id"), "git_rev": release.get("git_rev"),
                     "manifest": release_manifest.name, "manifest_sha256": digest(release_manifest),
-                    "cook_manifest": cook_manifest.name, "cook_manifest_sha256": digest(cook_manifest)},
+                    "cook_manifest": cook_manifest.name, "cook_manifest_sha256": digest(cook_manifest),
+                    "toolchain": toolchain, "paks": pak_evidence},
         "player": {"name": player.name, "sha256": player_hash},
         "capture": {"name": screenshot.name, "sha256": digest(screenshot), **capture},
         "run": {"backend": args.backend, "frames": args.frames, "size": args.size,

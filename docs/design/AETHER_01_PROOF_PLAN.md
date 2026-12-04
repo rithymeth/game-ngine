@@ -59,16 +59,17 @@ their state at that earlier checkpoint.
 Install the archive into a fresh directory with
 `aether_ship.py install --archive <archive> --sums SHA256SUMS.txt --dest <dir>`.
 Run `aether_ship.py verify --install <dir>` before and after the capture. Also
-compare the regular `.apak` files directly under the installed `Paks` directory
-with the release manifest's `paks` entries. The player enumerates that directory
-at launch, and manifest verification does not reject unlisted files. Keep the
-user profile, screenshot and receipt outside the install.
+keep the user profile, screenshot and receipt outside the install. The capture
+wrapper independently requires the regular `.apak` files directly under the
+installed `Paks` directory to exactly match the release manifest's `paks`
+entries, then verifies each pack's size and hash before launching the player.
 
 Set the compiler/version in `--config` from the actual build log and check it
 against `toolchain.compiler` and `toolchain.compiler_version` in the release
 manifest when available. Keep the selected CMake build configuration in the
 log: multi-configuration generators can leave the manifest's `build_type`
-empty. The wrapper does not independently verify the compiler label.
+empty. The wrapper requires complete toolchain metadata and verifies the exact
+`<compiler> <version>` label before launching the player.
 
 On a machine with a supported graphics backend, run the **installed** package
 from outside the checkout. For example, on Windows:

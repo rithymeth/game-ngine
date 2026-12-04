@@ -48,14 +48,14 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
             """), encoding="utf-8")
         return path
 
-    def run_capture(self, player, *extra):
+    def run_capture(self, player, *extra, config="Shipping; MSVC 19.44"):
         manifest = self.write_provenance(player)
         output = self.root / "evidence.json"
         shot = self.root / "capture.bmp"
         output.unlink(missing_ok=True)
         shot.unlink(missing_ok=True)
         result = subprocess.run([sys.executable, CAPTURE, player, "--engine-sha", SHA,
-                                 "--config", "Shipping; MSVC 19.44", "--backend", "d3d12",
+                                 "--config", config, "--backend", "d3d12",
                                  "--release-manifest", manifest,
                                  "--screenshot", shot, "--output", output, *extra],
                                 cwd=self.root, capture_output=True, text=True, timeout=10)
@@ -67,14 +67,23 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                                     "configuration": configuration, "engine_version": "0.0.0"}),
                         encoding="utf-8")
 
+        paks = self.root / "Paks"
+        paks.mkdir(exist_ok=True)
+        pak = paks / "Game.apak"
+        pak.write_bytes(b"fixture pak")
+
         def entry(path):
             data = path.read_bytes()
-            return {"path": path.name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            return {"path": path.relative_to(self.root).as_posix(), "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest()}
 
         manifest = self.root / "GAME_MANIFEST.json"
         manifest.write_text(json.dumps({"$type": "AetherGameRelease", "$version": 1,
                                         "build_id": "fixture-build", "git_rev": sha,
-                                        "engine_version": "0.0.0", "files": [entry(player), entry(cook)]}),
+                                        "engine_version": "0.0.0",
+                                        "toolchain": {"compiler": "MSVC", "compiler_version": "19.44"},
+                                        "paks": ["Paks/Game.apak"],
+                                        "files": [entry(player), entry(cook), entry(pak)]}),
                             encoding="utf-8")
         return manifest
 
@@ -95,6 +104,10 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence["release"]["build_id"], "fixture-build")
         self.assertEqual(len(evidence["release"]["manifest_sha256"]), 64)
         self.assertEqual(len(evidence["release"]["cook_manifest_sha256"]), 64)
+        self.assertEqual(evidence["release"]["toolchain"],
+                         {"compiler": "MSVC", "compiler_version": "19.44"})
+        self.assertEqual(evidence["release"]["paks"][0]["path"], "Paks/Game.apak")
+        self.assertEqual(len(evidence["release"]["paks"][0]["sha256"]), 64)
         self.assertEqual(evidence["driver_version"], "32.0.15.6094")
         self.assertEqual(evidence["driver_version_source"], "operator")
         self.assertEqual(evidence["adapter"]["submitted_frames"], 120)
@@ -175,6 +188,23 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stdout + result.stderr)
                 player = self.player(self.receipt())
+
+    def test_rejects_unlisted_pack_or_toolchain_mismatch_before_launch(self):
+        player = self.player(self.receipt())
+        extra = self.root / "Paks" / "Override.apak"
+        extra.parent.mkdir(exist_ok=True)
+        extra.write_bytes(b"unlisted")
+        result, output = self.run_capture(player, "--driver-version", "1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installed Paks do not match", result.stdout + result.stderr)
+        self.assertFalse(output.exists())
+
+        extra.unlink()
+        result, output = self.run_capture(
+            player, "--driver-version", "1", config="Shipping; MSVC 19.43")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("toolchain does not match", result.stdout + result.stderr)
+        self.assertFalse(output.exists())
 
     def test_refuses_to_overwrite_evidence_or_reuse_a_profile(self):
         player = self.player(self.receipt())
