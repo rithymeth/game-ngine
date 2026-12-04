@@ -23,12 +23,14 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         self.release = self.root / "install"
         self.release.mkdir()
 
-    def player(self, receipt, *, code=0, screenshot=True, pixels=None, layout=".", expected_paks=None):
+    def player(self, receipt, *, code=0, screenshot=True, pixels=None, layout=".",
+               name="shipping_player.py", expected_paks=None):
         if pixels is None:
             pixels = bytes([0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 255, 255, 0, 0, 0, 255])
-        path = self.release / layout / "shipping_player.py"
+        path = self.release / layout / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(textwrap.dedent(f"""\
+            #!/usr/bin/env python3
             import json
             from pathlib import Path
             import struct
@@ -54,6 +56,7 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
             print('GPU adapter: ' + json.dumps({receipt!r}))
             raise SystemExit({code})
             """), encoding="utf-8")
+        path.chmod(0o755)
         return path
 
     def run_capture(self, player, *extra, config="Shipping; MSVC 19.44", pack_names=("Game.apak",),
@@ -89,10 +92,18 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
             return {"path": path.relative_to(self.release).as_posix(), "bytes": len(data),
                     "sha256": hashlib.sha256(data).hexdigest()}
 
+        player_relative = player.relative_to(self.release).as_posix()
+        if player_relative.startswith("bin/"):
+            platform, launcher = "linux-x64", "AETHER-01"
+        elif ".app/" in player_relative:
+            platform, launcher = "macos-arm64", player_relative
+        else:
+            platform, launcher = "windows-x64", player_relative
         manifest = self.release / "GAME_MANIFEST.json"
         manifest.write_text(json.dumps({"$type": "AetherGameRelease", "$version": 1,
                                         "build_id": "fixture-build", "git_rev": sha,
                                         "engine_version": "0.0.0",
+                                        "platform": platform, "launcher": launcher,
                                         "toolchain": {"compiler": "MSVC", "compiler_version": "19.44"},
                                         "paks": [pak.relative_to(self.release).as_posix() for pak in packs],
                                         "files": [entry(player), entry(cook), *map(entry, packs)]}),
@@ -133,7 +144,9 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         ordered = [str(self.release / "Paks" / name) for name in sorted(names)]
         for layout in (".", "bin"):
             with self.subTest(layout=layout):
-                player = self.player(self.receipt(driver_version_raw=1234), layout=layout, expected_paks=ordered)
+                name = "aether_player" if layout == "bin" else "shipping_player.py"
+                player = self.player(self.receipt(driver_version_raw=1234), layout=layout,
+                                     name=name, expected_paks=ordered)
                 result, output = self.run_capture(player, pack_names=names)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 evidence = json.loads(output.read_text(encoding="utf-8"))
@@ -283,6 +296,21 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stdout + result.stderr)
                 player = self.player(self.receipt())
+
+    def test_rejects_listed_executable_that_is_not_platform_player(self):
+        player = self.player(self.receipt(driver_version_raw=1234))
+        manifest = self.write_provenance(player)
+        helper = self.release / "helper.py"
+        helper.write_bytes(player.read_bytes())
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        payload = helper.read_bytes()
+        data["files"].append({"path": helper.name, "bytes": len(payload),
+                              "sha256": hashlib.sha256(payload).hexdigest()})
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        result, output = self.run_capture(helper, manifest=manifest)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("platform player", result.stdout + result.stderr)
+        self.assertFalse(output.exists())
 
     def test_rejects_unlisted_pack_or_toolchain_mismatch_before_launch(self):
         player = self.player(self.receipt())

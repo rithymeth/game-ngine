@@ -107,6 +107,16 @@ def verify_release_provenance(player, release_path, engine_sha, config):
         player_relative = player.relative_to(root).as_posix()
     except ValueError as error:
         raise SystemExit("player is outside the release manifest directory") from error
+    platform_name = release.get("platform")
+    if not isinstance(platform_name, str) or not platform_name:
+        raise SystemExit("release manifest has no platform")
+    if platform_name.startswith(("windows", "macos")):
+        platform_player = release_relative_path(release.get("launcher"), "launcher").as_posix()
+    else:
+        platform_player = "bin/aether_player"
+    if player_relative != platform_player:
+        raise SystemExit(
+            f"player is not the release manifest's platform player: expected {platform_player}")
     player_entry = release_entry(release, player_relative, "player")
     player_hash = digest(player)
     if player_entry.get("bytes") != player.stat().st_size or player_entry.get("sha256") != player_hash:
