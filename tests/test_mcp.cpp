@@ -2547,13 +2547,23 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(h.Call("tilemap_ascii", {{"asset", "Levels/Large.atilemap"},
                  {"region", {{"x", 299}, {"y", 0}, {"width", 2}, {"height", 1}}}}).is_error);
 
-    // A shape-only edit must still save, even with no changed retained cells.
+    // A lone resize must save the new shape without counting retained,
+    // cropped, or newly empty cells as content edits.
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops",
+                 {{{"set", {298, 299}}, {"cell", 5}}, {{"set", {299, 299}}, {"cell", 6}}}}}).is_error);
     const auto shrink = h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops", {{{"resize", {299, 300}}}}}});
     AETHER_CHECK(!shrink.is_error && shrink.value["cells_changed"] == 0 && shrink.value["resized"] == true);
+    const auto grow = h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops", {{{"resize", {300, 300}}}}}});
+    AETHER_CHECK(!grow.is_error && grow.value["cells_changed"] == 0 && grow.value["resized"] == true);
+    const auto same_resize = h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops", {{{"resize", {300, 300}}}}}});
+    AETHER_CHECK(!same_resize.is_error && same_resize.value["cells_changed"] == 0 && same_resize.value["resized"] == false);
+    const auto edge = h.Call("tilemap_ascii", {{"asset", "Levels/Large.atilemap"}, {"legend", {{"a", 5}}},
+                    {"region", {{"x", 298}, {"y", 299}, {"width", 2}, {"height", 1}}}});
+    AETHER_CHECK(!edge.is_error && edge.value["rows"] == Json::array({"a."}));
     const auto layer_add = h.Call("tilemap_paint", {{"asset", "Levels/Large.atilemap"}, {"ops", {{{"add_layer", "Empty"}}}}});
     AETHER_CHECK(!layer_add.is_error && layer_add.value["cells_changed"] == 0 && layer_add.value["layers_added"] == 1);
     const auto shape = h.Call("tilemap_info", {{"asset", "Levels/Large.atilemap"}}).value;
-    AETHER_CHECK(shape["width"] == 299 && shape["height"] == 300 && shape["layers"].size() == 2);
+    AETHER_CHECK(shape["width"] == 300 && shape["height"] == 300 && shape["layers"].size() == 2);
     AETHER_CHECK(shape["layers"][1]["name"] == "Empty" && shape["layers"][1]["cells_used"] == 0);
 
     // --- kit_* tools know both types
