@@ -30,6 +30,8 @@ namespace sp = aether::sprite2d;
 // Allow a full-size layer without multiplying the format limit by the layer count.
 constexpr u32 kMaxAuthoringCells = assets::kMaxTilemapCells;
 constexpr u32 kMaxAuthoringLayers = 16;
+constexpr i32 kMaxPaintTile = 1000000;
+constexpr i32 kTextAutotileLimit = 10000;
 constexpr const char* kSymbols = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 constexpr const char* kAutotileSymbols = "~=+*%@&$^";
 
@@ -125,19 +127,21 @@ void SaveWithScan(OpenProject& p, const std::string& rel, const std::function<bo
     p.database->Scan();
 }
 
-// A cell as JSON: a tile number, -1 for empty, or "autotile:N".
+// Keep the compact text form for ordinary autotiles; larger rule indices
+// must use the object form accepted by ParseCell.
 Json CellJson(i32 cell) {
-    if (cell == sp::kEmpty) return -1;
-    if (sp::IsAutotileCell(cell)) return "autotile:" + std::to_string(sp::AutotileIndex(cell));
-    return cell;
+    if (!sp::IsAutotileCell(cell)) return cell;
+    const usize rule = sp::AutotileIndex(cell);
+    if (rule < kTextAutotileLimit) return "autotile:" + std::to_string(rule);
+    return {{"autotile", rule}};
 }
 
 i32 ParseCell(const Json& j, const std::string& what) {
     if (j.is_number_unsigned()) {
-        if (j.get<u64>() <= 1000000) return j.get<i32>();
+        if (j.get<u64>() <= static_cast<u64>(kMaxPaintTile)) return j.get<i32>();
     } else if (j.is_number_integer()) {
         const i64 v = j.get<i64>();
-        if (v >= -1 && v <= 1000000) return static_cast<i32>(v);
+        if (v >= -1 && v <= kMaxPaintTile) return static_cast<i32>(v);
     } else if (j.is_string()) {
         const std::string s = j.get<std::string>();
         if (s == "empty" || s == ".") return sp::kEmpty;
@@ -146,7 +150,7 @@ i32 ParseCell(const Json& j, const std::string& what) {
                 const std::string suffix = s.substr(9);
                 usize consumed = 0;
                 const int n = std::stoi(suffix, &consumed);
-                if (consumed == suffix.size() && n >= 0 && n < 10000) return sp::AutotileCell(static_cast<usize>(n));
+                if (consumed == suffix.size() && n >= 0 && n < kTextAutotileLimit) return sp::AutotileCell(static_cast<usize>(n));
             } catch (...) {}
         }
     } else if (j.is_object() && j.contains("autotile")) {
@@ -532,9 +536,13 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  rows.push_back(row);
              }
              Json legend = Json::object();
-             for (const auto& [cell, sym] : symbol_of) legend[std::string(1, sym)] = CellJson(cell);
+             std::optional<i32> unsupported_tile;
+             for (const auto& [cell, sym] : symbol_of) {
+                 legend[std::string(1, sym)] = CellJson(cell);
+                 if (cell > kMaxPaintTile && !unsupported_tile) unsupported_tile = cell;
+             }
              legend["."] = -1;
-             Json out = {{"layer", m.layers[layer].name}, {"width", cols}, {"height", row_count}, {"rows", rows}, {"legend", legend}, {"stampable", !overflow}, {"origin", "the bottom-left cell is x 0, y 0; the first row is the top row"}};
+             Json out = {{"layer", m.layers[layer].name}, {"width", cols}, {"height", row_count}, {"rows", rows}, {"legend", legend}, {"stampable", !overflow && !unsupported_tile}, {"origin", "the bottom-left cell is x 0, y 0; the first row is the top row"}};
              if (args.contains("region")) {
                  out["region"] = region.ToJson();
                  out["origin"] = "the bottom-left cell is x " + std::to_string(x0) + ", y " + std::to_string(y0) +
@@ -543,6 +551,11 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (overflow)
                  out["note"] = "More distinct cells than symbols: '" + std::string(1, overflow_marker) +
                                "' is an unbound placeholder. Use a smaller region or supply more legend symbols before stamping.";
+             if (unsupported_tile) {
+                 const std::string note = "Tile ID " + std::to_string(*unsupported_tile) +
+                                          " exceeds the paint limit of " + std::to_string(kMaxPaintTile) + ".";
+                 out["note"] = overflow ? out["note"].get<std::string>() + " " + note : note;
+             }
              if (OptBool(args, "solid", false)) {
                  const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
                  if (!tileset) throw ToolError("\"solid\" needs the map's tileset to be in the project");

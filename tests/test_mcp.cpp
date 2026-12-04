@@ -2365,6 +2365,44 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
                      counts.value("autotile:9999", 0) == 1 && counts.value("autotile:2147483646", 0) == 1);
     }
 
+    // The generated legend must work verbatim across the text/object cutoff
+    // and at the largest representable autotile index.
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", clipped}, {"ops",
+                 {{{"set", {1, 1}}, {"cell", {{"autotile", 10000}}}}}}}).is_error);
+    const char* roundtrip_target = "Levels/BoundaryStamp.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", roundtrip_target}, {"tileset", "Tilesets/Ground.atileset"},
+                 {"width", 3}, {"height", 2}}).is_error);
+    const auto source_ascii = h.Call("tilemap_ascii", {{"asset", clipped}});
+    AETHER_CHECK(!source_ascii.is_error && source_ascii.value["stampable"] == true);
+    if (!source_ascii.is_error) {
+        const auto& legend = source_ascii.value["legend"];
+        AETHER_CHECK((legend.value("~", Json()) == Json{{"autotile", 10000}}));
+        AETHER_CHECK(legend.value("=", Json()) == "autotile:9999");
+        AETHER_CHECK((legend.value("+", Json()) == Json{{"autotile", max_rule}}));
+        const auto pasted = h.Call("tilemap_paint", {{"asset", roundtrip_target}, {"ops",
+                                   {{{"ascii", source_ascii.value["rows"]}, {"legend", legend}}}}});
+        AETHER_CHECK(!pasted.is_error && pasted.value["cells_changed"] == 6);
+        const auto copy_ascii = h.Call("tilemap_ascii", {{"asset", roundtrip_target}});
+        AETHER_CHECK(!copy_ascii.is_error && copy_ascii.value["rows"] == source_ascii.value["rows"] &&
+                     copy_ascii.value["legend"] == legend);
+    }
+
+    // A legacy map can store a raw positive tile ID beyond the paint limit.
+    const auto legacy_file = paths.content / roundtrip_target;
+    sprite2d::TilemapData legacy_map;
+    const bool loaded = sprite2d::LoadTilemap(legacy_file, legacy_map);
+    AETHER_CHECK(loaded);
+    if (loaded) {
+        legacy_map.Set(0, 2, 1, 1000001);
+        AETHER_CHECK(sprite2d::SaveTilemap(legacy_file, legacy_map));
+        const auto legacy_ascii = h.Call("tilemap_ascii", {{"asset", roundtrip_target}});
+        AETHER_CHECK(!legacy_ascii.is_error && legacy_ascii.value["stampable"] == false &&
+                     legacy_ascii.value.value("note", "").find("1000001") != std::string::npos);
+        const auto safe_region = h.Call("tilemap_ascii", {{"asset", roundtrip_target},
+                                      {"region", {{"x", 0}, {"y", 0}, {"width", 3}, {"height", 1}}}});
+        AETHER_CHECK(!safe_region.is_error && safe_region.value["stampable"] == true);
+    }
+
     // The text inspector must never hand a lossy copy to the ASCII stamper.
     const char* dense = "Levels/Distinct.atilemap";
     const char* target = "Levels/StampTarget.atilemap";
