@@ -12,6 +12,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 
 
 SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
@@ -314,9 +315,19 @@ def main(argv=None):
                 "arguments": command[len(launcher):]},
     }
     output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_name(output.name + ".tmp")
-    temporary.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    temporary.replace(output)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=output.parent,
+                prefix=f".{output.name}.", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+        if output.exists():
+            raise SystemExit(f"output already exists; use a clean evidence path: {output}")
+        temporary.replace(output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     print(output)
     return 0
 

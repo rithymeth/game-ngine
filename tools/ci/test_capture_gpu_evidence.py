@@ -374,6 +374,15 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                 else:
                     existing.unlink()
 
+    def test_preserves_unrelated_temporary_receipt_path(self):
+        player = self.player(self.receipt())
+        temporary = self.root / "evidence.json.tmp"
+        temporary.write_text("keep", encoding="utf-8")
+        result, output = self.run_capture(player, "--driver-version", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(output.is_file())
+        self.assertEqual(temporary.read_text(encoding="utf-8"), "keep")
+
     def test_refuses_evidence_and_profile_paths_inside_release(self):
         player = self.player(self.receipt())
         for argument, inside in (("--screenshot", self.release / "evidence.bmp"),
