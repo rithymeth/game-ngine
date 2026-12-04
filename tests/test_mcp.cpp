@@ -2425,6 +2425,28 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     }
     AETHER_CHECK(!unchanged.empty() && read_cave() == unchanged);
 
+    // The single-operation count includes empty and autotile values and
+    // still diagnoses other layers. Exact no-ops leave the source alone.
+    const auto replace_op = [](const Json& from, const Json& to) {
+        return Json{{"replace", {{"from", from}, {"to", to}}}};
+    };
+    const auto replace_props = [&](const Json& ops) {
+        return h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"layer", "Props"}, {"ops", ops}});
+    };
+    const auto check_replaced = [&](const auto& result, usize count, usize ops_run) {
+        AETHER_CHECK(!result.is_error);
+        if (!result.is_error) {
+            AETHER_CHECK(result.value["cells_changed"] == count && result.value["ops_run"] == ops_run);
+            AETHER_CHECK(result.value["warnings"] == bad["warnings"]);
+        }
+    };
+    check_replaced(replace_props(Json::array({replace_op(-1, -1)})), 0, 1);
+    check_replaced(replace_props(Json::array({replace_op(5, -1)})), 0, 1);
+    check_replaced(replace_props(Json::array({replace_op(-1, "autotile:0"), replace_op("autotile:0", -1)})), 0, 2);
+    AETHER_CHECK(read_cave() == unchanged);
+    check_replaced(replace_props(Json::array({replace_op(-1, "autotile:0")})), 50, 1);
+    check_replaced(replace_props(Json::array({replace_op("autotile:0", -1)})), 50, 1);
+
     const Json fix_ops = Json::array({Json{{"replace", Json{{"from", 99}, {"to", 5}}}}, Json{{"replace", Json{{"from", "autotile:3"}, {"to", -1}}}}});
     AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", fix_ops}}).is_error);
     AETHER_CHECK(h.Call("tilemap_info", {{"asset", "Levels/Cave.atilemap"}}).value["ok"] == true);

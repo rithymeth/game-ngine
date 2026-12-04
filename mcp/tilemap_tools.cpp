@@ -582,6 +582,9 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const bool point_edits = std::all_of(ops.begin(), ops.end(), [](const Json& op) {
                  return op.is_object() && op.size() == 2 && op.contains("set") && op.contains("cell");
              });
+             // Only a lone replacement can count writes without reconciling
+             // changes that later operations might undo.
+             const bool single_replace = ops.size() == 1 && ops.front().size() == 1 && ops.front().contains("replace");
              std::map<usize, i32> before_points;
              std::vector<i32> before_layer;
              const u32 old_w = m.width, old_h = m.height, old_layers = static_cast<u32>(m.layers.size());
@@ -590,7 +593,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              auto current = [&]() -> usize {
                  if (!have_layer) {
                      layer = LayerIndex(m, args);
-                     if (!has_resize && !point_edits && layer < old_layers) before_layer = m.layers[layer].cells;
+                     if (!has_resize && !point_edits && !single_replace && layer < old_layers) before_layer = m.layers[layer].cells;
                      have_layer = true;
                  }
                  return layer;
@@ -606,7 +609,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  }
                  return out;
              };
-             usize ops_run = 0;
+             usize ops_run = 0, changed = 0;
              for (const Json& op : ops) {
                  if (!op.is_object()) throw ToolError("Each operation must be an object");
                  const std::string where = "operation " + std::to_string(ops_run + 1);
@@ -639,7 +642,18 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  } else if (op.contains("replace")) {
                      if (!op["replace"].is_object() || !op["replace"].contains("from") || !op["replace"].contains("to")) throw ToolError(where + ": \"replace\" needs {from, to}");
                      const i32 from = ParseCell(op["replace"]["from"], "\"from\""), to = ParseCell(op["replace"]["to"], "\"to\"");
-                     for (i32& cell : m.layers[current()].cells) if (cell == from) cell = to;
+                     auto& cells = m.layers[current()].cells;
+                     if (from != to) {
+                         if (single_replace) {
+                             for (i32& cell : cells) {
+                                 if (cell != from) continue;
+                                 cell = to;
+                                 ++changed;
+                             }
+                         } else {
+                             std::replace(cells.begin(), cells.end(), from, to);
+                         }
+                     }
                  } else if (op.contains("ascii")) {
                      if (!op["ascii"].is_array() || op["ascii"].empty()) throw ToolError(where + ": \"ascii\" must be an array of text rows");
                      std::map<char, i32> legend = {{'.', sp::kEmpty}};
@@ -684,7 +698,6 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  }
                  ++ops_run;
              }
-             usize changed = 0;
              if (compare_all_layers) {
                  // Compare by coordinate: kept cells do not become edits
                  // just because their storage offsets changed.
@@ -697,7 +710,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                          }
                      }
                  }
-             } else if (have_layer) {
+             } else if (have_layer && !single_replace) {
                  const auto& cells = m.layers[layer].cells;
                  if (point_edits) {
                      for (const auto& [i, was] : before_points) changed += cells[i] != was;
