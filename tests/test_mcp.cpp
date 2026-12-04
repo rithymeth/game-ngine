@@ -717,6 +717,7 @@ AETHER_TEST(Mcp_ToolsCanReturnImages) {
 #include "terrain_tools.h"
 #include "vfx_tools.h"
 #include "aether/assets/image.h"
+#include "aether/sprite2d/tilemap.h"
 #include "aether/project/project.h"
 
 AETHER_TEST(Mcp_ContentFilesCannotTraverseSymlinks) {
@@ -2364,6 +2365,44 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
                      counts.value("autotile:9999", 0) == 1 && counts.value("autotile:2147483646", 0) == 1);
     }
 
+    // The generated legend must work verbatim across the text/object cutoff
+    // and at the largest representable autotile index.
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", clipped}, {"ops",
+                 {{{"set", {1, 1}}, {"cell", {{"autotile", 10000}}}}}}}).is_error);
+    const char* roundtrip_target = "Levels/BoundaryStamp.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", roundtrip_target}, {"tileset", "Tilesets/Ground.atileset"},
+                 {"width", 3}, {"height", 2}}).is_error);
+    const auto source_ascii = h.Call("tilemap_ascii", {{"asset", clipped}});
+    AETHER_CHECK(!source_ascii.is_error && source_ascii.value["stampable"] == true);
+    if (!source_ascii.is_error) {
+        const auto& legend = source_ascii.value["legend"];
+        AETHER_CHECK((legend.value("~", Json()) == Json{{"autotile", 10000}}));
+        AETHER_CHECK(legend.value("=", Json()) == "autotile:9999");
+        AETHER_CHECK((legend.value("+", Json()) == Json{{"autotile", max_rule}}));
+        const auto pasted = h.Call("tilemap_paint", {{"asset", roundtrip_target}, {"ops",
+                                   {{{"ascii", source_ascii.value["rows"]}, {"legend", legend}}}}});
+        AETHER_CHECK(!pasted.is_error && pasted.value["cells_changed"] == 6);
+        const auto copy_ascii = h.Call("tilemap_ascii", {{"asset", roundtrip_target}});
+        AETHER_CHECK(!copy_ascii.is_error && copy_ascii.value["rows"] == source_ascii.value["rows"] &&
+                     copy_ascii.value["legend"] == legend);
+    }
+
+    // A legacy map can store a raw positive tile ID beyond the paint limit.
+    const auto legacy_file = paths.content / roundtrip_target;
+    sprite2d::TilemapData legacy_map;
+    const bool loaded = sprite2d::LoadTilemap(legacy_file, legacy_map);
+    AETHER_CHECK(loaded);
+    if (loaded) {
+        legacy_map.Set(0, 2, 1, 1000001);
+        AETHER_CHECK(sprite2d::SaveTilemap(legacy_file, legacy_map));
+        const auto legacy_ascii = h.Call("tilemap_ascii", {{"asset", roundtrip_target}});
+        AETHER_CHECK(!legacy_ascii.is_error && legacy_ascii.value["stampable"] == false &&
+                     legacy_ascii.value.value("note", "").find("1000001") != std::string::npos);
+        const auto safe_region = h.Call("tilemap_ascii", {{"asset", roundtrip_target},
+                                      {"region", {{"x", 0}, {"y", 0}, {"width", 3}, {"height", 1}}}});
+        AETHER_CHECK(!safe_region.is_error && safe_region.value["stampable"] == true);
+    }
+
     // The text inspector must never hand a lossy copy to the ASCII stamper.
     const char* dense = "Levels/Distinct.atilemap";
     const char* target = "Levels/StampTarget.atilemap";
@@ -2536,6 +2575,50 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
         AETHER_CHECK(row[0] == 88 && row[1] == 175 && row[3] == 255);
         AETHER_CHECK(row[64] == 160 && row[65] == 102 && row[67] == 255);
         AETHER_CHECK(row[128] == 248 && row[129] == 15 && row[131] == 255);
+    }
+
+    // Pixels beyond the declared rows can still fit in the source image
+    // when the bottom margin would not fit. Do not draw those as real art.
+    const auto margin_texture = dir / "margin.tga";
+    {
+        std::ofstream out(margin_texture, std::ios::binary);
+        const u8 header[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 0, 38, 0, 32, 0x28};
+        out.write(reinterpret_cast<const char*>(header), sizeof(header));
+        for (u32 y = 0; y < 38; ++y) {
+            for (u32 x = 0; x < 40; ++x) {
+                const std::array<u8, 4> bgra = y >= 20 ? std::array<u8, 4>{240, 0, 240, 255}
+                    : x < 20 ? std::array<u8, 4>{120, 80, 40, 255} : std::array<u8, 4>{30, 185, 15, 255};
+                out.write(reinterpret_cast<const char*>(bgra.data()), bgra.size());
+            }
+        }
+        AETHER_CHECK(out.good());
+    }
+    AETHER_CHECK(!h.Call("asset_add_files", {{"sources", {margin_texture.string()}}, {"folder", "Textures"}}).is_error);
+    AETHER_CHECK(!h.Call("tileset_create", {{"path", "Tilesets/Margin"}, {"texture", "Textures/margin.tga"},
+                 {"tile_width", 16}, {"tile_height", 16}, {"margin", 4}, {"solid_tiles", {0}}}).is_error);
+    sprite2d::Tileset margin_tileset;
+    f32 uv[4]{};
+    AETHER_CHECK(sprite2d::LoadTileset(paths.content / "Tilesets/Margin.atileset", margin_tileset));
+    AETHER_CHECK(margin_tileset.TileCount() == 2 && margin_tileset.Uv(0, uv) &&
+                 margin_tileset.Uv(1, uv) && !margin_tileset.Uv(2, uv));
+    const char* margin_map = "Levels/Margin.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", margin_map}, {"tileset", "Tilesets/Margin.atileset"},
+                 {"width", 3}, {"height", 1}}).is_error);
+    const auto margin_paint = h.Call("tilemap_paint", {{"asset", margin_map}, {"ops",
+        {{{"set", {0, 0}}, {"cell", 0}}, {{"set", {1, 0}}, {"cell", 1}}, {{"set", {2, 0}}, {"cell", 2}}}}});
+    AETHER_CHECK(!margin_paint.is_error && margin_paint.value["warnings"].size() == 1);
+    const auto margin_png = dir / "margin.png";
+    AETHER_CHECK(!h.Call("tilemap_preview", {{"asset", margin_map}, {"show_solid", true}, {"scale", 1},
+                                            {"path", margin_png.string()}}).is_error);
+    assets::ImageData margin_img;
+    const bool margin_decoded = assets::DecodeImageFile(margin_png.string(), margin_img);
+    AETHER_CHECK(margin_decoded && margin_img.width == 48 && margin_img.height == 16);
+    if (margin_decoded && margin_img.width == 48 && margin_img.height == 16) {
+        const auto* row = margin_img.pixels.data() + (8 * 48 + 8) * 4;
+        const std::array<u8, 4> tinted{126, 48, 72, 255}, green{15, 185, 30, 255}, fallback{178, 195, 190, 255};
+        AETHER_CHECK(std::equal(tinted.begin(), tinted.end(), row));
+        AETHER_CHECK(std::equal(green.begin(), green.end(), row + 64));
+        AETHER_CHECK(std::equal(fallback.begin(), fallback.end(), row + 128));
     }
 
     // A region is a pixel-identical crop, including cells adjacent to
