@@ -205,6 +205,13 @@ def main(argv=None):
     output = args.output.resolve()
     user_dir = args.user_dir.resolve()
     release_manifest = args.release_manifest.resolve()
+    release_root = release_manifest.parent
+    for label, path in (("screenshot", screenshot), ("output", output), ("user directory", user_dir)):
+        try:
+            path.relative_to(release_root)
+        except ValueError:
+            continue
+        raise SystemExit(f"{label} must be outside the installed release: {path}")
     if not player.is_file():
         raise SystemExit(f"player does not exist: {player}")
     if not SHA_RE.fullmatch(args.engine_sha):

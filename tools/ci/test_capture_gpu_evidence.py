@@ -20,11 +20,13 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="aether-gpu-evidence-")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+        self.release = self.root / "install"
+        self.release.mkdir()
 
     def player(self, receipt, *, code=0, screenshot=True, pixels=None, layout=".", expected_paks=None):
         if pixels is None:
             pixels = bytes([0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 255, 255, 0, 0, 0, 255])
-        path = self.root / layout / "shipping_player.py"
+        path = self.release / layout / "shipping_player.py"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(textwrap.dedent(f"""\
             import json
@@ -71,12 +73,12 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
 
     def write_provenance(self, player, *, sha=SHA, configuration="Shipping", pack_names=("Game.apak",),
                          pack_dir="Paks"):
-        cook = self.root / "CookManifest.json"
+        cook = self.release / "CookManifest.json"
         cook.write_text(json.dumps({"$type": "CookManifest", "$version": 1,
                                     "configuration": configuration, "engine_version": "0.0.0"}),
                         encoding="utf-8")
 
-        paks = self.root / pack_dir
+        paks = self.release / pack_dir
         paks.mkdir(parents=True, exist_ok=True)
         packs = [paks / name for name in pack_names]
         for pak in packs:
@@ -84,15 +86,15 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
 
         def entry(path):
             data = path.read_bytes()
-            return {"path": path.relative_to(self.root).as_posix(), "bytes": len(data),
+            return {"path": path.relative_to(self.release).as_posix(), "bytes": len(data),
                     "sha256": hashlib.sha256(data).hexdigest()}
 
-        manifest = self.root / "GAME_MANIFEST.json"
+        manifest = self.release / "GAME_MANIFEST.json"
         manifest.write_text(json.dumps({"$type": "AetherGameRelease", "$version": 1,
                                         "build_id": "fixture-build", "git_rev": sha,
                                         "engine_version": "0.0.0",
                                         "toolchain": {"compiler": "MSVC", "compiler_version": "19.44"},
-                                        "paks": [pak.relative_to(self.root).as_posix() for pak in packs],
+                                        "paks": [pak.relative_to(self.release).as_posix() for pak in packs],
                                         "files": [entry(player), entry(cook), *map(entry, packs)]}),
                             encoding="utf-8")
         return manifest
@@ -128,7 +130,7 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
 
     def test_passes_exact_verified_packs_on_both_release_layouts(self):
         names = ("Patch.apak", "Game.apak")  # manifest order differs from launcher order
-        ordered = [str(self.root / "Paks" / name) for name in sorted(names)]
+        ordered = [str(self.release / "Paks" / name) for name in sorted(names)]
         for layout in (".", "bin"):
             with self.subTest(layout=layout):
                 player = self.player(self.receipt(driver_version_raw=1234), layout=layout, expected_paks=ordered)
@@ -141,7 +143,7 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
     def test_passes_exact_verified_packs_in_macos_bundle_layout(self):
         pack_dir = "AETHER-01.app/Contents/Resources/Paks"
         names = ("Patch.apak", "Game.apak")
-        ordered = [str(self.root / pack_dir / name) for name in sorted(names)]
+        ordered = [str(self.release / pack_dir / name) for name in sorted(names)]
         player = self.player(self.receipt(driver_version_raw=1234),
                              layout="AETHER-01.app/Contents/MacOS", expected_paks=ordered)
         result, output = self.run_capture(player, pack_names=names, pack_dir=pack_dir)
@@ -153,11 +155,11 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
     def test_rejects_inconsistent_directory_case_in_manifest(self):
         player = self.player(self.receipt(driver_version_raw=1234))
         manifest = self.write_provenance(player, pack_names=("Game.apak", "Patch.apak"))
-        second_directory = self.root / "paks"
+        second_directory = self.release / "paks"
         if second_directory.exists():
             self.skipTest("test host uses case-insensitive paths")
         second_directory.mkdir()
-        patch = self.root / "Paks" / "Patch.apak"
+        patch = self.release / "Paks" / "Patch.apak"
         (second_directory / patch.name).write_bytes(patch.read_bytes())
         data = json.loads(manifest.read_text(encoding="utf-8"))
         data["paks"][1] = "paks/Patch.apak"
@@ -184,7 +186,7 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
     def test_rejects_unlisted_pack_symlink_before_launch(self):
         player = self.player(self.receipt())
         self.write_provenance(player)
-        extra = self.root / "Paks" / "Override.apak"
+        extra = self.release / "Paks" / "Override.apak"
         try:
             extra.symlink_to("Game.apak")
         except (OSError, NotImplementedError):
@@ -196,8 +198,8 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
 
     def test_rejects_symlinked_ancestor_of_nested_paks_before_launch(self):
         player = self.player(self.receipt(), layout="AETHER-01.app/Contents/MacOS")
-        resources = self.root / "AETHER-01.app" / "Contents" / "Resources"
-        real_resources = self.root / "RealResources"
+        resources = self.release / "AETHER-01.app" / "Contents" / "Resources"
+        real_resources = self.release / "RealResources"
         real_resources.mkdir()
         try:
             resources.symlink_to(real_resources, target_is_directory=True)
@@ -259,7 +261,7 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
         player = self.player(self.receipt())
         result = subprocess.run([sys.executable, CAPTURE, player, "--engine-sha", "deadbeef",
                                  "--config", "Shipping", "--backend", "d3d12",
-                                 "--release-manifest", self.root / "GAME_MANIFEST.json"],
+                                 "--release-manifest", self.release / "GAME_MANIFEST.json"],
                                 cwd=self.root, capture_output=True, text=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("40-character", result.stdout + result.stderr)
@@ -284,7 +286,7 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
 
     def test_rejects_unlisted_pack_or_toolchain_mismatch_before_launch(self):
         player = self.player(self.receipt())
-        extra = self.root / "Paks" / "Override.apak"
+        extra = self.release / "Paks" / "Override.apak"
         extra.parent.mkdir(exist_ok=True)
         extra.write_bytes(b"unlisted")
         result, output = self.run_capture(player, "--driver-version", "1")
@@ -321,6 +323,19 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                     existing.rmdir()
                 else:
                     existing.unlink()
+
+    def test_refuses_evidence_and_profile_paths_inside_release(self):
+        player = self.player(self.receipt())
+        for argument, inside in (("--screenshot", self.release / "evidence.bmp"),
+                                 ("--output", self.release / "evidence.json"),
+                                 ("--user-dir", self.release / "profile")):
+            with self.subTest(argument=argument):
+                result, output = self.run_capture(
+                    player, "--driver-version", "1", argument, inside)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must be outside the installed release", result.stdout + result.stderr)
+                self.assertFalse(output.exists())
+                self.assertFalse(inside.exists())
 
 
 if __name__ == "__main__":
