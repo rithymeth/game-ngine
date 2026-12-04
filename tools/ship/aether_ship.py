@@ -1026,6 +1026,15 @@ def cmd_package(a) -> None:
     paks = sorted(os.path.join(a.cooked, n) for n in os.listdir(a.cooked) if n.endswith(".apak")) + list(a.extra_pak or [])
     if not paks:
         raise ShipError(f"no .apak in {a.cooked}")
+    # Inputs are flattened into one Paks directory. Reject case-only collisions
+    # too so the result is portable and satisfies the manifest's path rules.
+    pak_names = {}
+    for pak in paks:
+        name = os.path.basename(pak)
+        key = name.lower()
+        if key in pak_names:
+            raise ShipError(f"duplicate pak filename {name!r}: {pak_names[key]} and {pak}")
+        pak_names[key] = pak
     os.makedirs(a.out, exist_ok=True)
     out = os.path.abspath(a.out)
     mtime = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
