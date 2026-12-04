@@ -2334,6 +2334,36 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     const auto points_cells = h.Call("tilemap_ascii", {{"asset", clipped}, {"legend", {{"a", 3}, {"b", 2}, {"c", 4}}}});
     AETHER_CHECK(!points_cells.is_error && points_cells.value["rows"] == Json::array({"a.c", "b.."}));
 
+    // Every cell parser caller rejects malformed values without committing
+    // earlier edits. Missing but representable rules still only warn.
+    const Json valid_first = {{"set", {0, 0}}, {"cell", 5}};
+    const auto reject_cell_edit = [&](const Json& op) {
+        const auto result = h.Call("tilemap_paint", {{"asset", clipped},
+                                   {"ops", Json::array({valid_first, op})}});
+        AETHER_CHECK(result.is_error && read_points_file() == points_bytes);
+    };
+    constexpr u64 max_rule = 2147483646ULL;
+    for (const auto& cell : {Json("autotile:1.5"), Json("autotile:2junk"), Json("autotile:10000"),
+                             Json(std::numeric_limits<u64>::max()), Json(1000001), Json(-2),
+                             Json{{"autotile", -1}}, Json{{"autotile", max_rule + 1}},
+                             Json{{"autotile", std::numeric_limits<u64>::max()}}}) {
+        reject_cell_edit({{"set", {2, 0}}, {"cell", cell}});
+    }
+    reject_cell_edit({{"ascii", {"X"}}, {"legend", {{"X", "autotile:1.5"}}}});
+    reject_cell_edit({{"replace", {{"from", 2}, {"to", "autotile:1.5"}}}});
+    const auto accepted_cells = h.Call("tilemap_paint", {{"asset", clipped}, {"ops",
+        {{{"set", {0, 0}}, {"cell", u64{1000000}}}, {{"set", {1, 0}}, {"cell", "autotile:9999"}},
+         {{"set", {2, 0}}, {"cell", {{"autotile", max_rule}}}}}}});
+    AETHER_CHECK(!accepted_cells.is_error && accepted_cells.value["cells_changed"] == 3 &&
+                 accepted_cells.value["warnings"].size() == 3);
+    const auto accepted_info = h.Call("tilemap_info", {{"asset", clipped}});
+    AETHER_CHECK(!accepted_info.is_error);
+    if (!accepted_info.is_error) {
+        const auto& counts = accepted_info.value["layers"][0]["usage"];
+        AETHER_CHECK(counts.is_object() && counts.value("1000000", 0) == 1 &&
+                     counts.value("autotile:9999", 0) == 1 && counts.value("autotile:2147483646", 0) == 1);
+    }
+
     // The text inspector must never hand a lossy copy to the ASCII stamper.
     const char* dense = "Levels/Distinct.atilemap";
     const char* target = "Levels/StampTarget.atilemap";

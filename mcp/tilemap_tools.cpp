@@ -133,23 +133,29 @@ Json CellJson(i32 cell) {
 }
 
 i32 ParseCell(const Json& j, const std::string& what) {
-    if (j.is_number_integer()) {
-        const long long v = j.get<long long>();
-        if (v < -1 || v > 1000000) throw ToolError(what + " must be a tile number (0 or more), -1 for empty, or \"autotile:N\"");
-        return static_cast<i32>(v);
-    }
-    if (j.is_string()) {
+    if (j.is_number_unsigned()) {
+        if (j.get<u64>() <= 1000000) return j.get<i32>();
+    } else if (j.is_number_integer()) {
+        const i64 v = j.get<i64>();
+        if (v >= -1 && v <= 1000000) return static_cast<i32>(v);
+    } else if (j.is_string()) {
         const std::string s = j.get<std::string>();
         if (s == "empty" || s == ".") return sp::kEmpty;
         if (s.rfind("autotile:", 0) == 0) {
             try {
-                const int n = std::stoi(s.substr(9));
-                if (n >= 0 && n < 10000) return sp::AutotileCell(static_cast<usize>(n));
+                const std::string suffix = s.substr(9);
+                usize consumed = 0;
+                const int n = std::stoi(suffix, &consumed);
+                if (consumed == suffix.size() && n >= 0 && n < 10000) return sp::AutotileCell(static_cast<usize>(n));
             } catch (...) {}
         }
-    }
-    if (j.is_object() && j.contains("autotile") && j["autotile"].is_number_integer() && j["autotile"].get<long long>() >= 0) {
-        return sp::AutotileCell(static_cast<usize>(j["autotile"].get<long long>()));
+    } else if (j.is_object() && j.contains("autotile")) {
+        const auto& rule = j["autotile"];
+        // The encoded cell kAutotileBase - index must fit in a signed i32.
+        constexpr u64 max_index = static_cast<i64>(sp::kAutotileBase) - std::numeric_limits<i32>::min();
+        if (rule.is_number_integer() && (rule.is_number_unsigned() || rule.get<i64>() >= 0) &&
+            rule.get<u64>() <= max_index)
+            return sp::AutotileCell(static_cast<usize>(rule.get<u64>()));
     }
     throw ToolError(what + " must be a tile number (0 or more), -1 for empty, or \"autotile:N\"");
 }
