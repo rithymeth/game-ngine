@@ -375,6 +375,9 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (args.contains("remove_solid")) for (const i32 tile : tiles_of("remove_solid", false)) t.SetSolid(tile, false);
              if (args.contains("autotiles")) {
                  if (!args["autotiles"].is_array()) throw ToolError("\"autotiles\" must be an array of {name, tiles}");
+                 constexpr u64 max_tile_id = std::numeric_limits<i32>::max();
+                 // Legacy tilesets without grid dimensions still require an i32 tile ID.
+                 const u64 max_index = count > 0 ? std::min<u64>(count - 1, max_tile_id) : max_tile_id;
                  std::vector<sp::Autotile> next;
                  for (const Json& a : args["autotiles"]) {
                      if (!a.is_object() || !a.contains("tiles") || !a["tiles"].is_array() || a["tiles"].size() != 16) throw ToolError("Each autotile needs 16 \"tiles\" (one per neighbour mask)");
@@ -382,7 +385,14 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                      at.name = a.value("name", std::string());
                      for (usize i = 0; i < 16; ++i) {
                          const Json& v = a["tiles"][i];
-                         if (!v.is_number_integer() || v.get<long long>() < -1 || (count > 0 && v.get<long long>() >= static_cast<long long>(count))) throw ToolError("Autotile \"" + at.name + "\" tile " + std::to_string(i) + " must be -1 or a tile number from 0 to " + std::to_string(count ? count - 1 : 0));
+                         if (v.is_number_integer() && !v.is_number_unsigned() && v.get<i64>() == sp::kEmpty) {
+                             at.tiles[i] = sp::kEmpty;
+                             continue;
+                         }
+                         if (!v.is_number_integer() || (!v.is_number_unsigned() && v.get<i64>() < 0) ||
+                             v.get<u64>() > max_index)
+                             throw ToolError("Autotile \"" + at.name + "\" tile " + std::to_string(i) +
+                                             " must be -1 or a tile number from 0 to " + std::to_string(max_index));
                          at.tiles[i] = v.get<i32>();
                      }
                      next.push_back(at);
