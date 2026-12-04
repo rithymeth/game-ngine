@@ -2271,6 +2271,52 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(!h.Call("tileset_set", {{"asset", "Tilesets/Ground.atileset"}, {"autotiles", {{{"name", "Ground"}, {"tiles", sixteen}}}}}).is_error);
     AETHER_CHECK(h.Call("tileset_info", {{"asset", "Tilesets/Ground.atileset"}}).value["autotiles"][0]["tiles"] == sixteen);
 
+    const char* ground_tileset = "Tilesets/Ground.atileset";
+    const auto rule_edit = [&](const char* asset, const Json& tile) {
+        Json masks = sixteen;
+        masks[15] = tile;
+        return h.Call("tileset_set", {{"asset", asset}, {"add_solid", {2}},
+                                     {"autotiles", {{{"name", "Boundary"}, {"tiles", masks}}}}});
+    };
+    const auto file_bytes = [](const stdfs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto reject_mask = [&](const char* asset, const Json& tile) {
+        const auto before = file_bytes(paths.content / asset);
+        const auto result = rule_edit(asset, tile);
+        AETHER_CHECK(!before.empty() && result.is_error && file_bytes(paths.content / asset) == before);
+    };
+    reject_mask(ground_tileset, std::numeric_limits<u64>::max());
+    reject_mask(ground_tileset, 16);
+    reject_mask(ground_tileset, -2);
+    reject_mask(ground_tileset, 1.5);
+    AETHER_CHECK(!rule_edit(ground_tileset, -1).is_error);
+    const auto sentinel = h.Call("tileset_info", {{"asset", ground_tileset}});
+    AETHER_CHECK(!sentinel.is_error && sentinel.value["autotiles"][0]["tiles"][15] == -1);
+    AETHER_CHECK(!h.Call("tileset_set", {{"asset", ground_tileset}, {"solid_tiles", {1, 3}},
+                                       {"autotiles", {{{"name", "Ground"}, {"tiles", sixteen}}}}}).is_error);
+
+    // A legacy sheet can have unknown texture dimensions. Keep its existing
+    // representable IDs but never let the missing grid bound permit narrowing.
+    const char* legacy_tileset = "Tilesets/UnknownGrid.atileset";
+    AETHER_CHECK(!h.Call("tileset_create", {{"path", legacy_tileset}, {"texture", "Textures/tiles.tga"},
+                 {"tile_width", 16}, {"tile_height", 16}}).is_error);
+    sprite2d::Tileset unknown_grid;
+    const auto legacy_tileset_file = paths.content / legacy_tileset;
+    const bool loaded_grid = sprite2d::LoadTileset(legacy_tileset_file, unknown_grid);
+    AETHER_CHECK(loaded_grid);
+    if (loaded_grid) {
+        unknown_grid.texture_width = unknown_grid.texture_height = 0;
+        AETHER_CHECK(sprite2d::SaveTileset(legacy_tileset_file, unknown_grid));
+        reject_mask(legacy_tileset, std::numeric_limits<u64>::max());
+        reject_mask(legacy_tileset, static_cast<u64>(std::numeric_limits<i32>::max()) + 1);
+        AETHER_CHECK(!rule_edit(legacy_tileset, std::numeric_limits<i32>::max()).is_error);
+        const auto legacy_info = h.Call("tileset_info", {{"asset", legacy_tileset}});
+        AETHER_CHECK(!legacy_info.is_error && legacy_info.value["tile_count"] == 0 &&
+                     legacy_info.value["autotiles"][0]["tiles"][15] == std::numeric_limits<i32>::max());
+    }
+
     // --- the map, laid out as text
     AETHER_CHECK(h.Call("tilemap_create", {{"path", "Levels/Cave"}, {"tileset", "Tilesets/Ground.atileset"}, {"width", 0}, {"height", 4}}).is_error);
     AETHER_CHECK(h.Call("tilemap_create", {{"path", "Levels/Cave"}, {"tileset", "Textures/tiles.tga"}, {"width", 8}, {"height", 4}}).is_error);
