@@ -247,6 +247,19 @@ class CaptureGpuEvidenceTests(unittest.TestCase):
                 self.assertIn("driver version is missing", result.stdout + result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_rejects_invalid_adapter_identity_types(self):
+        cases = ((self.receipt(name="   "), "adapter identity"),
+                 (self.receipt(vendor_id="1"), "adapter identity"),
+                 (self.receipt(device_id=True), "adapter identity"),
+                 (self.receipt(submitted_frames=True), "submitted GPU frame"))
+        for receipt, message in cases:
+            with self.subTest(receipt=receipt):
+                result, output = self.run_capture(
+                    self.player(receipt), "--driver-version", "1")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stdout + result.stderr)
+                self.assertFalse(output.exists())
+
     def test_refuses_uncontrolled_or_incomplete_evidence(self):
         cases = [
             (self.receipt(kind="software"), 0, True, ["--driver-version", "1"], "requested hardware backend"),

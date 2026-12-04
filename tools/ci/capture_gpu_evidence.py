@@ -265,10 +265,16 @@ def main(argv=None):
         raise SystemExit(f"invalid hardware adapter receipt: {error}") from error
     if adapter.get("backend") != args.backend or adapter.get("kind") != "hardware":
         raise SystemExit(f"player did not report the requested hardware backend: {adapter}")
-    if not isinstance(adapter.get("submitted_frames"), int) or adapter["submitted_frames"] < 1:
+    submitted_frames = adapter.get("submitted_frames")
+    if (isinstance(submitted_frames, bool) or not isinstance(submitted_frames, int) or
+            submitted_frames < 1):
         raise SystemExit("hardware receipt did not report a submitted GPU frame")
-    if not adapter.get("name") or not adapter.get("vendor_id") or not adapter.get("device_id"):
-        raise SystemExit("hardware receipt is missing adapter identity")
+    name = adapter.get("name")
+    identifiers = (adapter.get("vendor_id"), adapter.get("device_id"))
+    if (not isinstance(name, str) or not name.strip() or
+            any(isinstance(value, bool) or not isinstance(value, int) or
+                value < 1 or value > 0xffffffff for value in identifiers)):
+        raise SystemExit("hardware receipt has invalid adapter identity")
     driver = None
     driver_source = None
     for field in ("driver_version", "driver_version_raw"):
