@@ -578,6 +578,11 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  before_resize.reserve(m.layers.size());
                  for (const sp::TileLayer& l : m.layers) before_resize.push_back(l.cells);
              }
+             // At most one coordinate per operation; keep only first-touch values.
+             const bool point_edits = std::all_of(ops.begin(), ops.end(), [](const Json& op) {
+                 return op.is_object() && op.size() == 2 && op.contains("set") && op.contains("cell");
+             });
+             std::map<usize, i32> before_points;
              std::vector<i32> before_layer;
              const u32 old_w = m.width, old_h = m.height, old_layers = static_cast<u32>(m.layers.size());
              usize layer = 0;
@@ -585,7 +590,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              auto current = [&]() -> usize {
                  if (!have_layer) {
                      layer = LayerIndex(m, args);
-                     if (!has_resize && layer < old_layers) before_layer = m.layers[layer].cells;
+                     if (!has_resize && !point_edits && layer < old_layers) before_layer = m.layers[layer].cells;
                      have_layer = true;
                  }
                  return layer;
@@ -608,7 +613,11 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  if (op.contains("set")) {
                      const std::vector<i32> c = coords(op["set"], 2, "\"set\"");
                      if (!op.contains("cell")) throw ToolError(where + ": \"set\" needs \"cell\"");
-                     if (!m.Set(current(), c[0], c[1], ParseCell(op["cell"], "\"cell\""))) throw ToolError(where + ": (" + std::to_string(c[0]) + ", " + std::to_string(c[1]) + ") is outside the " + std::to_string(m.width) + " x " + std::to_string(m.height) + " map");
+                     const i32 cell = ParseCell(op["cell"], "\"cell\"");
+                     const usize active_layer = current();
+                     const i32 was = point_edits ? m.Get(active_layer, c[0], c[1]) : sp::kEmpty;
+                     if (!m.Set(active_layer, c[0], c[1], cell)) throw ToolError(where + ": (" + std::to_string(c[0]) + ", " + std::to_string(c[1]) + ") is outside the " + std::to_string(m.width) + " x " + std::to_string(m.height) + " map");
+                     if (point_edits) before_points.try_emplace(static_cast<usize>(c[1]) * m.width + c[0], was);
                  } else if (op.contains("fill")) {
                      const std::vector<i32> c = coords(op["fill"], 4, "\"fill\"");
                      if (!op.contains("cell")) throw ToolError(where + ": \"fill\" needs \"cell\"");
@@ -690,7 +699,9 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  }
              } else if (have_layer) {
                  const auto& cells = m.layers[layer].cells;
-                 if (layer < old_layers) {
+                 if (point_edits) {
+                     for (const auto& [i, was] : before_points) changed += cells[i] != was;
+                 } else if (layer < old_layers) {
                      for (usize i = 0; i < cells.size(); ++i)
                          changed += cells[i] != before_layer[i];
                  } else {

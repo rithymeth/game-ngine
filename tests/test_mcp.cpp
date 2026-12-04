@@ -2315,6 +2315,23 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     const auto clipped_cells = h.Call("tilemap_ascii", {{"asset", clipped}, {"legend", {{"a", 3}, {"b", 2}}}});
     AETHER_CHECK(!clipped_cells.is_error && clipped_cells.value["rows"] == Json::array({"a..", "b.."}));
 
+    // Point-only edits count final differences against the first value.
+    const auto points = h.Call("tilemap_paint", {{"asset", clipped}, {"ops",
+        {{{"set", {0, 0}}, {"cell", 5}}, {{"set", {2, 1}}, {"cell", 7}},
+         {{"set", {2, 1}}, {"cell", 4}}, {{"set", {0, 0}}, {"cell", 2}}}}});
+    AETHER_CHECK(!points.is_error && points.value["cells_changed"] == 1);
+    const auto read_points_file = [&] {
+        std::ifstream file(paths.content / clipped, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto points_bytes = read_points_file();
+    AETHER_CHECK(!points_bytes.empty());
+    const auto points_rollback = h.Call("tilemap_paint", {{"asset", clipped}, {"ops",
+        {{{"set", {0, 0}}, {"cell", 5}}, {{"set", {3, 1}}, {"cell", 6}}}}});
+    AETHER_CHECK(points_rollback.is_error && read_points_file() == points_bytes);
+    const auto points_cells = h.Call("tilemap_ascii", {{"asset", clipped}, {"legend", {{"a", 3}, {"b", 2}, {"c", 4}}}});
+    AETHER_CHECK(!points_cells.is_error && points_cells.value["rows"] == Json::array({"a.c", "b.."}));
+
     // The text inspector must never hand a lossy copy to the ASCII stamper.
     const char* dense = "Levels/Distinct.atilemap";
     const char* target = "Levels/StampTarget.atilemap";
