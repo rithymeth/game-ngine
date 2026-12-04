@@ -582,9 +582,10 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const bool point_edits = std::all_of(ops.begin(), ops.end(), [](const Json& op) {
                  return op.is_object() && op.size() == 2 && op.contains("set") && op.contains("cell");
              });
-             // Only a lone replacement can count writes without reconciling
+             // A lone replace or clear can count writes without reconciling
              // changes that later operations might undo.
-             const bool single_replace = ops.size() == 1 && ops.front().size() == 1 && ops.front().contains("replace");
+             const bool single_bulk_edit = ops.size() == 1 && ops.front().size() == 1 &&
+                                           (ops.front().contains("replace") || ops.front().contains("clear"));
              std::map<usize, i32> before_points;
              std::vector<i32> before_layer;
              const u32 old_w = m.width, old_h = m.height, old_layers = static_cast<u32>(m.layers.size());
@@ -593,7 +594,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              auto current = [&]() -> usize {
                  if (!have_layer) {
                      layer = LayerIndex(m, args);
-                     if (!has_resize && !point_edits && !single_replace && layer < old_layers) before_layer = m.layers[layer].cells;
+                     if (!has_resize && !point_edits && !single_bulk_edit && layer < old_layers) before_layer = m.layers[layer].cells;
                      have_layer = true;
                  }
                  return layer;
@@ -644,7 +645,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                      const i32 from = ParseCell(op["replace"]["from"], "\"from\""), to = ParseCell(op["replace"]["to"], "\"to\"");
                      auto& cells = m.layers[current()].cells;
                      if (from != to) {
-                         if (single_replace) {
+                         if (single_bulk_edit) {
                              for (i32& cell : cells) {
                                  if (cell != from) continue;
                                  cell = to;
@@ -679,7 +680,16 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                          }
                      }
                  } else if (op.contains("clear")) {
-                     for (i32& cell : m.layers[current()].cells) cell = sp::kEmpty;
+                     auto& cells = m.layers[current()].cells;
+                     if (single_bulk_edit) {
+                         for (i32& cell : cells) {
+                             if (cell == sp::kEmpty) continue;
+                             cell = sp::kEmpty;
+                             ++changed;
+                         }
+                     } else {
+                         std::fill(cells.begin(), cells.end(), sp::kEmpty);
+                     }
                  } else if (op.contains("resize")) {
                      const auto& size = op["resize"];
                      if (!size.is_array() || size.size() != 2)
@@ -710,7 +720,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                          }
                      }
                  }
-             } else if (have_layer && !single_replace) {
+             } else if (have_layer && !single_bulk_edit) {
                  const auto& cells = m.layers[layer].cells;
                  if (point_edits) {
                      for (const auto& [i, was] : before_points) changed += cells[i] != was;

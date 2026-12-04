@@ -2430,22 +2430,32 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     const auto replace_op = [](const Json& from, const Json& to) {
         return Json{{"replace", {{"from", from}, {"to", to}}}};
     };
-    const auto replace_props = [&](const Json& ops) {
+    const auto edit_props = [&](const Json& ops) {
         return h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"layer", "Props"}, {"ops", ops}});
     };
-    const auto check_replaced = [&](const auto& result, usize count, usize ops_run) {
+    const auto check_bulk_edit = [&](const auto& result, usize count, usize ops_run) {
         AETHER_CHECK(!result.is_error);
         if (!result.is_error) {
             AETHER_CHECK(result.value["cells_changed"] == count && result.value["ops_run"] == ops_run);
             AETHER_CHECK(result.value["warnings"] == bad["warnings"]);
         }
     };
-    check_replaced(replace_props(Json::array({replace_op(-1, -1)})), 0, 1);
-    check_replaced(replace_props(Json::array({replace_op(5, -1)})), 0, 1);
-    check_replaced(replace_props(Json::array({replace_op(-1, "autotile:0"), replace_op("autotile:0", -1)})), 0, 2);
+    check_bulk_edit(edit_props(Json::array({replace_op(-1, -1)})), 0, 1);
+    check_bulk_edit(edit_props(Json::array({replace_op(5, -1)})), 0, 1);
+    check_bulk_edit(edit_props(Json::array({replace_op(-1, "autotile:0"), replace_op("autotile:0", -1)})), 0, 2);
     AETHER_CHECK(read_cave() == unchanged);
-    check_replaced(replace_props(Json::array({replace_op(-1, "autotile:0")})), 50, 1);
-    check_replaced(replace_props(Json::array({replace_op("autotile:0", -1)})), 50, 1);
+    check_bulk_edit(edit_props(Json::array({replace_op(-1, "autotile:0")})), 50, 1);
+    check_bulk_edit(edit_props(Json::array({replace_op("autotile:0", -1)})), 50, 1);
+    const Json clear = {{"clear", true}};
+    const std::string empty_props = read_cave();
+    check_bulk_edit(edit_props(Json::array({clear})), 0, 1);
+    check_bulk_edit(edit_props(Json::array({{{"set", {0, 0}}, {"cell", 1}}, clear})), 0, 2);
+    AETHER_CHECK(read_cave() == empty_props);
+    check_bulk_edit(edit_props(Json::array({{{"set", {0, 0}}, {"cell", 1}},
+                                           {{"set", {9, 4}}, {"cell", "autotile:0"}}})), 2, 2);
+    check_bulk_edit(edit_props(Json::array({clear})), 2, 1);
+    AETHER_CHECK(read_cave() == empty_props);
+
 
     const Json fix_ops = Json::array({Json{{"replace", Json{{"from", 99}, {"to", 5}}}}, Json{{"replace", Json{{"from", "autotile:3"}, {"to", -1}}}}});
     AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", fix_ops}}).is_error);
