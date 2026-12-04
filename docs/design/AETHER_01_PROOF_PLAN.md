@@ -56,6 +56,15 @@ their state at that earlier checkpoint.
 
 ## Verify the adapter used by a Shipping package
 
+For the Windows CI candidate, download the `aether01-windows-x64-ship`
+artifact promptly (two-day retention). Use the strict v1
+`AETHER-01-windows-x64-ship.zip` and its accompanying `SHA256SUMS.txt` from
+`ship-dist/v1` (the extracted artifact may start at `v1`). Do not use the
+similarly named `AETHER-01-windows-x64.zip`: it is the Development proof
+package and lacks the release and cook manifest pair. Confirm
+`GAME_MANIFEST.json`'s `git_rev` matches the exact commit under test. A PR
+workflow may have checked out a different merge commit.
+
 Install the archive into a fresh directory with
 `aether_ship.py install --archive <archive> --sums SHA256SUMS.txt --dest <dir>`.
 Run `aether_ship.py verify --install <dir>` before and after the capture. Also
@@ -100,6 +109,15 @@ that the reported WARP software adapter submits frames. Repeat with
 submissions, and exit code 4. Confirm that the capture wrapper also refuses
 this environment and writes no receipt. A window or swap-chain failure can
 also exit 4, so exit status alone does not prove rejection.
+
+If [Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)
+is already available, a disposable `.wsb` session with
+`<vGPU>Disable</vGPU>` can provide the software-only guest without changing
+the host's graphics adapters. Disable guest networking, map only the
+verified installation read-only, and keep the two profiles separate. Preserve
+the adapter JSON and exit codes before closing the guest. If the unguarded run
+does not submit frames, the WARP control remains unverified. Run physical GPU
+validation on the host, not in the guest.
 
 The wrapper requires the installed release and cook manifests. It checks the
 release `git_rev`, the player's size and SHA256 entry, the cook manifest's
