@@ -54,6 +54,84 @@ their state at that earlier checkpoint.
 | Cook/package/standalone run | Cooker, .apak, package workflow and player executable | Existing path; clean-checkout and machine-independent launch still require end-to-end proof. |
 | Third-person camera collision | Game-owned box-segment query in AETHER-01 | Camera distance shortens at the current level's unrotated box colliders. Other shapes and rotations remain unsupported; this is not a general engine camera-collision guarantee. |
 
+## Verify the adapter used by a Shipping package
+
+For the Windows CI candidate, download the `aether01-windows-x64-ship`
+artifact promptly (two-day retention). Use the strict v1
+`AETHER-01-windows-x64-ship.zip` and its accompanying `SHA256SUMS.txt` from
+`ship-dist/v1` (the extracted artifact may start at `v1`). Do not use the
+similarly named `AETHER-01-windows-x64.zip`: it is the Development proof
+package and lacks the release and cook manifest pair. Confirm
+`GAME_MANIFEST.json`'s `git_rev` matches the exact commit under test. A PR
+workflow may have checked out a different merge commit.
+
+Install the archive into a fresh directory with
+`aether_ship.py install --archive <archive> --sums SHA256SUMS.txt --dest <dir>`.
+Run `aether_ship.py verify --install <dir>` before and after the capture. Also
+keep the user profile, screenshot and receipt outside the install. The capture
+wrapper independently requires the regular `.apak` files directly under the
+single `Paks` directory declared by the release manifest (top-level on Windows
+and Linux, or inside the app bundle on macOS) to exactly match its `paks`
+entries, then verifies each pack's size and hash before launching the player.
+
+Set the compiler/version in `--config` from the actual build log and check it
+against `toolchain.compiler` and `toolchain.compiler_version` in the release
+manifest when available. Keep the selected CMake build configuration in the
+log: multi-configuration generators can leave the manifest's `build_type`
+empty. The wrapper requires complete toolchain metadata and verifies the exact
+`<compiler> <version>` label before launching the player.
+
+On a machine with a supported graphics backend, run the **installed** package
+from outside the checkout. For example, on Windows:
+
+```powershell
+python tools/ci/capture_gpu_evidence.py "$gameDir/AETHER-01.exe" `
+  --engine-sha <40-character-commit> --config "Shipping; MSVC <version>" `
+  --release-manifest "$gameDir/GAME_MANIFEST.json" `
+  --backend d3d12 --driver-version <installed-driver-version> `
+  --screenshot scene.bmp --user-dir gpu-profile --output gpu-evidence.json
+python tools/verify_aether01_capture.py scene.bmp
+```
+
+Use `--backend vulkan` for a Vulkan-enabled player. The `GPU adapter:` JSON line
+reports the actual backend, adapter classification, any available identity,
+and the number of GPU frames submitted. It is available in Shipping even
+though informational logging is suppressed. The gate refuses headless
+requests, software/virtual/remote/unknown adapters where identified,
+unavailable rendering, and runs with no GPU submissions. A normal
+`--headless --report` run reports no adapter and zero GPU frames.
+
+For the D3D12 software rejection control, use a disposable Windows desktop
+with working WARP and no eligible hardware adapter. First launch the same
+installed player with `--backend d3d12 --report --frames 30` and confirm
+that the reported WARP software adapter submits frames. Repeat with
+`--require-hardware-gpu` and require the same adapter identity, zero
+submissions, and exit code 4. Confirm that the capture wrapper also refuses
+this environment and writes no receipt. A window or swap-chain failure can
+also exit 4, so exit status alone does not prove rejection.
+
+If [Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)
+is already available, a disposable `.wsb` session with
+`<vGPU>Disable</vGPU>` can provide the software-only guest without changing
+the host's graphics adapters. Disable guest networking, map only the
+verified installation read-only, and keep the two profiles separate. Preserve
+the adapter JSON and exit codes before closing the guest. If the unguarded run
+does not submit frames, the WARP control remains unverified. Run physical GPU
+validation on the host, not in the guest.
+
+The wrapper requires the installed release and cook manifests. It checks the
+release `git_rev`, the player's size and SHA256 entry, the cook manifest's
+Shipping configuration, and matching engine versions before launch, then
+records both manifest hashes in the receipt. Record the driver and device on
+the test machine. A submission count alone
+does not prove correct pixels or completion of a playable route; validate
+the screenshot and independently replay the mission to the ending.
+`capture_gpu_evidence.py` refuses non-hardware, wrong-backend, zero-submission,
+missing-driver, missing-capture and ambiguous-SHA results. On success its JSON
+ties the adapter receipt to the exact engine SHA/configuration and SHA256 hashes
+of both the installed executable and capture. The wrapper's tests use fixture
+players only; they are not physical-GPU evidence.
+
 ## Baseline verification recorded 2026-10-07
 
 On the Windows development workstation (MSVC 17.14.37, CMake 3.31.0, NVIDIA
