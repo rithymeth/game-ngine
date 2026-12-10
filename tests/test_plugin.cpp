@@ -210,8 +210,9 @@ AETHER_TEST(Plugin_DiscoveryAndContentMountsRejectSymlinks) {
         CHECK(manager.ContentMounts().empty());
     }
 
-    // Windows may disable symlink creation on local machines. CI's Linux and
-    // macOS runners exercise these assertions when the OS permits the links.
+    // Windows may disable symlink creation on local machines. The Linux and
+    // macOS lanes that exercised these assertions are disabled since #954, so
+    // they are skipped unless the OS permits the links.
     (void)plugin_link_created;
     (void)descriptor_link_created;
     (void)content_link_created;

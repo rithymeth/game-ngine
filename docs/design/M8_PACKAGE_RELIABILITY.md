@@ -27,7 +27,9 @@ failure. If rollback cannot restore a file, retain the backups and report their
 location instead of deleting the last recoverable copy.
 
 Ordinary Windows accounts may lack symlink privileges. The symlink regression
-prints that limitation when applicable; Linux/macOS CI must exercise the case.
+prints that limitation when applicable; Linux/macOS CI must exercise the case,
+and since those lanes are disabled (#954) it is unexercised until they return
+or someone runs that test on a Linux or macOS machine by hand.
 The locked-executable rollback case runs on Windows only. The existing platform
 CI matrix, physics-on/off unit checks and AETHER-01 package/playthrough gates
 remain the release requirements.

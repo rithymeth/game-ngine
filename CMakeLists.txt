@@ -79,7 +79,7 @@ if(AETHER_BUILD_IOS_APP)
     enable_language(OBJCXX)
 endif()
 
-# Phase 37 step 6: -Werror for the engine and the gameplay kits, off by default (the four gameplay libraries build clean with GCC under it; CI will turn it on once Clang and MSVC are checked).
+# Phase 37 step 6: -Werror for the engine and the gameplay kits, off by default (the four gameplay libraries build clean with GCC under it; it waits on a Clang and MSVC pass, and the Clang lane is disabled since #954, so check that locally).
 option(AETHER_WARNINGS_AS_ERRORS "Treat warnings as errors in the engine and the gameplay kits" OFF)
 function(aether_warnings_as_errors target)
     if(AETHER_WARNINGS_AS_ERRORS)
