@@ -25,17 +25,17 @@ Bash) and needs Python 3; the platform is detected, or given with `--platform`:
 
 | Platform | Archive | Built by |
 | --- | --- | --- |
-| `linux-x64` | `aether-server-linux-x64.tar.gz` | GCC (CI `linux` job, smoke in a bare `ubuntu:24.04` container) |
+| `linux-x64` | `aether-server-linux-x64.tar.gz` | GCC (the `linux` CI job that also smoked it in a bare `ubuntu:24.04` container is disabled since #954; build and smoke it locally) |
 | `windows-x64` | `aether-server-windows-x64.zip` | MSVC (CI `windows` job; binaries from `build/tools/server/Release/`) |
-| `macos-arm64` | `aether-server-macos-arm64.tar.gz` | Apple clang (CI `macos` job) |
+| `macos-arm64` | `aether-server-macos-arm64.tar.gz` | Apple clang (the `macos` CI job is disabled since #954) |
 
 Archives are reproducible (sorted names, fixed owner, mtime from the last
 commit or `SOURCE_DATE_EPOCH`). `--config <file>` packages your own
 `server.json` instead of `tools/server/server.json`; `--no-strip` keeps
-symbols in the Linux/macOS binaries. Tagged releases publish all three
-archives (and their `SERVER_PACKAGE.json` as `aether-server-<platform>.json`),
-listed in the release `SHA256SUMS.txt` and covered by its build-provenance
-attestation. The archive holds one folder (`.exe` binaries on Windows):
+symbols in the Linux/macOS binaries. The tag-triggered Release job (disabled
+since #954) would publish all three archives (and their `SERVER_PACKAGE.json` as
+`aether-server-<platform>.json`), listed in the release `SHA256SUMS.txt` and
+covered by its build-provenance attestation. The archive holds one folder (`.exe` binaries on Windows):
 
     aether-server-linux-x64/
       bin/aether_server
@@ -184,14 +184,16 @@ It prints one line, `AETHER_NETCLIENT` followed by JSON with `joined`,
 `bytes_sent` and `bytes_received`. It exits 0 when it joined, received
 entities and (unless `--no-rpc`) its RPC was acknowledged, else 1.
 
-`tools/server_smoke.sh <dist> <work dir> [port]` is the clean-machine check CI
-runs on Linux (bare container), Windows (Git Bash) and macOS: it verifies the
-archive's checksum, unpacks it, starts the server with `--profile`, checks
-that `--discover` finds it with the right advert, runs two clients at once
-with join tokens from `--issue-token` (one joining by `--discover
+`tools/server_smoke.sh <dist> <work dir> [port]` is the clean-machine check: it
+verifies the archive's checksum, unpacks it, starts the server with `--profile`,
+checks that `--discover` finds it with the right advert, runs two clients at
+once with join tokens from `--issue-token` (one joining by `--discover
 --join-first`), a wrong-password client and a forged-token client, and checks
-the summaries and the profile capture. The `dedicated-server-profile*` CI
-artifacts hold the server log and capture.
+the summaries and the profile capture. The Windows CI job runs it natively; the
+Linux (bare container) and macOS runs are in the `dedicated-server` and `macos`
+jobs, which are disabled since #954, so run it locally there. The
+`dedicated-server-profile*` CI artifacts come from those runs while they are
+enabled.
 
 ## Security
 

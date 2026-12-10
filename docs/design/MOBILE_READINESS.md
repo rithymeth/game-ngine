@@ -1,10 +1,18 @@
 # Mobile readiness
 
-Current state of the mobile work in Phase 45. Android and iOS app shells now build in CI, but neither has been run on a device. The
+Current state of the mobile work in Phase 45. Android and iOS app shells build in the
+mobile CI lanes when those lanes are enabled, but neither has been run on a device. The
 device-farm step still needs a paid service and the user's decision.
 
-**Current state:** Android and iOS app bundles build in CI. Shared touch controls and a platform-neutral haptic request API are implemented;
-native mobile windowing, real-device input, and haptic backends remain open.
+**Current state:** Android and iOS app bundles build in the mobile CI lanes. Shared touch
+controls and a platform-neutral haptic request API are implemented; native mobile
+windowing, real-device input, and haptic backends remain open.
+
+**CI status (2026-12-10).** CI is Windows-only since #954: the `android`,
+`android-emulator`, `ios` and `ios-simulator` jobs are defined in
+`.github/workflows/ci.yml` but disabled (`if: false`). The job descriptions below
+therefore say what those lanes verified when enabled; they are not currently run
+per change.
 
 ## Status in the plans
 
@@ -51,7 +59,7 @@ native mobile windowing, real-device input, and haptic backends remain open.
 1. Touch and mouse input for the UI and gameplay (helps desktop too; testable here).
 2. The Android platform plugin: window and surface, an input bridge, lifecycle hooks. Needs the NDK.
 3. ASTC in the cooker, with a per-platform texture format. Testable here.
-4. Frame constants on Vulkan and a larger texture table. Vulkan is not built on the Windows dev machine, so CI is the check.
+4. Frame constants on Vulkan and a larger texture table. Vulkan is not built on the Windows dev machine, so a local Vulkan SDK or the Linux/macOS CI lanes (when enabled) are the check.
 5. Gradle, signing and CI, then a real device (and the device-farm decision).
 
 Steps 1 and 3 can be done and tested on a desktop; 2, 4 and 5 need the Android NDK or a device.
@@ -226,7 +234,8 @@ From reading `vulkan_backend.cpp`, a Vulkan version needs:
 4. *Pipelines.* When `frame_constants_size_bytes > 0`, `CreatePipeline` appends the set-2 layout to `pSetLayouts` (the layout currently lists
    exactly the two bindless sets, and only when `enable_bindless_textures` is set).
 5. *Report support.* `SupportsFrameConstants` returns true. The existing test `RHI_VulkanLeavesFrameConstantsUnsupportedForNow` becomes the
-   positive test. Vulkan is not built on the Windows dev machine, so this needs the Linux or macOS CI jobs, or a local Vulkan SDK, to verify.
+   positive test. Vulkan is not built on the Windows dev machine, so this needs a local Vulkan SDK (the Linux and macOS CI lanes that
+   would exercise it are disabled since #954).
 
 Limits to read from the device instead of constants: `kMaxBindlessTextures` (32 until November 2026, now 128; query `maxPerStageDescriptorSampledImages` and
 `maxDescriptorSetSampledImages`, which are small on some mobile GPUs: an adapter reporting fewer than 128 is skipped today), and the 128-byte push-constant block (`maxPushConstantsSize`; 128 is the
@@ -326,7 +335,8 @@ Not done: ASTC on the GPU (mobile Vulkan), and the Vulkan implementation of this
 Both are implemented in `vulkan_backend.cpp`: frame constants as descriptor set 2 (a uniform buffer per constant buffer, from a pool of 64), and
 `CreateCompressedTexture` for BC1, BC3 and BC7 (the device enables `textureCompressionBC` when the GPU has it; the image upload is one general
 function with per-level copy regions). A GPU without BC, such as a phone's, answers `SupportsCompressedTexture` false. They were written without a
-local Vulkan build (a syntax check against the Khronos headers passed); the Linux (lavapipe) and macOS (MoltenVK) CI jobs are the first real run.
+local Vulkan build (a syntax check against the Khronos headers passed); the Linux (lavapipe) and macOS (MoltenVK) CI jobs would be the first real run,
+but both are disabled since #954, so build them locally to exercise the code.
 For mobile Vulkan the missing piece is ASTC: a device-level ASTC feature check and an ASTC upload path would let ASTC-cooked textures stay
 compressed on a phone's GPU.
 

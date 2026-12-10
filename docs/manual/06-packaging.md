@@ -446,12 +446,12 @@ unchanged. Move that file aside before retrying.
 
 Install the system Vulkan loader (`libvulkan1` on Ubuntu) to run the player,
 including `--headless`. The manifest's `runtime_dependencies` lists the
-libraries the player needs. On a tagged release, the Release job adds the three
-files above to the release's `SHA256SUMS.txt` and provenance attestation. On
-every CI run, the `game-ship` job tests install, launch, patch, rollback and
-refused patches in a bare `ubuntu:24.04` container
-(`tools/ship/ship_smoke.sh`), then assembles the release files without
-publishing them.
+libraries the player needs. **CI status (2026-12-10):** the `game-ship` job that
+tests install, launch, patch, rollback and refused patches in a bare
+`ubuntu:24.04` container (`tools/ship/ship_smoke.sh`), and the tag-triggered
+Release job that publishes the package, symbols and attestation, are disabled
+(`if: false`) since #954. Run `ship_smoke.sh` locally for the same checks; the
+Windows job still builds and smokes the Windows package.
 
 ### Windows
 
@@ -489,10 +489,10 @@ The differences from Linux:
 The Windows CI job builds this package as `AETHER-01-windows-x64-ship.zip`
 (the existing `AETHER-01-windows-x64.zip` from `tools/package_aether01.ps1` is
 unchanged). It runs the same `ship_smoke.sh` install, launch, patch, rollback
-and refused-patch checks natively, and the Release job adds the package,
-symbols and manifest to `SHA256SUMS.txt` and the attestation. The Windows game
-package is not Authenticode-signed; that stays the separate, optional
-`windows-sign-release` job.
+and refused-patch checks natively. The tag-triggered Release job that would add
+the package, symbols and manifest to `SHA256SUMS.txt` and the attestation is
+disabled since #954. The Windows game package is not Authenticode-signed; that
+stays the separate, optional `windows-sign-release` job.
 
 ### macOS
 
@@ -543,11 +543,13 @@ The differences from Linux:
 - APFS is case-insensitive by default: manifests already refuse two paths that
   differ only by case, and nothing in the install relies on case.
 
-The macOS CI job builds `AETHER-01-macos-arm64.*`, runs the same
-`ship_smoke.sh` natively (with the Homebrew Vulkan driver environment unset),
-does the release assembly dry run and uploads `aether01-macos-arm64-ship`. On
-a tag the Release job adds the package, symbols and manifest to
-`SHA256SUMS.txt`, the attestation and the published assets.
+**CI status (2026-12-10):** the macOS CI job, which builds
+`AETHER-01-macos-arm64.*`, runs the same `ship_smoke.sh` natively (with the
+Homebrew Vulkan driver environment unset), does the release assembly dry run and
+uploads `aether01-macos-arm64-ship`, is disabled since #954. On a tag the Release
+job (also disabled since #954) would add the package, symbols and manifest to
+`SHA256SUMS.txt`, the attestation and the published assets. Until the lanes
+return, run these steps locally.
 
 Not covered yet: the app is not signed with a Developer ID or notarized (the
 repository has no Apple signing secrets). A downloaded copy carries the
