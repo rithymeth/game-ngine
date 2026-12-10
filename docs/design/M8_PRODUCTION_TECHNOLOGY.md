@@ -202,12 +202,14 @@ the compute fence, then records and submits the same workload again. It
 crosses the initial 256-set Vulkan descriptor-pool capacity and verifies that
 the expanded pool set resets safely after completed GPU work.
 
-The Linux GCC, Clang and Physics unit lanes now set `AETHER_REQUIRE_VULKAN=1`:
+The Linux GCC, Clang and Physics unit lanes set `AETHER_REQUIRE_VULKAN=1`:
 device creation failures and missing displays fail Vulkan tests instead of
 passing through their optional local skip paths. The sanitizer lane retains
 its deliberate no-driver behavior. The GCC validation run installs and enables
 `VK_LAYER_KHRONOS_validation` and fails on `Validation Error` or `VUID-`
-diagnostics as well as a nonzero test-runner status.
+diagnostics as well as a nonzero test-runner status. Those lanes are disabled
+since #954; the settings are still in the workflow, so a local configure that
+exports `AETHER_REQUIRE_VULKAN=1` reproduces them.
 It also requires the resize, compute descriptor-pool, recreation and textured-quad
 checks to report passes, rejecting a build that silently configured Vulkan out. The exact CI
 shell script was exercised locally: an unmatched filter fails instead of

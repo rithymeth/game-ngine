@@ -565,7 +565,9 @@ is built (no x86_64 or universal binary).
 ## Verifying an engine download
 
 Each GitHub release lists `SHA256SUMS.txt` and `RELEASE_MANIFEST.json` next to the zips. Every file also carries a
-signed build-provenance attestation, which shows it was built by this repository's CI from the tagged commit:
+signed build-provenance attestation, which shows it was built by this repository's CI from the tagged commit. The
+tag-triggered Release job that produces these assets is disabled since #954, so this applies to releases made while
+it runs (and to the older ones it produced):
 
 ```sh
 sha256sum -c SHA256SUMS.txt                                   # the zips match the published sums

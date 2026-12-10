@@ -4,9 +4,10 @@ Current state of the mobile work in Phase 45. Android and iOS app shells build i
 mobile CI lanes when those lanes are enabled, but neither has been run on a device. The
 device-farm step still needs a paid service and the user's decision.
 
-**Current state:** Android and iOS app bundles build in the mobile CI lanes. Shared touch
-controls and a platform-neutral haptic request API are implemented; native mobile
-windowing, real-device input, and haptic backends remain open.
+**Current state:** Android and iOS app bundles build in the mobile CI lanes
+while those lanes are enabled. Shared touch controls and a platform-neutral
+haptic request API are implemented; native mobile windowing, real-device input,
+and haptic backends remain open.
 
 **CI status (2026-12-10).** CI is Windows-only since #954: the `android`,
 `android-emulator`, `ios` and `ios-simulator` jobs are defined in
