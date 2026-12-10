@@ -60,7 +60,8 @@ option(AETHER_BUILD_IOS_APP "Build the iOS native runtime shell" OFF)
 # Keep AETHER_ASSERT active in Release and RelWithDebInfo. Both define NDEBUG, which turns the assertion
 # into a no-op, so a configuration that relies on assertions traps in one build and silently continues in
 # another -- exactly how a test passed here and died in CI with "Illegal instruction" and no test name.
-# CI runs one lane with this ON so that difference is exercised instead of discovered.
+# The Clang RelWithDebInfo lane sets this ON so that difference is exercised instead of discovered; that lane
+# is disabled with the other non-Windows lanes (#954), so configure with it locally to reproduce what CI saw.
 option(AETHER_ENABLE_ASSERTIONS "Keep AETHER_ASSERT active in Release and RelWithDebInfo" OFF)
 if(AETHER_ENABLE_ASSERTIONS)
     if(MSVC)
