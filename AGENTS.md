@@ -11,9 +11,9 @@ cmake --build build --config RelWithDebInfo
 ctest --test-dir build -j 4
 ```
 
-**CTest is the gate, not the test binary.** `ctest` runs 42 checks: the engine test suite, the governance gates (API
-stability, API freeze, API inventory, format tables, docs index, MCP tool names) and the module-graph cycle check. Run
-the whole thing before believing a change is fine.
+**CTest is the gate, not the test binary.** `ctest` runs 43 checks: the engine test suite, the governance gates (API
+stability, API freeze, API inventory, format tables, docs index, MCP tool names, the gate tables and their CI claims) and
+the module-graph cycle check. Run the whole thing before believing a change is fine.
 
 **Every test run owns its scratch state.** The runner points `TEMP`, `TMP` and `TMPDIR` at a private
 `aether-tests-<pid>` directory before the first test and removes it afterwards, so a file left behind by a failed run
@@ -21,11 +21,11 @@ can no longer fail the next one before its logic executes. If a run dies hard en
 are named on stderr. Clearing `E:/aether-test-temp` or `%TEMP%/aether_*` by hand is no longer part of any workflow.
 
 **A trap in CI that does not happen locally is a configuration difference.** `RelWithDebInfo` and `Release` define
-`NDEBUG`, which turns `AETHER_ASSERT` into a no-op; the sanitizer lane builds `Debug`, where it does not. Configure a
-second tree with `-DAETHER_ENABLE_ASSERTIONS=ON` to keep assertions active in a release-like build and reproduce what
-CI sees. One required CI lane (Clang, `RelWithDebInfo`) now sets it, so the difference is exercised instead of
-discovered — the release was blocked for several rounds by a trap that only existed in the configuration nobody built
-locally.
+`NDEBUG`, which turns `AETHER_ASSERT` into a no-op; a `Debug` build does not. Configure a second tree with
+`-DAETHER_ENABLE_ASSERTIONS=ON` to keep assertions active in a release-like build and reproduce what CI sees. The
+Clang `RelWithDebInfo` lane that did this was disabled with the other non-Windows lanes (#954; CI is Windows-only),
+so run that second tree yourself before trusting a release build — the release was blocked for several rounds by a
+trap that only existed in the configuration nobody built locally.
 
 **A crash names the test and the last check that ran.** The harness installs a crash reporter: a fatal signal on Linux
 and a structured exception on Windows both print `*** <kind> in test: <name>` and

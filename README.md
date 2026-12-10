@@ -46,13 +46,14 @@ records what the game implements, what is verified, and what is still missing, a
 
 ## Status
 
-The live record is [the upgrade plan], which is updated with each step and says what is
-done, what is blocked and why. This section deliberately summarises only what does not drift:
+The live record is [the roadmap](docs/ROADMAP.md) for direction and [the devlog](docs/devlog/) for what changed at each
+step; both say what is done, what is blocked and why. This section deliberately summarises only what does not drift:
 
-- **Checks**: `ctest` runs 42 of them -- the engine test suite (over 1400 tests), the governance gates (API stability,
-  API freeze, API inventory, format tables, the docs index, MCP tool names) and the module-graph cycle check.
-- **Platforms**: [the support policy](docs/design/PLATFORM_SUPPORT_POLICY.md) says what is a release target and what is
-  only validated in CI.
+- **Checks**: `ctest` runs 43 of them -- the engine test suite (over 1400 tests), the governance gates (API stability,
+  API freeze, API inventory, format tables, the docs index, MCP tool names, the gate tables and their CI claims) and the
+  module-graph cycle check.
+- **Platforms**: [the support policy](docs/design/PLATFORM_SUPPORT_POLICY.md) says what is a release target, what CI
+  validates, and which lanes are currently disabled.
 - **History**: the phase-by-phase chronicle below is kept as written. Where it disagrees with the plan, the plan is
   current -- it used to be the other way round, and this paragraph fell 18 phases behind.
 
@@ -66,7 +67,7 @@ Phases 8–9 and 11–13 done on the engine side (asset system; prefabs and sche
 > The phase sections below are the build log as it was written at each step. They describe what was
 > done at the time, not what is true now: markers like "(in progress)" and "still to come" were
 > accurate when the section was written and are left in place rather than quietly rewritten.
-> [The upgrade plan] is the current record.
+> [The roadmap](docs/ROADMAP.md) and [the devlog](docs/devlog/) are the current record.
 
 - **Memory** (`engine/include/aether/memory`): `LinearAllocator` (bump-pointer
   arena), `PoolAllocator` (fixed-size free-list), `FrameAllocator`

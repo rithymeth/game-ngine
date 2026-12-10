@@ -9,14 +9,17 @@
 - **Workload and release evidence:** [AETHER-01 Proof Plan](AETHER_01_PROOF_PLAN.md), [M8 Technology Plan](M8_PRODUCTION_TECHNOLOGY.md), and [master CI run 37872212846](https://github.com/rithymeth/game-ngine/actions/runs/37872212846).
 - **Status rule:** use the definitions in [Engine Foundation Plan](ENGINE_FOUNDATION_PLAN.md#capability-status-rules). A passing build alone does not prove an authoring or packaged-game workflow.
 
-The latest master CI run passed Linux GCC, Linux Clang, Linux Physics, Linux
+At the assessment point, the master CI run passed Linux GCC, Linux Clang, Linux Physics, Linux
 ASan/UBSan, Linux TSan, fuzz, Windows MSVC/D3D12, and macOS Apple Silicon
 MoltenVK jobs. Its Windows job also passed unit and functional checks, the
 AETHER-01 cook and launch, scene rendering checks, editor packaging, and
 source-independent proof-game packaging and launch. The separate Release job
 was skipped; clang-tidy was skipped as advisory. These checks did not validate
 a tagged package, and this evidence does not include a performance run on the
-GDD's minimum or recommended hardware.
+GDD's minimum or recommended hardware. Since #954 (2026-11-13) CI is
+Windows-only: the non-Windows jobs are defined but disabled, so that matrix is
+historical and `docs/design/production_gates.json` records the suspended gates
+as `n/a yet`.
 
 The follow-up change in PR #186 also passed the platform matrix. In addition,
 its Windows job built the optional Qt editor and passed the Qt editor
@@ -26,9 +29,10 @@ full AETHER-01 scene comparison or clean-workstation authoring run.
 
 The current configured build matrix is broader than the game's declared
 shipping target. **The only game target established here is Windows x64 with
-MSVC and D3D12.** Linux GCC/Clang and macOS MoltenVK are CI validation targets;
-this matrix does not certify those as AETHER-01 shipping platforms. The Qt
-editor spike that this assessment was written against has since been removed; the editor is the
+MSVC and D3D12.** Linux GCC/Clang and macOS MoltenVK are defined as CI
+validation targets, but their lanes are disabled by the Windows-only policy
+(#954), so this matrix certifies neither as an AETHER-01 shipping platform.
+The Qt editor spike that this assessment was written against has since been removed; the editor is the
 Dear ImGui one (`aether_editor_shell`). The minimum supported Windows version, Windows SDK/MSVC
 minimum, and GPU vendor coverage still need a signed-off product policy.
 
@@ -130,5 +134,5 @@ readiness), P2 (full-production gate), and P3 (deferred).
 3. **Close the vertical-slice content path (P1).** Prove skeletal animation, useful lighting/shadows, effects, input/accessibility states, and script/Blueprint diagnostics in one authored scene.
 4. **Measure on agreed PC profiles (P1).** The frame budgets and GPU classes are preliminary. Record repeatable CPU/GPU/memory captures on named minimum and recommended machines before claiming performance readiness.
 
-The production gate files remain unchanged. Their n/a yet values stay in
-place until those gates' own evidence is collected.
+The production gate file records the suspended Windows-only gates as `n/a yet`.
+Those values stay in place until each gate's own evidence is collected.

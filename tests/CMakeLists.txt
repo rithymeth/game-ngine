@@ -285,6 +285,10 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME production_gate_table COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gate.py)
     add_test(NAME m8_gate_table COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gate.py
         --table ${CMAKE_SOURCE_DIR}/docs/design/m8_gates.json)
+    # #954 disabled every non-Windows lane. The gate table must not drift back to pass for
+    # coverage the workflow no longer runs.
+    add_test(NAME gate_ci_claims
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/ci/test_gate_ci_claims.py)
     # M8.10: release manifest, install, patch, rollback and build-id checks of tools/ship/aether_ship.py.
     add_test(NAME ship_tool_tests COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/ship/test_aether_ship.py)
 endif()
