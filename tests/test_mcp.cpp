@@ -2568,6 +2568,19 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(read_cave() == empty_props);
     check_bulk_edit(edit_props(Json::array({{{"set", {0, 0}}, {"cell", 1}},
                                            {{"set", {9, 4}}, {"cell", "autotile:0"}}})), 2, 2);
+    // Only an explicit true may clear a populated layer. Reject a bad
+    // flag even after an earlier valid edit, before any bytes reach disk.
+    const std::string painted_props = read_cave();
+    AETHER_CHECK(painted_props != empty_props);
+    for (const Json& flag : {Json(false), Json(nullptr), Json("true"), Json(1)}) {
+        const Json invalid_clear = {{"clear", flag}};
+        const auto lone = edit_props(Json::array({invalid_clear}));
+        AETHER_CHECK(lone.is_error && lone.text.find("operation 1: \"clear\" must be true") != std::string::npos);
+        AETHER_CHECK(read_cave() == painted_props);
+        const auto batch = edit_props(Json::array({{{"set", {0, 0}}, {"cell", 5}}, invalid_clear}));
+        AETHER_CHECK(batch.is_error && batch.text.find("operation 2: \"clear\" must be true") != std::string::npos);
+        AETHER_CHECK(read_cave() == painted_props);
+    }
     check_bulk_edit(edit_props(Json::array({clear})), 2, 1);
     AETHER_CHECK(read_cave() == empty_props);
 

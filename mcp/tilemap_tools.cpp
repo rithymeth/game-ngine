@@ -709,6 +709,8 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                          }
                      }
                  } else if (op.contains("clear")) {
+                     if (!op["clear"].is_boolean() || !op["clear"].get<bool>())
+                         throw ToolError(where + ": \"clear\" must be true");
                      auto& cells = m.layers[current()].cells;
                      if (single_bulk_edit) {
                          for (i32& cell : cells) {
