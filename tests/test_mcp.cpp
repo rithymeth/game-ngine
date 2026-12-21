@@ -2854,6 +2854,19 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(shape["width"] == 300 && shape["height"] == 300 && shape["layers"].size() == 2);
     AETHER_CHECK(shape["layers"][1]["name"] == "Empty" && shape["layers"][1]["cells_used"] == 0);
 
+    // A single object must not silently run its first action and drop the second.
+    const Json earlier_set = {{"set", {0, 0}}, {"cell", 5}};
+    const Json conflicting = {{"set", {1, 0}}, {"cell", 6}, {"add_layer", "Mist"}};
+    const std::string before_conflict = read_cave();
+    const auto rejected = edit_props(Json::array({earlier_set, conflicting}));
+    AETHER_CHECK(rejected.is_error &&
+                 rejected.text.find("operation 2: multiple actions: \"set\" and \"add_layer\"") != std::string::npos);
+    AETHER_CHECK(!before_conflict.empty() && read_cave() == before_conflict);
+    const auto separate = edit_props(Json::array({{{"set", {0, 0}}, {"cell", 7}},
+                                                 {{"add_layer", "Mist"}}}));
+    AETHER_CHECK(!separate.is_error && separate.value["ops_run"] == 2 &&
+                 separate.value["cells_changed"] == 1 && separate.value["layers_added"] == 1);
+
     // --- kit_* tools know both types
     for (const char* type : {"tileset", "tilemap"}) {
         Json schema = h.Call("kit_schema", {{"type", type}}).value;

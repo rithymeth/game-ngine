@@ -596,6 +596,21 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              sp::TilemapData m = LoadTilemapAsset(p, r);
              if (!args["ops"].is_array() || args["ops"].empty() || args["ops"].size() > 500) throw ToolError("\"ops\" must be 1 to 500 operations");
              const auto& ops = args["ops"];
+             // Only action keys count; fields like "cell" and "legend" are
+             // parameters. Reject ambiguity before copying or editing layers.
+             constexpr std::array actions{"set", "fill", "line", "replace", "ascii", "clear", "resize", "add_layer"};
+             for (usize i = 0; i < ops.size(); ++i) {
+                 const Json& op = ops[i];
+                 if (!op.is_object() || op.size() < 2) continue;
+                 const char* first = nullptr;
+                 for (const char* action : actions) {
+                     if (!op.contains(action)) continue;
+                     if (first)
+                         throw ToolError("operation " + std::to_string(i + 1) + ": multiple actions: \"" + first +
+                                         "\" and \"" + action + "\"");
+                     first = action;
+                 }
+             }
              const bool has_resize = std::any_of(ops.begin(), ops.end(),
                                                  [](const Json& op) { return op.contains("resize"); });
              // A lone resize preserves retained cells, introduces only empty
