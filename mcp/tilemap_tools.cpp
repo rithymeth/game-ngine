@@ -789,6 +789,12 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              OpenProject& p = host->Require();
              const AssetRecord& r = RequireOfType(p, args, "asset", "Tilemap");
              const sp::TilemapData m = LoadTilemapAsset(p, r);
+             std::set<std::string> only;
+             for (const std::string& name : OptStrings(args, "layers")) {
+                 if (only.insert(name).second &&
+                     std::none_of(m.layers.begin(), m.layers.end(), [&](const sp::TileLayer& layer) { return layer.name == name; }))
+                     throw ToolError("No layer named \"" + name + "\"");
+             }
              const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
              const u32 tw = tileset ? tileset->tile_width : 16, th = tileset ? tileset->tile_height : 16;
              if (m.width == 0 || m.height == 0) throw ToolError("The map has no size");
@@ -806,9 +812,6 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (width == 0 || height == 0 || width > max_pixels / height)
                  throw ToolError("The picture would be " + std::to_string(width) + " x " + std::to_string(height) +
                                  " pixels: specify a smaller region" + (scale > 1 ? " or scale" : ""));
-             std::set<std::string> only;
-             if (args.contains("layers")) for (const std::string& n : OptStrings(args, "layers")) only.insert(n);
-
              assets::ImageData image;
              bool have_image = false;
              if (tileset) {

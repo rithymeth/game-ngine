@@ -2614,6 +2614,20 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     // A layer filter draws only that layer: the Ground cell is background.
     Json only_props = Json::parse(h.Rpc("tools/call", {{"name", "tilemap_preview"}, {"arguments", {{"asset", "Levels/Cave.atilemap"}, {"layers", {"Props"}}, {"scale", 1}}}})["result"]["content"][0]["text"].get<std::string>());
     AETHER_CHECK(only_props["layers_drawn"] == Json::array({"Props"}));
+    AETHER_CHECK(meta["layers_drawn"] == Json::array({"Ground", "Props", "Extra"}));
+    for (const Json& layers : {Json::array(), Json::array({"Extra", "Props", "Ground", "Props"})}) {
+        const auto preview = h.Call("tilemap_preview", {{"asset", "Levels/Cave.atilemap"}, {"layers", layers}, {"scale", 1}});
+        AETHER_CHECK(!preview.is_error && preview.value["layers_drawn"] == meta["layers_drawn"]);
+    }
+    // A misspelling must not silently return a blank or partial preview.
+    const stdfs::path rejected_picture = dir / "unknown_preview_layer.png";
+    for (const Json& layers : {Json::array({"Prop"}), Json::array({"Ground", "Prop"})}) {
+        stdfs::remove(rejected_picture);
+        const auto rejected = h.Call("tilemap_preview", {{"asset", "Levels/Cave.atilemap"}, {"layers", layers}, {"scale", 1},
+                                      {"path", rejected_picture.string()}, {"show_solid", true}});
+        AETHER_CHECK(rejected.is_error && rejected.text.find("No layer named \"Prop\"") != std::string::npos);
+        AETHER_CHECK(!stdfs::exists(rejected_picture));
+    }
     AETHER_CHECK(h.Call("tilemap_preview", {{"asset", "Levels/Cave.atilemap"}, {"scale", 99}}).is_error);
 
     // A transparent upper tile keeps the layer below; partial opacity
