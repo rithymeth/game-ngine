@@ -170,10 +170,23 @@ usize LayerIndex(const sp::TilemapData& m, const Json& args) {
         return 0;
     }
     if (args["layer"].is_string()) {
+        const auto& name = args["layer"].get_ref<const std::string&>();
+        std::optional<usize> first;
+        std::string indices;
         for (usize i = 0; i < m.layers.size(); ++i) {
-            if (m.layers[i].name == args["layer"].get<std::string>()) return i;
+            if (m.layers[i].name != name) continue;
+            if (!first) {
+                first = i;
+                continue;
+            }
+            if (indices.empty()) indices = std::to_string(*first);
+            indices += ", " + std::to_string(i);
         }
-        throw ToolError("No layer named \"" + args["layer"].get<std::string>() + "\"");
+        if (!indices.empty())
+            throw ToolError("Layer name \"" + name + "\" is ambiguous (indices: " + indices +
+                            "); use a zero-based layer index");
+        if (first) return *first;
+        throw ToolError("No layer named \"" + name + "\"");
     }
     if (args["layer"].is_number_integer() && args["layer"].get<long long>() >= 0 && args["layer"].get<usize>() < m.layers.size()) return args["layer"].get<usize>();
     throw ToolError("\"layer\" must be a layer name or a valid index");

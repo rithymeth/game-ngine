@@ -2867,6 +2867,37 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(!separate.is_error && separate.value["ops_run"] == 2 &&
                  separate.value["cells_changed"] == 1 && separate.value["layers_added"] == 1);
 
+    // A singular name is unsafe when multiple layers have that name.
+    const char* duplicate_map = "Levels/DuplicateLayers.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", duplicate_map}, {"tileset", "Tilesets/Ground.atileset"},
+                 {"width", 1}, {"height", 1}, {"layers", {"Props", "Props", "Ground"}}}).is_error);
+    const auto paint_layer = [&](const Json& layer, i32 cell) {
+        return h.Call("tilemap_paint", {{"asset", duplicate_map}, {"layer", layer},
+                     {"ops", {{{"set", {0, 0}}, {"cell", cell}}}}});
+    };
+    const auto layer_args = [&] {
+        return Json{{"asset", duplicate_map}, {"legend", {{"a", 1}, {"b", 2}, {"c", 3}}}};
+    };
+    const auto read_layer = [&](const Json& layer) {
+        Json args = layer_args();
+        args["layer"] = layer;
+        return h.Call("tilemap_ascii", args);
+    };
+    const auto layer_bytes = [&] {
+        std::ifstream in(paths.content / duplicate_map, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    AETHER_CHECK(!paint_layer(0, 1).is_error && !paint_layer(1, 2).is_error);
+    AETHER_CHECK(h.Call("tilemap_ascii", layer_args()).value["rows"] == Json::array({"a"}));
+    AETHER_CHECK(read_layer("Ground").value["rows"] == Json::array({"."}));
+    const std::string before_ambiguous = layer_bytes();
+    for (const auto& result : {read_layer("Props"), paint_layer("Props", 3)}) {
+        AETHER_CHECK(result.is_error && result.text.find("Layer name \"Props\" is ambiguous (indices: 0, 1)") != std::string::npos);
+    }
+    AETHER_CHECK(!before_ambiguous.empty() && layer_bytes() == before_ambiguous);
+    AETHER_CHECK(!paint_layer(1, 3).is_error && read_layer(1).value["rows"] == Json::array({"c"}));
+    AETHER_CHECK(read_layer(0).value["rows"] == Json::array({"a"}));
+
     // --- kit_* tools know both types
     for (const char* type : {"tileset", "tilemap"}) {
         Json schema = h.Call("kit_schema", {{"type", type}}).value;
