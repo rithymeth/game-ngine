@@ -1272,11 +1272,20 @@ struct EditorWorkspace::Impl {
                        (record->importer == "Tilemap" || record->importer == "Tileset" || record->importer == "SpriteAtlas");
             },
             [this](const std::string& path, std::optional<BuildPackageWindow::TileWarningCell> cell, std::string* why) {
-                if (!OpenContentAsset(path, why)) return false;
-                if (cell && tilemap_panel && tilemap_doc &&
-                    tilemap_doc->TilemapFile() == ProjectPaths::ForFile(project_file).content / path)
-                    tilemap_panel->FocusCell(cell->layer, cell->x, cell->y);
-                return true;
+                if (!cell) return OpenContentAsset(path, why);
+                const auto file = ProjectPaths::ForFile(project_file).content / path;
+                const auto is_open_map = [&] {
+                    return tilemap_panel && tilemap_doc && tilemap_project == project_file && tilemap_doc->TilemapFile() == file;
+                };
+                // These links navigate within the live map. Reopening it
+                // would either clear the edit history or reject unsaved work.
+                if (is_open_map()) ShowTool("Tilemap");
+                else if (!OpenContentAsset(path, why)) return false;
+                if (!is_open_map() || tilemap_panel->FocusCell(cell->layer, cell->x, cell->y)) return true;
+                const std::string message = "The Build warning points outside the current tilemap. Rebuild to refresh warning locations.";
+                if (why) *why = message;
+                notifications.Post(NotificationSeverity::Warning, "Build warning location unavailable", message);
+                return false;
             });
         // An asset reference in the inspector (a model's, a sky's) offers the project's assets of that kind, read from the browser's database at the time it is drawn.
         SetAssetListProvider([this](const char* asset_type) {

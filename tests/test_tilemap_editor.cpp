@@ -1743,6 +1743,9 @@ AETHER_TEST(TilemapEditor_OpensTheAssetNamedByAStrictBuildWarning) {
     const auto layer = map.AddLayer("Distant");
     map.Set(layer, 85, 78, AutotileCell(999));
     if (!SaveTilemap(source, map, &error)) { CHECK(false); return; }
+    const std::string other_relative = "Tiles/Other.atilemap";
+    const auto other_source = source.parent_path() / "Other.atilemap";
+    if (!SaveTilemap(other_source, map, &error)) { CHECK(false); return; }
     EditorWorkspace ws(starter.Created());
     auto* build = ws.PackageWindow();
     if (!build) { CHECK(false); return; }
@@ -1778,6 +1781,45 @@ AETHER_TEST(TilemapEditor_OpensTheAssetNamedByAStrictBuildWarning) {
             if (vertex.col == IM_COL32(255, 96, 215, 255)) ++marks;
     CHECK(marks == 8); // The only bad cell is offscreen without the warning jump.
     CHECK(!ws.Tilemap().dirty() && !ws.Tilemap().CanUndo() && build->StagedGame().empty());
+
+    // A second warning for the open map must focus the live document.
+    auto& doc = ws.Tilemap();
+    doc.brush = 1;
+    doc.Apply(84, 77);
+    doc.Apply(83, 77);
+    if (!doc.Undo() || !doc.Save(&error)) { CHECK(false); return; }
+    doc.brush = 2;
+    doc.tool = TileTool::Rectangle;
+    doc.active_layer = 0;
+    const auto saved_revision = doc.Revision();
+    CHECK(!doc.dirty() && doc.CanUndo() && doc.CanRedo());
+    CHECK(build->OpenWarningAsset(*hit, &error));
+    CHECK(doc.active_layer == layer && doc.brush == 2 && doc.tool == TileTool::Rectangle);
+    CHECK(doc.Revision() == saved_revision && !doc.dirty() && doc.CanUndo() && doc.CanRedo());
+    CHECK(doc.Map().Get(layer, 84, 77) == 1 && doc.Map().Get(layer, 83, 77) == kEmpty);
+
+    CHECK(doc.Redo());
+    doc.active_layer = 0;
+    const auto dirty_revision = doc.Revision();
+    CHECK(doc.dirty());
+    CHECK(build->OpenWarningAsset(*hit, &error));
+    CHECK(doc.active_layer == layer && doc.Revision() == dirty_revision && doc.dirty() && doc.CanUndo());
+    CHECK(doc.Map().Get(layer, 83, 77) == 1);
+
+    const BuildPackageWindow::LogLine other{true, other_relative + hit->text.substr(relative.size())};
+    CHECK(!build->OpenWarningAsset(other, &error) && error.find("unsaved changes") != std::string::npos);
+    CHECK(doc.TilemapFile() == source && doc.Revision() == dirty_revision);
+
+    CHECK(doc.Resize(12, 12));
+    doc.active_layer = 0;
+    const auto resized_revision = doc.Revision();
+    CHECK(!build->OpenWarningAsset(*hit, &error) && error.find("outside the current tilemap") != std::string::npos);
+    CHECK(doc.TilemapFile() == source && doc.Revision() == resized_revision && doc.active_layer == 0 && doc.dirty());
+
+    if (!doc.Save(&error)) { CHECK(false); return; }
+    CHECK(build->OpenWarningAsset(other, &error));
+    CHECK(doc.TilemapFile() == other_source && doc.active_layer == layer && !doc.dirty() && !doc.CanUndo());
+
 }
 
 AETHER_TEST(TilemapEditor_SavedCheckpointFollowsUndoAndRedo) {
