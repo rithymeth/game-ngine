@@ -197,7 +197,8 @@ std::string CellName(i32 cell) { return cell == sp::kEmpty ? "empty" : (sp::IsAu
 // What is wrong with a map against its tileset (a missing tileset gives no tile checks).
 // Mutating tools request bounded samples so a successful save can always
 // report its result; the inspectors still get the complete diagnostics.
-Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset, bool* truncated = nullptr) {
+Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset, bool* truncated = nullptr,
+                 std::string tileset_warning = {}) {
     Json problems = Json::array();
     constexpr usize kPaintWarningLimit = 128;
     usize bytes_left = 64 * 1024;
@@ -225,7 +226,10 @@ Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset, bool* tru
             !append("layer \"" + layer.name + "\" has " + std::to_string(layer.cells.size()) + " cells, not width x height"))
             return problems;
     }
-    if (tileset == nullptr) return problems;
+    if (tileset == nullptr) {
+        if (!tileset_warning.empty()) append(std::move(tileset_warning));
+        return problems;
+    }
     const u32 tiles = tileset->TileCount();
     // A missing declared size is valid for older assets, unlike a known
     // textured sheet whose margins and tile dimensions leave no usable grid.
@@ -814,9 +818,13 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                                                                [](i32 cell) { return cell != sp::kEmpty; }));
                  }
              }
-             const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
+             std::string tileset_path, tileset_error;
+             const std::optional<sp::Tileset> tileset = TilesetOf(p, m, &tileset_path, &tileset_error);
+             std::string tileset_warning;
+             if (!tileset && !tileset_path.empty())
+                 tileset_warning = "could not read tileset " + tileset_path + ": " + tileset_error + "; tile IDs were not checked";
              bool warnings_truncated = false;
-             Json warnings = MapProblems(m, tileset ? &*tileset : nullptr, &warnings_truncated);
+             Json warnings = MapProblems(m, tileset ? &*tileset : nullptr, &warnings_truncated, std::move(tileset_warning));
              const bool resized = m.width != old_w || m.height != old_h;
              const usize layers_added = m.layers.size() - old_layers;
              // A repeated or reversed edit need not rewrite the source or

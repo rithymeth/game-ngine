@@ -3037,7 +3037,29 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
                      !unreadable.contains("tileset_tiles") && unreadable["layers"] == fits_info["layers"]);
         AETHER_CHECK(unreadable["problems"] == Json::array(
                      {std::string("could not read tileset ") + atlas_tileset + ": the tile size is zero"}));
+        const Json skipped = Json::array(
+            {std::string("could not read tileset ") + atlas_tileset + ": the tile size is zero; tile IDs were not checked"});
+        const auto painted_unreadable = atlas_paint(1);
+        AETHER_CHECK(!painted_unreadable.is_error && painted_unreadable.value["cells_changed"] == 1 &&
+                     painted_unreadable.value["warnings"] == skipped && painted_unreadable.value["warnings_truncated"] == false);
+        AETHER_CHECK(atlas_info()["layers"][0]["cells_used"] == 2);
+        const auto atlas_map_path = paths.content / atlas_map;
+        {
+            std::ofstream out(atlas_map_path, std::ios::binary | std::ios::app);
+            out << "\n  \n";
+            AETHER_CHECK(out.good());
+        }
+        const auto saved_unreadable = file_bytes(atlas_map_path);
+        const auto repeated_unreadable = atlas_paint(1);
+        AETHER_CHECK(!repeated_unreadable.is_error && repeated_unreadable.value["cells_changed"] == 0 &&
+                     repeated_unreadable.value["warnings"] == skipped && repeated_unreadable.value["warnings_truncated"] == false &&
+                     !saved_unreadable.empty() && file_bytes(atlas_map_path) == saved_unreadable);
         AETHER_CHECK(sprite2d::SaveTileset(atlas_path, atlas));
+        const auto repaired = atlas_paint(1);
+        AETHER_CHECK(!repaired.is_error && repaired.value["cells_changed"] == 0 && repaired.value["warnings"].empty() &&
+                     file_bytes(atlas_map_path) == saved_unreadable);
+        AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", atlas_map},
+                      {"ops", {{{"set", {1, 0}}, {"cell", -1}}}}}).is_error);
         AETHER_CHECK(atlas_info() == fits_info);
 
         atlas.margin = 25;
