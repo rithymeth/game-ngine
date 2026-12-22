@@ -227,6 +227,14 @@ Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset, bool* tru
     }
     if (tileset == nullptr) return problems;
     const u32 tiles = tileset->TileCount();
+    // A missing declared size is valid for older assets, unlike a known
+    // textured sheet whose margins and tile dimensions leave no usable grid.
+    if (tiles == 0 && !tileset->texture.IsNull() && tileset->texture_width > 0 && tileset->texture_height > 0 &&
+        !append("the tileset's " + std::to_string(tileset->texture_width) + " x " +
+                std::to_string(tileset->texture_height) + " texture fits no complete tile with a " +
+                std::to_string(tileset->tile_width) + " x " + std::to_string(tileset->tile_height) +
+                " tile size and " + std::to_string(tileset->margin) + " px margin"))
+        return problems;
     // Tile and autotile encodings occupy disjoint ranges. Format diagnostics
     // only for the first occurrence of each invalid cell value.
     std::set<i32> reported;

@@ -2967,6 +2967,58 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
                                  {"region", {{"x", 0}, {"y", 0}, {"width", 3}, {"height", 1}}}});
     AETHER_CHECK(!space_row.is_error && space_row.value["rows"] == Json::array({"xay"}));
 
+    // Hand-edited margins can shrink a known atlas to zero usable tiles.
+    const char* atlas_tileset = "Tilesets/AtlasBoundary.atileset";
+    const char* atlas_map = "Levels/AtlasBoundary.atilemap";
+    AETHER_CHECK(!h.Call("tileset_create", {{"path", atlas_tileset}, {"texture", "Textures/tiles.tga"},
+                 {"tile_width", 16}, {"tile_height", 16}, {"margin", 24}}).is_error);
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", atlas_map}, {"tileset", atlas_tileset},
+                 {"width", 2}, {"height", 1}}).is_error);
+    const auto atlas_info = [&] { return h.Call("tilemap_info", {{"asset", atlas_map}}).value; };
+    const auto atlas_paint = [&](i32 x) {
+        return h.Call("tilemap_paint", {{"asset", atlas_map}, {"ops", {{{"set", {x, 0}}, {"cell", 0}}}}});
+    };
+    const auto fits = atlas_paint(0);
+    AETHER_CHECK(!fits.is_error && fits.value["warnings"].empty());
+    const auto fits_info = atlas_info();
+    AETHER_CHECK(fits_info["ok"] == true && fits_info["tileset_tiles"] == 1);
+    sprite2d::Tileset atlas;
+    const auto atlas_path = paths.content / atlas_tileset;
+    if (sprite2d::LoadTileset(atlas_path, atlas)) {
+        atlas.margin = 25;
+        AETHER_CHECK(sprite2d::SaveTileset(atlas_path, atlas));
+        const auto empty_info = atlas_info();
+        const Json problems = empty_info["problems"];
+        AETHER_CHECK(empty_info["ok"] == false && empty_info["tileset_tiles"] == 0 && problems.size() == 1);
+        if (problems.size() == 1) {
+            AETHER_CHECK(problems[0].get<std::string>().find("fits no complete tile") != std::string::npos);
+        }
+        const auto painted_zero_grid = atlas_paint(1);
+        AETHER_CHECK(!painted_zero_grid.is_error && painted_zero_grid.value["cells_changed"] == 1 &&
+                     painted_zero_grid.value["warnings"] == problems && painted_zero_grid.value["warnings_truncated"] == false);
+        AETHER_CHECK(atlas_info()["layers"][0]["cells_used"] == 2);
+        const auto atlas_preview = dir / "empty_atlas.png";
+        AETHER_CHECK(!h.Call("tilemap_preview", {{"asset", atlas_map}, {"scale", 1}, {"path", atlas_preview.string()}}).is_error);
+        assets::ImageData empty_atlas_image;
+        const bool decoded_atlas = assets::DecodeImageFile(atlas_preview.string(), empty_atlas_image);
+        AETHER_CHECK(decoded_atlas && empty_atlas_image.width == 32 && empty_atlas_image.height == 16);
+        if (decoded_atlas && empty_atlas_image.width == 32 && empty_atlas_image.height == 16) {
+            const std::array<u8, 4> fallback_pixel{80, 80, 80, 255};
+            AETHER_CHECK(std::equal(fallback_pixel.begin(), fallback_pixel.end(), empty_atlas_image.pixels.data() + (8 * 32 + 24) * 4));
+        }
+        auto unknown_atlas = atlas;
+        unknown_atlas.texture_width = unknown_atlas.texture_height = 0;
+        AETHER_CHECK(sprite2d::SaveTileset(atlas_path, unknown_atlas));
+        AETHER_CHECK(atlas_info()["ok"] == true);
+        const auto unknown_paint = atlas_paint(1);
+        AETHER_CHECK(!unknown_paint.is_error && unknown_paint.value["warnings"].empty());
+        atlas.texture = {};
+        AETHER_CHECK(sprite2d::SaveTileset(atlas_path, atlas));
+        AETHER_CHECK(atlas_info()["ok"] == true);
+    } else {
+        AETHER_CHECK(false);
+    }
+
     // --- kit_* tools know both types
     for (const char* type : {"tileset", "tilemap"}) {
         Json schema = h.Call("kit_schema", {{"type", type}}).value;
