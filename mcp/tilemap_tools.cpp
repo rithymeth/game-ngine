@@ -598,7 +598,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "Edit a tilemap: `ops` run in order on a copy, and the file is written only if all succeed and the final map differs. A cell is a tile number, -1 for empty or \"autotile:N\". "
          "Operations (one key each): {set: [x, y], cell}; {fill: [x0, y0, x1, y1], cell} (a rectangle, clamped to the map); {line: [x0, y0, x1, y1], cell}; "
          "{replace: {from, to}} (every cell of one kind); {ascii: [rows, top first], legend: {symbol: cell}, at: [x, y]} stamps text with its bottom-left at `at` (default [0, 0]; "
-         "symbols missing from the legend are an error; '.' is empty unless the legend says otherwise); {clear: true}; {resize: [width, height]} (keeps what fits); {add_layer: name}. "
+         "spaces always skip cells and cannot appear in the legend; other symbols missing from the legend are an error; '.' is empty unless the legend says otherwise); {clear: true}; {resize: [width, height]} (keeps what fits); {add_layer: name}. "
          "Resize and add-layer operations share the same 16,777,216-cell budget as creation. "
          "Returns the cells changed and warnings for tile numbers the tileset lacks. Warnings are sampled if large (warnings_truncated is true).",
          Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index for the operations (default: the first)"}}}, {"ops", {{"type", "array"}, {"description", "[{op...}, ...]"}}}}, {"asset", "ops"}),
@@ -719,6 +719,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                          if (!op["legend"].is_object()) throw ToolError(where + ": \"legend\" must be an object of symbol to cell");
                          for (auto& [sym, value] : op["legend"].items()) {
                              if (sym.size() != 1) throw ToolError(where + ": legend symbols are single characters");
+                             if (sym == " ") throw ToolError(where + ": a space skips a cell and cannot be mapped");
                              legend[sym[0]] = ParseCell(value, "A legend value");
                          }
                      }

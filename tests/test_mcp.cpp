@@ -2946,6 +2946,27 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(layer_preview({{"layers", Json::array()}, {"layer_indices", {0}}}).is_error);
     AETHER_CHECK(preview_bytes() == existing_png);
 
+    // Spaces leave the destination unchanged; binding one is not a valid stamp.
+    const Json seed_row = {{"ascii", {"aaa"}}, {"legend", {{"a", 1}}}};
+    AETHER_CHECK(!edit_props(Json::array({seed_row})).is_error);
+    const Json prior_stamp_edit = {{"set", {0, 0}}, {"cell", 2}};
+    const Json skip_stamp = {{"ascii", {"x ."}}, {"legend", {{"x", 3}, {".", 5}}}};
+    Json invalid_stamp = skip_stamp;
+    invalid_stamp["legend"][" "] = 6;
+    const std::string before_stamp_error = read_cave();
+    const auto invalid_space = edit_props(Json::array({prior_stamp_edit, invalid_stamp}));
+    const bool unchanged_stamp = !before_stamp_error.empty() && read_cave() == before_stamp_error;
+    AETHER_CHECK(invalid_space.is_error &&
+                 invalid_space.text.find("operation 2: a space skips a cell and cannot be mapped") != std::string::npos);
+    AETHER_CHECK(unchanged_stamp);
+    if (!unchanged_stamp) AETHER_CHECK(!edit_props(Json::array({seed_row})).is_error);
+    const auto valid_stamp = edit_props(Json::array({skip_stamp}));
+    AETHER_CHECK(!valid_stamp.is_error && valid_stamp.value["cells_changed"] == 2);
+    const auto space_row = h.Call("tilemap_ascii", {{"asset", "Levels/Cave.atilemap"}, {"layer", "Props"},
+                                 {"legend", {{"a", 1}, {"x", 3}, {"y", 5}}},
+                                 {"region", {{"x", 0}, {"y", 0}, {"width", 3}, {"height", 1}}}});
+    AETHER_CHECK(!space_row.is_error && space_row.value["rows"] == Json::array({"xay"}));
+
     // --- kit_* tools know both types
     for (const char* type : {"tileset", "tilemap"}) {
         Json schema = h.Call("kit_schema", {{"type", type}}).value;
