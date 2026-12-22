@@ -2677,19 +2677,20 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     // Pixels beyond the declared rows can still fit in the source image
     // when the bottom margin would not fit. Do not draw those as real art.
     const auto margin_texture = dir / "margin.tga";
-    {
-        std::ofstream out(margin_texture, std::ios::binary);
-        const u8 header[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 0, 38, 0, 32, 0x28};
+    const auto write_margin_texture = [](const stdfs::path& path, u8 width) {
+        std::ofstream out(path, std::ios::binary);
+        const u8 header[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, width, 0, 38, 0, 32, 0x28};
         out.write(reinterpret_cast<const char*>(header), sizeof(header));
         for (u32 y = 0; y < 38; ++y) {
-            for (u32 x = 0; x < 40; ++x) {
-                const std::array<u8, 4> bgra = y >= 20 ? std::array<u8, 4>{240, 0, 240, 255}
+            for (u32 x = 0; x < width; ++x) {
+                const std::array<u8, 4> bgra = y >= 20 || x >= 40 ? std::array<u8, 4>{240, 0, 240, 255}
                     : x < 20 ? std::array<u8, 4>{120, 80, 40, 255} : std::array<u8, 4>{30, 185, 15, 255};
                 out.write(reinterpret_cast<const char*>(bgra.data()), bgra.size());
             }
         }
-        AETHER_CHECK(out.good());
-    }
+        return out.good();
+    };
+    AETHER_CHECK(write_margin_texture(margin_texture, 40));
     AETHER_CHECK(!h.Call("asset_add_files", {{"sources", {margin_texture.string()}}, {"folder", "Textures"}}).is_error);
     AETHER_CHECK(!h.Call("tileset_create", {{"path", "Tilesets/Margin"}, {"texture", "Textures/margin.tga"},
                  {"tile_width", 16}, {"tile_height", 16}, {"margin", 4}, {"solid_tiles", {0}}}).is_error);
@@ -2705,8 +2706,12 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
         {{{"set", {0, 0}}, {"cell", 0}}, {{"set", {1, 0}}, {"cell", 1}}, {{"set", {2, 0}}, {"cell", 2}}}}});
     AETHER_CHECK(!margin_paint.is_error && margin_paint.value["warnings"].size() == 1);
     const auto margin_png = dir / "margin.png";
-    AETHER_CHECK(!h.Call("tilemap_preview", {{"asset", margin_map}, {"show_solid", true}, {"scale", 1},
-                                            {"path", margin_png.string()}}).is_error);
+    const auto margin_preview = [&] {
+        return h.Call("tilemap_preview", {{"asset", margin_map}, {"show_solid", true}, {"scale", 1},
+                                        {"path", margin_png.string()}});
+    };
+    const auto matching_preview = margin_preview();
+    AETHER_CHECK(!matching_preview.is_error && !matching_preview.value.contains("warnings"));
     assets::ImageData margin_img;
     const bool margin_decoded = assets::DecodeImageFile(margin_png.string(), margin_img);
     AETHER_CHECK(margin_decoded && margin_img.width == 48 && margin_img.height == 16);
@@ -2717,6 +2722,21 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
         AETHER_CHECK(std::equal(green.begin(), green.end(), row + 64));
         AETHER_CHECK(std::equal(fallback.begin(), fallback.end(), row + 128));
     }
+    const auto matching_png = file_bytes(margin_png);
+    const auto margin_map_bytes = file_bytes(paths.content / margin_map);
+    const auto margin_set_path = paths.content / "Tilesets/Margin.atileset";
+    const auto margin_set_bytes = file_bytes(margin_set_path);
+    AETHER_CHECK(write_margin_texture(paths.content / "Textures/margin.tga", 80));
+    const auto wider_preview = margin_preview();
+    AETHER_CHECK(!wider_preview.is_error && wider_preview.value["textured"] == true &&
+                 wider_preview.value["warnings"] == Json::array({"Textures/margin.tga is 80 x 38 pixels, but the tileset "
+                     "records 40 x 38. The game may sample different art than this preview."}));
+    AETHER_CHECK(!matching_png.empty() && file_bytes(margin_png) == matching_png);
+    AETHER_CHECK(file_bytes(paths.content / margin_map) == margin_map_bytes && file_bytes(margin_set_path) == margin_set_bytes);
+    margin_tileset.texture_width = 0;
+    AETHER_CHECK(sprite2d::SaveTileset(margin_set_path, margin_tileset));
+    const auto legacy_preview = margin_preview();
+    AETHER_CHECK(!legacy_preview.is_error && !legacy_preview.value.contains("warnings"));
 
     // A region is a pixel-identical crop, including cells adjacent to
     // autotile neighbors outside the region and solid tint inside it.
