@@ -808,20 +808,37 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
     server.AddTool(
         {"tilemap_preview",
          "See a tilemap: a PNG returned as an image (and saved to `path` if given), drawn from the real tile pictures of the tileset's texture, layers in order, autotiles resolved "
-         "to the tile each cell would show. With `show_solid`, the cells that block are tinted red. If the texture cannot be read, tiles are drawn as coloured blocks. `scale` "
+         "to the tile each cell would show. With `show_solid`, blocking cells across the whole map are tinted red, even if their layers are hidden. If the texture cannot be read, tiles are drawn as coloured blocks. `scale` "
          "enlarges (default: fit the longest side in about 1024 pixels when enlarging). Use `region` to preview part of a large map.",
-         Schema({{"asset", {{"type", "string"}}}, {"scale", {{"type", "integer"}, {"description", "1-16"}}}, {"show_solid", {{"type", "boolean"}}}, {"layers", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Only these layers"}}},
+         Schema({{"asset", {{"type", "string"}}}, {"scale", {{"type", "integer"}, {"description", "1-16"}}}, {"show_solid", {{"type", "boolean"}}}, {"layers", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Draw all matches for these names (empty: all layers). Do not combine with layer_indices."}}},
+                 {"layer_indices", {{"type", "array"}, {"items", {{"type", "integer"}, {"minimum", 0}}},
+                                     {"description", "Draw these zero-based layers (empty: all layers). Do not combine with layers."}}},
                  {"region", TileRegionSchema()},
                  {"path", {{"type", "string"}, {"description", "Also save the PNG here"}}}}, {"asset"}),
          [host](const Json& args) -> Json {
              OpenProject& p = host->Require();
              const AssetRecord& r = RequireOfType(p, args, "asset", "Tilemap");
              const sp::TilemapData m = LoadTilemapAsset(p, r);
+             if (args.contains("layers") && args.contains("layer_indices"))
+                 throw ToolError("Use either \"layers\" or \"layer_indices\", not both");
              std::set<std::string> only;
              for (const std::string& name : OptStrings(args, "layers")) {
                  if (only.insert(name).second &&
                      std::none_of(m.layers.begin(), m.layers.end(), [&](const sp::TileLayer& layer) { return layer.name == name; }))
                      throw ToolError("No layer named \"" + name + "\"");
+             }
+             std::set<usize> only_indices;
+             if (args.contains("layer_indices")) {
+                 const Json& indices = args["layer_indices"];
+                 if (!indices.is_array()) throw ToolError("\"layer_indices\" must be an array of zero-based layer indices");
+                 for (const Json& index : indices) {
+                     if (!index.is_number_integer() ||
+                         (!index.is_number_unsigned() && index.get<i64>() < 0) ||
+                         index.get<u64>() >= m.layers.size())
+                         throw ToolError("Invalid layer index " + index.dump() + " in \"layer_indices\"; map has " +
+                                         std::to_string(m.layers.size()) + " layer(s)");
+                     only_indices.insert(index.get<usize>());
+                 }
              }
              const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
              const u32 tw = tileset ? tileset->tile_width : 16, th = tileset ? tileset->tile_height : 16;
@@ -877,11 +894,13 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  const u32 h = static_cast<u32>(tile) * 2654435761u;
                  return std::array<u8, 3>{static_cast<u8>(80 + (h & 127)), static_cast<u8>(80 + ((h >> 8) & 127)), static_cast<u8>(80 + ((h >> 16) & 127))};
              };
-             Json drawn = Json::array();
-             for (const sp::TileLayer& layer : m.layers) {
+             Json drawn = Json::array(), drawn_indices = Json::array();
+             for (usize li = 0; li < m.layers.size(); ++li) {
+                 const sp::TileLayer& layer = m.layers[li];
                  if (!only.empty() && only.count(layer.name) == 0) continue;
-                 const usize li = static_cast<usize>(&layer - m.layers.data());
+                 if (!only_indices.empty() && only_indices.count(li) == 0) continue;
                  drawn.push_back(layer.name);
+                 drawn_indices.push_back(li);
                  for (i32 y = y0; y < y0 + rows; ++y) {
                      for (i32 x = x0; x < x0 + cols; ++x) {
                          const i32 tile = tileset ? sp::ResolveTile(m, *tileset, li, x, y) : (m.Get(li, x, y) >= 0 ? m.Get(li, x, y) : sp::kEmpty);
@@ -944,7 +963,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              }
              const std::vector<u8> png = EncodePngRgba(rgba, static_cast<u32>(width), static_cast<u32>(height));
              if (png.empty()) throw ToolError("Could not encode the PNG");
-             Json out = {{"width", width}, {"height", height}, {"scale", scale}, {"tile_size", {{"width", tw}, {"height", th}}}, {"layers_drawn", drawn}, {"textured", have_image}};
+             Json out = {{"width", width}, {"height", height}, {"scale", scale}, {"tile_size", {{"width", tw}, {"height", th}}}, {"layers_drawn", drawn}, {"layer_indices_drawn", drawn_indices}, {"textured", have_image}};
              if (args.contains("region")) out["region"] = TileRegion{x0, y0, cols, rows}.ToJson();
              if (args.contains("path") && args["path"].is_string()) {
                  const fs::path file = args["path"].get<std::string>();

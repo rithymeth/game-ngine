@@ -2898,6 +2898,54 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(!paint_layer(1, 3).is_error && read_layer(1).value["rows"] == Json::array({"c"}));
     AETHER_CHECK(read_layer(0).value["rows"] == Json::array({"a"}));
 
+    // Visual inspection can pick the same numeric layer as ASCII and paint.
+    AETHER_CHECK(!paint_layer(1, 2).is_error); // non-solid; hidden layer 0 is solid
+    const auto numbered_png = dir / "numbered_layer.png";
+    const auto layer_preview = [&](const Json& args) {
+        Json request = {{"asset", duplicate_map}, {"scale", 1}, {"path", numbered_png.string()}};
+        request.update(args);
+        return h.Call("tilemap_preview", request);
+    };
+    const auto expect_rgb = [&](u8 red, u8 green, u8 blue) {
+        assets::ImageData png;
+        AETHER_CHECK(assets::DecodeImageFile(numbered_png.string(), png));
+        AETHER_CHECK(png.width == 16 && png.height == 16);
+        AETHER_CHECK(png.pixels.size() >= 4 && png.pixels[0] == red && png.pixels[1] == green &&
+                     png.pixels[2] == blue && png.pixels[3] == 255);
+    };
+    const auto first_preview = layer_preview({{"layer_indices", {0}}});
+    AETHER_CHECK(!first_preview.is_error && first_preview.value["layer_indices_drawn"] == Json::array({0}));
+    expect_rgb(24, 239, 100);
+    const auto second_preview = layer_preview({{"layer_indices", {1}}});
+    AETHER_CHECK(!second_preview.is_error && second_preview.value["layer_indices_drawn"] == Json::array({1}) &&
+                 second_preview.value["layers_drawn"] == Json::array({"Props"}));
+    expect_rgb(40, 223, 100);
+    const auto composite = layer_preview({{"layers", {"Props"}}});
+    AETHER_CHECK(!composite.is_error && composite.value["layers_drawn"] == Json::array({"Props", "Props"}) &&
+                 composite.value["layer_indices_drawn"] == Json::array({0, 1}));
+    expect_rgb(40, 223, 100);
+    const auto reordered = layer_preview({{"layer_indices", {1, 0, 1}}});
+    AETHER_CHECK(!reordered.is_error && reordered.value == composite.value);
+    expect_rgb(40, 223, 100);
+    const auto all_layers = layer_preview({{"layer_indices", Json::array()}});
+    AETHER_CHECK(!all_layers.is_error && all_layers.value["layer_indices_drawn"] == Json::array({0, 1, 2}));
+    const auto tinted = layer_preview({{"layer_indices", {1}}, {"show_solid", true}});
+    AETHER_CHECK(!tinted.is_error);
+    expect_rgb(126, 133, 60); // hidden solid layer 0 still contributes to the collision overlay
+    const auto preview_bytes = [&] {
+        std::ifstream in(numbered_png, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const std::string existing_png = preview_bytes();
+    for (const Json& filter : {Json(1), Json::array({-1}), Json::array({0, 3}), Json::array({1.0}),
+                               Json::array({"1"}), Json::array({std::numeric_limits<u64>::max()})}) {
+        const auto rejected = layer_preview({{"layer_indices", filter}});
+        AETHER_CHECK(rejected.is_error && rejected.text.find("layer_indices") != std::string::npos);
+        AETHER_CHECK(!existing_png.empty() && preview_bytes() == existing_png);
+    }
+    AETHER_CHECK(layer_preview({{"layers", Json::array()}, {"layer_indices", {0}}}).is_error);
+    AETHER_CHECK(preview_bytes() == existing_png);
+
     // --- kit_* tools know both types
     for (const char* type : {"tileset", "tilemap"}) {
         Json schema = h.Call("kit_schema", {{"type", type}}).value;
