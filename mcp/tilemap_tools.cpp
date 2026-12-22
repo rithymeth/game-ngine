@@ -254,14 +254,15 @@ Json MapProblems(const sp::TilemapData& m, const sp::Tileset* tileset, bool* tru
     return problems;
 }
 
-// The tileset a map points at, if it is in the project.
-std::optional<sp::Tileset> TilesetOf(OpenProject& p, const sp::TilemapData& m, std::string* path = nullptr) {
+// Resolve the indexed path even when the tileset cannot be decoded.
+std::optional<sp::Tileset> TilesetOf(OpenProject& p, const sp::TilemapData& m, std::string* path = nullptr,
+                                    std::string* error = nullptr) {
     if (m.tileset.IsNull()) return std::nullopt;
     const AssetRecord* r = p.database->Find(m.tileset);
     if (r == nullptr || r->importer != "Tileset") return std::nullopt;
     sp::Tileset t;
-    if (!sp::LoadTileset(p.database->SourcePath(r->guid), t)) return std::nullopt;
     if (path != nullptr) *path = r->path;
+    if (!sp::LoadTileset(p.database->SourcePath(r->guid), t, error)) return std::nullopt;
     return t;
 }
 
@@ -467,13 +468,13 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
     server.AddTool(
         {"tilemap_info",
          "A tilemap: its size, tileset, layers (cells in use, whether they collide), how often each tile and autotile is used, and problems: a tile number the tileset does not "
-         "have, an autotile it lacks, a layer of the wrong size, or a tileset that is not in the project.",
+         "have, an autotile it lacks, a layer of the wrong size, or a missing or unreadable tileset.",
          Schema({{"asset", {{"type", "string"}, {"description", "Content path or GUID of an .atilemap"}}}}, {"asset"}), [host](const Json& args) -> Json {
              OpenProject& p = host->Require();
              const AssetRecord& r = RequireOfType(p, args, "asset", "Tilemap");
              const sp::TilemapData m = LoadTilemapAsset(p, r);
-             std::string tileset_path;
-             const std::optional<sp::Tileset> tileset = TilesetOf(p, m, &tileset_path);
+             std::string tileset_path, tileset_error;
+             const std::optional<sp::Tileset> tileset = TilesetOf(p, m, &tileset_path, &tileset_error);
              Json layers = Json::array();
              for (const sp::TileLayer& layer : m.layers) {
                  // Count encoded cells and format each distinct key once.
@@ -489,9 +490,14 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  layers.push_back({{"name", layer.name}, {"collides", layer.collides}, {"cells_used", used}, {"usage", histogram}});
              }
              Json problems = MapProblems(m, tileset ? &*tileset : nullptr);
-             if (!tileset) problems.push_back(m.tileset.IsNull() ? "the map has no tileset" : "the map's tileset " + assets::ToString(m.tileset) + " is not a tileset in the project");
+             if (!tileset) {
+                 if (!tileset_path.empty())
+                     problems.push_back("could not read tileset " + tileset_path + ": " + tileset_error);
+                 else
+                     problems.push_back(m.tileset.IsNull() ? "the map has no tileset" : "the map's tileset " + assets::ToString(m.tileset) + " is not a tileset in the project");
+             }
              Json out = {{"path", r.path}, {"width", m.width}, {"height", m.height}, {"layers", layers}, {"problems", problems}, {"ok", problems.empty()}};
-             out["tileset"] = tileset ? Json(tileset_path) : Json(nullptr);
+             out["tileset"] = tileset_path.empty() ? Json(nullptr) : Json(tileset_path);
              if (tileset) out["tileset_tiles"] = tileset->TileCount();
              return out;
          }});

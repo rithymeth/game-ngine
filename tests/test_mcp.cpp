@@ -2985,6 +2985,17 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     sprite2d::Tileset atlas;
     const auto atlas_path = paths.content / atlas_tileset;
     if (sprite2d::LoadTileset(atlas_path, atlas)) {
+        auto invalid_atlas = atlas;
+        invalid_atlas.tile_width = 0;
+        AETHER_CHECK(sprite2d::SaveTileset(atlas_path, invalid_atlas));
+        const auto unreadable = atlas_info();
+        AETHER_CHECK(unreadable["ok"] == false && unreadable["tileset"] == atlas_tileset &&
+                     !unreadable.contains("tileset_tiles") && unreadable["layers"] == fits_info["layers"]);
+        AETHER_CHECK(unreadable["problems"] == Json::array(
+                     {std::string("could not read tileset ") + atlas_tileset + ": the tile size is zero"}));
+        AETHER_CHECK(sprite2d::SaveTileset(atlas_path, atlas));
+        AETHER_CHECK(atlas_info() == fits_info);
+
         atlas.margin = 25;
         AETHER_CHECK(sprite2d::SaveTileset(atlas_path, atlas));
         const auto empty_info = atlas_info();
