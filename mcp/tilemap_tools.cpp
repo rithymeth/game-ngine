@@ -367,7 +367,8 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
         {"tileset_set",
          "Edit a tileset and save it: `solid_tiles` replaces the set of solid tiles (they block in collision), `add_solid` / `remove_solid` change it, and `autotiles` "
          "replaces the autotile rules: [{name, tiles: [16 tile numbers]}] where the tile for each mask of same-kind neighbours (north 1, east 2, south 4, west 8) "
-         "is listed in mask order 0..15 (0 an island, 15 surrounded; -1 draws nothing). Tile numbers must exist in the tileset.",
+         "is listed in mask order 0..15 (0 an island, 15 surrounded; -1 draws nothing). Tile numbers must exist in the tileset, except "
+         "`remove_solid` can also clear an existing collision flag outside the current tile grid.",
          Schema({{"asset", {{"type", "string"}}}, {"solid_tiles", {{"type", "array"}, {"items", {{"type", "integer"}}}}}, {"add_solid", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
                  {"remove_solid", {{"type", "array"}, {"items", {{"type", "integer"}}}}}, {"autotiles", {{"type", "array"}}}},
                 {"asset"}),
@@ -381,11 +382,17 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  std::vector<i32> out;
                  if (!args[key].is_array()) throw ToolError(std::string("\"") + key + "\" must be an array of tile numbers");
                  for (const Json& s : args[key]) {
-                     if (!s.is_number_integer() || s.get<long long>() < 0 || (count > 0 && s.get<usize>() >= count)) throw ToolError(std::string("\"") + key + "\" holds tile numbers from 0 to " + std::to_string(count ? count - 1 : 0));
-                     if (set_solid) RequireSolidTileId(s.get<u64>());
-                     if (s.get<u64>() > static_cast<u64>(std::numeric_limits<i32>::max()))
+                     const auto range_error = [&] {
+                         return ToolError(std::string("\"") + key + "\" holds tile numbers from 0 to " + std::to_string(count ? count - 1 : 0));
+                     };
+                     if (!s.is_number_integer() || (!s.is_number_unsigned() && s.get<i64>() < 0)) throw range_error();
+                     const u64 tile = s.get<u64>();
+                     if (count > 0 && tile >= count && (set_solid || tile >= t.solid.size() || t.solid[tile] == 0))
+                         throw range_error();
+                     if (set_solid) RequireSolidTileId(tile);
+                     if (tile > static_cast<u64>(std::numeric_limits<i32>::max()))
                          throw ToolError("tile index exceeds the signed tile ID range");
-                     out.push_back(s.get<i32>());
+                     out.push_back(static_cast<i32>(tile));
                  }
                  return out;
              };

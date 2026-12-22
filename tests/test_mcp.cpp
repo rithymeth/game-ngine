@@ -2282,6 +2282,30 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
         std::ifstream file(path, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(file), {});
     };
+    // A smaller atlas can retain collision flags for tile IDs it no longer has.
+    const char* stale_set = "Tilesets/StaleFlags.atileset";
+    AETHER_CHECK(!h.Call("tileset_create", {{"path", stale_set}, {"texture", "Textures/tiles.tga"},
+                 {"tile_width", 32}, {"tile_height", 32}, {"solid_tiles", {3}}}).is_error);
+    const auto stale_path = paths.content / stale_set;
+    sprite2d::Tileset stale;
+    if (sprite2d::LoadTileset(stale_path, stale)) {
+        stale.SetSolid(4, true);
+        stale.SetSolid(6, true);
+        AETHER_CHECK(sprite2d::SaveTileset(stale_path, stale));
+        const auto before = file_bytes(stale_path);
+        for (Json invalid : {Json{{"remove_solid", {4, 5}}, {"add_solid", {2}}},
+                             Json{{"add_solid", {4}}}, Json{{"solid_tiles", {3, 4}}}}) {
+            invalid["asset"] = stale_set;
+            AETHER_CHECK(h.Call("tileset_set", invalid).is_error && file_bytes(stale_path) == before);
+        }
+        const auto first = h.Call("tileset_set", {{"asset", stale_set}, {"remove_solid", {4, 4}}});
+        AETHER_CHECK(!first.is_error && first.value["solid_tiles"] == Json::array({3, 6}));
+        const auto last = h.Call("tileset_set", {{"asset", stale_set}, {"remove_solid", {6}}});
+        AETHER_CHECK(!last.is_error && last.value["solid_tiles"] == Json::array({3}));
+        AETHER_CHECK(h.Call("tileset_info", {{"asset", stale_set}}).value["solid_tiles"] == Json::array({3}));
+    } else {
+        AETHER_CHECK(false);
+    }
     const auto reject_mask = [&](const char* asset, const Json& tile) {
         const auto before = file_bytes(paths.content / asset);
         const auto result = rule_edit(asset, tile);
