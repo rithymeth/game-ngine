@@ -3015,7 +3015,7 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     const char* atlas_tileset = "Tilesets/AtlasBoundary.atileset";
     const char* atlas_map = "Levels/AtlasBoundary.atilemap";
     AETHER_CHECK(!h.Call("tileset_create", {{"path", atlas_tileset}, {"texture", "Textures/tiles.tga"},
-                 {"tile_width", 16}, {"tile_height", 16}, {"margin", 24}}).is_error);
+                 {"tile_width", 16}, {"tile_height", 16}, {"margin", 24}, {"solid_tiles", {0}}}).is_error);
     AETHER_CHECK(!h.Call("tilemap_create", {{"path", atlas_map}, {"tileset", atlas_tileset},
                  {"width", 2}, {"height", 1}}).is_error);
     const auto atlas_info = [&] { return h.Call("tilemap_info", {{"asset", atlas_map}}).value; };
@@ -3026,6 +3026,11 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(!fits.is_error && fits.value["warnings"].empty());
     const auto fits_info = atlas_info();
     AETHER_CHECK(fits_info["ok"] == true && fits_info["tileset_tiles"] == 1);
+    const auto recovery_png = dir / "atlas_recovery.png";
+    const auto recovery_preview = [&](bool tint) {
+        return h.Call("tilemap_preview", {{"asset", atlas_map}, {"scale", 1},
+                 {"path", recovery_png.string()}, {"show_solid", tint}});
+    };
     sprite2d::Tileset atlas;
     const auto atlas_path = paths.content / atlas_tileset;
     if (sprite2d::LoadTileset(atlas_path, atlas)) {
@@ -3050,11 +3055,26 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
             AETHER_CHECK(out.good());
         }
         const auto saved_unreadable = file_bytes(atlas_map_path);
+        const std::string fallback_warning = std::string("could not read tileset ") + atlas_tileset +
+            ": the tile size is zero; showing placeholder art";
+        const auto fallback_tint = recovery_preview(true);
+        AETHER_CHECK(!fallback_tint.is_error && fallback_tint.value["textured"] == false &&
+                     fallback_tint.value["warnings"] == Json::array({fallback_warning + "; collision tint could not be drawn"}));
+        const auto fallback_bytes = file_bytes(recovery_png);
+        const auto fallback_plain = recovery_preview(false);
+        AETHER_CHECK(!fallback_plain.is_error && fallback_plain.value["warnings"] == Json::array({fallback_warning}) &&
+                     !fallback_bytes.empty() && file_bytes(recovery_png) == fallback_bytes && file_bytes(atlas_map_path) == saved_unreadable);
         const auto repeated_unreadable = atlas_paint(1);
         AETHER_CHECK(!repeated_unreadable.is_error && repeated_unreadable.value["cells_changed"] == 0 &&
                      repeated_unreadable.value["warnings"] == skipped && repeated_unreadable.value["warnings_truncated"] == false &&
                      !saved_unreadable.empty() && file_bytes(atlas_map_path) == saved_unreadable);
         AETHER_CHECK(sprite2d::SaveTileset(atlas_path, atlas));
+        const auto restored_preview = recovery_preview(true);
+        const auto restored_tint = file_bytes(recovery_png);
+        const auto plain_preview = recovery_preview(false);
+        AETHER_CHECK(!restored_preview.is_error && !plain_preview.is_error && restored_preview.value["textured"] == true &&
+                     !restored_preview.value.contains("warnings") && !restored_tint.empty() &&
+                     file_bytes(recovery_png) != restored_tint && file_bytes(atlas_map_path) == saved_unreadable);
         const auto repaired = atlas_paint(1);
         AETHER_CHECK(!repaired.is_error && repaired.value["cells_changed"] == 0 && repaired.value["warnings"].empty() &&
                      file_bytes(atlas_map_path) == saved_unreadable);

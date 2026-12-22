@@ -840,7 +840,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "See a tilemap: a PNG returned as an image (and saved to `path` if given), drawn from the real tile pictures of the tileset's texture, layers in order, autotiles resolved "
          "to the tile each cell would show. With `show_solid`, blocking cells across the whole map are tinted red, even if their layers are hidden. If the texture cannot be read, tiles are drawn as coloured blocks. `scale` "
          "enlarges (default: fit the longest side in about 1024 pixels when enlarging). Use `region` to preview part of a large map. "
-         "Warns if the source texture size differs from the saved tileset size.",
+         "Warns if the indexed tileset cannot be read or the source texture size differs from the saved tileset size.",
          Schema({{"asset", {{"type", "string"}}}, {"scale", {{"type", "integer"}, {"description", "1-16"}}}, {"show_solid", {{"type", "boolean"}}}, {"layers", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Draw all matches for these names (empty: all layers). Do not combine with layer_indices."}}},
                  {"layer_indices", {{"type", "array"}, {"items", {{"type", "integer"}, {"minimum", 0}}},
                                      {"description", "Draw these zero-based layers (empty: all layers). Do not combine with layers."}}},
@@ -871,7 +871,8 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                      only_indices.insert(index.get<usize>());
                  }
              }
-             const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
+             std::string tileset_path, tileset_error;
+             const std::optional<sp::Tileset> tileset = TilesetOf(p, m, &tileset_path, &tileset_error);
              const u32 tw = tileset ? tileset->tile_width : 16, th = tileset ? tileset->tile_height : 16;
              if (m.width == 0 || m.height == 0) throw ToolError("The map has no size");
              const auto [x0, y0, cols, rows] = RequestedTileRegion(m, args);
@@ -890,13 +891,13 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                                  " pixels: specify a smaller region" + (scale > 1 ? " or scale" : ""));
              assets::ImageData image;
              bool have_image = false;
-             std::string texture_warning;
+             std::string preview_warning;
              if (tileset) {
                  if (const AssetRecord* tex = p.database->Find(tileset->texture)) {
                      have_image = assets::DecodeImageFile(p.database->SourcePath(tex->guid).string(), image);
                      if (have_image && tileset->texture_width > 0 && tileset->texture_height > 0 &&
                          (image.width != tileset->texture_width || image.height != tileset->texture_height)) {
-                         texture_warning = tex->path + " is " + std::to_string(image.width) + " x " + std::to_string(image.height) +
+                         preview_warning = tex->path + " is " + std::to_string(image.width) + " x " + std::to_string(image.height) +
                                            " pixels, but the tileset records " + std::to_string(tileset->texture_width) + " x " +
                                            std::to_string(tileset->texture_height) + ". The game may sample different art than this preview.";
                      }
@@ -985,7 +986,12 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                      }
                  }
              }
-             if (OptBool(args, "show_solid", false) && tileset) {
+             const bool show_solid = OptBool(args, "show_solid", false);
+             if (!tileset && !tileset_path.empty()) {
+                 preview_warning = "could not read tileset " + tileset_path + ": " + tileset_error + "; showing placeholder art";
+                 if (show_solid) preview_warning += "; collision tint could not be drawn";
+             }
+             if (show_solid && tileset) {
                  for (i32 y = y0; y < y0 + rows; ++y) {
                      for (i32 x = x0; x < x0 + cols; ++x) {
                          if (!sp::IsSolidAt(m, *tileset, x, y)) continue;
@@ -1004,7 +1010,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              const std::vector<u8> png = EncodePngRgba(rgba, static_cast<u32>(width), static_cast<u32>(height));
              if (png.empty()) throw ToolError("Could not encode the PNG");
              Json out = {{"width", width}, {"height", height}, {"scale", scale}, {"tile_size", {{"width", tw}, {"height", th}}}, {"layers_drawn", drawn}, {"layer_indices_drawn", drawn_indices}, {"textured", have_image}};
-             if (!texture_warning.empty()) out["warnings"] = Json::array({std::move(texture_warning)});
+             if (!preview_warning.empty()) out["warnings"] = Json::array({std::move(preview_warning)});
              if (args.contains("region")) out["region"] = TileRegion{x0, y0, cols, rows}.ToJson();
              if (args.contains("path") && args["path"].is_string()) {
                  const fs::path file = args["path"].get<std::string>();
