@@ -2536,6 +2536,53 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(grown["rows"][0] == ".........0"); // only the tile 3 set at (9, 4); the legend has no symbol for it, so one is assigned
     AETHER_CHECK(h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", {{{"resize", {0, 5}}}}}}).is_error);
 
+    // Line painting keeps the original raster (including directed half ties)
+    // while skipping the off-map portion, even for full signed-i32 endpoints.
+    const char* line_map = "Levels/ClippedLine.atilemap";
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", line_map}, {"tileset", "Tilesets/Ground.atileset"},
+                                            {"width", 7}, {"height", 5}}).is_error);
+    const auto check_line = [&](const std::array<i32, 4>& c, const std::vector<std::string>& expected) {
+        const Json edit = {{"line", c}, {"cell", 1}};
+        const auto painted_line = h.Call("tilemap_paint", {{"asset", line_map},
+                                         {"ops", Json::array({{{"clear", true}}, edit})}});
+        AETHER_CHECK(!painted_line.is_error);
+        const auto drawn = h.Call("tilemap_ascii", {{"asset", line_map}, {"legend", {{"#", 1}}}});
+        AETHER_CHECK(!drawn.is_error && drawn.value["rows"] == expected);
+        const auto repeated = h.Call("tilemap_paint", {{"asset", line_map}, {"ops", Json::array({edit})}});
+        AETHER_CHECK(!repeated.is_error && repeated.value["cells_changed"] == 0);
+    };
+    // Reference the old, safe small-coordinate Bresenham loop in all octants.
+    for (const auto& c : {std::array<i32, 4>{-3, -1, 9, 5}, {9, 5, -3, -1},
+                          {-3, 5, 9, -1}, {9, -1, -3, 5},
+                          {1, -3, 5, 9}, {5, 9, 1, -3},
+                          {5, -3, 1, 9}, {1, 9, 5, -3},
+                          {3, 2, 3, 2}, {-5, 1, -1, 3}}) {
+        std::vector<std::string> expected(5, std::string(7, '.'));
+        const i32 dx = std::abs(c[2] - c[0]), dy = std::abs(c[3] - c[1]);
+        const i32 sx = c[0] < c[2] ? 1 : -1, sy = c[1] < c[3] ? 1 : -1;
+        i32 x = c[0], y = c[1], err = dx - dy;
+        for (;;) {
+            if (x >= 0 && x < 7 && y >= 0 && y < 5) expected[4 - y][x] = '#';
+            if (x == c[2] && y == c[3]) break;
+            const i32 e2 = 2 * err;
+            if (e2 > -dy) { err -= dy; x += sx; }
+            if (e2 < dx) { err += dx; y += sy; }
+        }
+        check_line(c, expected);
+    }
+    constexpr i32 lo = std::numeric_limits<i32>::min(), hi = std::numeric_limits<i32>::max();
+    const std::vector<std::string> horizontal = {".......", ".......", "#######", ".......", "......."};
+    const std::vector<std::string> vertical(5, "...#...");
+    const std::vector<std::string> diagonal = {"....#..", "...#...", "..#....", ".#.....", "#......"};
+    check_line({lo, 2, hi, 2}, horizontal);
+    check_line({hi, 2, lo, 2}, horizontal);
+    check_line({3, lo, 3, hi}, vertical);
+    check_line({3, hi, 3, lo}, vertical);
+    check_line({lo, lo, hi, hi}, diagonal);
+    check_line({hi, hi, lo, lo}, diagonal);
+    check_line({lo, hi, hi, lo}, std::vector<std::string>(5, "......."));
+    check_line({lo, hi, lo, hi}, std::vector<std::string>(5, "......."));
+
     // A tile the tileset does not have is reported.
     Json bad = h.Call("tilemap_paint", {{"asset", "Levels/Cave.atilemap"}, {"ops", {{{"set", {0, 0}}, {"cell", 99}}, {{"set", {1, 0}}, {"cell", "autotile:3"}}}}}).value;
     AETHER_CHECK(bad["warnings"].size() == 2);

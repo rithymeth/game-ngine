@@ -729,15 +729,42 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                      const std::vector<i32> c = coords(op["line"], 4, "\"line\"");
                      if (!op.contains("cell")) throw ToolError(where + ": \"line\" needs \"cell\"");
                      const i32 cell = ParseCell(op["cell"], "\"cell\"");
-                     const i32 dx = std::abs(c[2] - c[0]), dy = std::abs(c[3] - c[1]);
-                     const i32 sx = c[0] < c[2] ? 1 : -1, sy = c[1] < c[3] ? 1 : -1;
-                     i32 x = c[0], y = c[1], err = dx - dy;
-                     for (;;) {
-                         m.Set(current(), x, y, cell); // cells off the map are skipped
-                         if (x == c[2] && y == c[3]) break;
-                         const i32 e2 = 2 * err;
-                         if (e2 > -dy) { err -= dy; x += sx; }
-                         if (e2 < dx) { err += dx; y += sy; }
+                     const usize active_layer = current();
+                     // Clip the major-axis step interval, not the endpoints:
+                     // restarting Bresenham at a clipped endpoint changes ties.
+                     // Widen before subtracting: endpoints may span all of i32.
+                     const i64 dx = std::abs(static_cast<i64>(c[2]) - c[0]);
+                     const i64 dy = std::abs(static_cast<i64>(c[3]) - c[1]);
+                     const bool x_major = dx >= dy;
+                     const i64 major = x_major ? dx : dy, minor = x_major ? dy : dx;
+                     const i64 a = x_major ? c[0] : c[1], b = x_major ? c[1] : c[0];
+                     const i64 sa = (x_major ? c[0] < c[2] : c[1] < c[3]) ? 1 : -1;
+                     const i64 sb = (x_major ? c[1] < c[3] : c[0] < c[2]) ? 1 : -1;
+                     const i64 limit = x_major ? m.width : m.height;
+                     if (major == 0) {
+                         m.Set(active_layer, c[0], c[1], cell);
+                     } else if (limit > 0) {
+                         const i64 first = std::max<i64>(0, sa > 0 ? -a : a - (limit - 1));
+                         const i64 last = std::min(major, sa > 0 ? limit - 1 - a : a);
+                         if (first <= last) {
+                             // The original strict comparisons round half ties
+                             // toward the starting cell. Even the largest i32
+                             // endpoint delta squared plus this bias fits u64.
+                             const u64 numerator = static_cast<u64>(first) * static_cast<u64>(minor) +
+                                                   static_cast<u64>((major - 1) / 2);
+                             i64 offset = static_cast<i64>(numerator / static_cast<u64>(major));
+                             u64 remainder = numerator % static_cast<u64>(major);
+                             for (i64 step = first; step <= last; ++step) {
+                                 const i32 u = static_cast<i32>(a + sa * step);
+                                 const i32 v = static_cast<i32>(b + sb * offset);
+                                 m.Set(active_layer, x_major ? u : v, x_major ? v : u, cell);
+                                 remainder += static_cast<u64>(minor);
+                                 if (remainder >= static_cast<u64>(major)) {
+                                     remainder -= static_cast<u64>(major);
+                                     ++offset;
+                                 }
+                             }
+                         }
                      }
                  } else if (op.contains("replace")) {
                      if (!op["replace"].is_object() || !op["replace"].contains("from") || !op["replace"].contains("to")) throw ToolError(where + ": \"replace\" needs {from, to}");
