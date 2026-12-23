@@ -3371,6 +3371,40 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(!long_edit.is_error && long_edit.value["cells_changed"] == 4 &&
                  long_edit.value.value("warnings_truncated", false) && long_edit.value["warnings"].size() == 2);
 
+    // The text-result budget rejects oversized grids before filling them.
+    // A large layout without collision may still fit, and a corner crop
+    // keeps the original row order, legend and blocking-cell semantics.
+    const char* huge = "Levels/HugeAscii.atilemap";
+    const auto huge_map = h.Call("tilemap_create", {{"path", huge}, {"tileset", ground_tileset},
+                                {"width", 4096}, {"height", 4096}});
+    AETHER_CHECK(!huge_map.is_error);
+    if (!huge_map.is_error) {
+        const auto marked = h.Call("tilemap_paint", {{"asset", huge},
+                                   {"ops", {{{"set", {4095, 4095}}, {"cell", 1}}}}});
+        AETHER_CHECK(!marked.is_error && marked.value["cells_changed"] == 1);
+        const auto map_file = paths.content / huge;
+        const auto before_time = stdfs::last_write_time(map_file);
+        const auto rejected = h.Call("tilemap_ascii", {{"asset", huge}});
+        AETHER_CHECK(rejected.is_error && rejected.text.find("4096 x 4096") != std::string::npos &&
+                     rejected.text.find("smaller region") != std::string::npos);
+        const Json large_region = {{"x", 2048}, {"y", 2048}, {"width", 2048}, {"height", 2048}};
+        const auto rejected_solid = h.Call("tilemap_ascii", {{"asset", huge}, {"region", large_region}, {"solid", true}});
+        AETHER_CHECK(rejected_solid.is_error && rejected_solid.text.find("2048 x 2048") != std::string::npos &&
+                     rejected_solid.text.find("collision") != std::string::npos &&
+                     rejected_solid.text.find("smaller region") != std::string::npos);
+        const auto plain = h.Call("tilemap_ascii", {{"asset", huge}, {"region", large_region}});
+        AETHER_CHECK(!plain.is_error && plain.value["rows"].size() == 2048 &&
+                     !plain.value.contains("solid_rows") && plain.value["region"] == large_region);
+        if (!plain.is_error && plain.value["rows"].size() == 2048)
+            AETHER_CHECK(plain.value["rows"][0] == std::string(2047, '.') + "0" && plain.value["legend"]["0"] == 1);
+        const auto corner = h.Call("tilemap_ascii", {{"asset", huge}, {"solid", true},
+                                   {"region", {{"x", 4094}, {"y", 4094}, {"width", 2}, {"height", 2}}}});
+        AETHER_CHECK(!corner.is_error && corner.value["rows"] == Json::array({".0", ".."}) &&
+                     corner.value["legend"]["0"] == 1 && corner.value["solid_rows"] == Json::array({".#", ".."}) &&
+                     corner.value["stampable"] == true);
+        AETHER_CHECK(stdfs::last_write_time(map_file) == before_time);
+    }
+
     stdfs::remove_all(dir, g_cleanup_error);
 }
 

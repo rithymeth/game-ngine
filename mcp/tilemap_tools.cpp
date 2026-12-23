@@ -518,7 +518,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "A layer as text, top row first (so it reads like the level looks): one symbol per cell, '.' for empty, a letter or digit per distinct tile (in order of first use) and "
          "~ = + * for autotiles. Returns the rows and the legend (symbol -> cell). If `stampable` is true, tilemap_paint's ascii operation can write the rows back. With `solid`, a second grid marks cells "
          "that block ('#') through the tileset's solid tiles on the colliding layers. `legend` fixes symbols you choose: {\"#\": 5, \"~\": \"autotile:0\"}. "
-         "`region` limits both grids to a rectangle in tile coordinates. If the tileset is unavailable, solid inspection fails with the reason; plain layout remains readable.",
+         "`region` limits both grids to a rectangle in tile coordinates. A grid that definitely exceeds the result budget is rejected with a region hint. If the tileset is unavailable, solid inspection fails with the reason; plain layout remains readable.",
          Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index (default: the first)"}}}, {"solid", {{"type", "boolean"}}}, {"legend", {{"type", "object"}}},
                  {"region", TileRegionSchema()}}, {"asset"}),
          [host](const Json& args) -> Json {
@@ -541,6 +541,16 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                      taken.insert(sym[0]);
                  }
              }
+             const bool solid = OptBool(args, "solid", false);
+             // Every row needs at least one byte per cell and two JSON quotes.
+             // Refuse only results that cannot fit even before other JSON
+             // overhead; the server still checks the exact serialized size.
+             const u64 min_grid_bytes = (static_cast<u64>(cols) + 2) * static_cast<u64>(row_count);
+             if (min_grid_bytes * (solid ? 2 : 1) >= kMaxResultBytes)
+                 throw ToolError("The " + std::to_string(cols) + " x " + std::to_string(row_count) +
+                                 (solid ? " ASCII layout and collision grids" : " ASCII layout") +
+                                 " cannot fit in the " + std::to_string(kMaxResultBytes) +
+                                 "-byte result limit; specify a smaller region in tile coordinates");
              const std::string_view tile_pool = kSymbols, auto_pool = kAutotileSymbols;
              // An overflow placeholder must never be bound in the returned
              // legend, even when the caller explicitly uses '?' for a tile.
@@ -604,7 +614,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                                           " exceeds the paint limit of " + std::to_string(kMaxPaintTile) + ".";
                  out["note"] = overflow ? out["note"].get<std::string>() + " " + note : note;
              }
-             if (OptBool(args, "solid", false)) {
+             if (solid) {
                  std::string tileset_path, tileset_error;
                  const std::optional<sp::Tileset> tileset = TilesetOf(p, m, &tileset_path, &tileset_error);
                  if (!tileset) {
