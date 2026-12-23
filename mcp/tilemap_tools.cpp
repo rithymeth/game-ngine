@@ -632,7 +632,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "{replace: {from, to}} (every cell of one kind); {ascii: [rows, top first], legend: {symbol: cell}, at: [x, y]} stamps text with its bottom-left at `at` (default [0, 0]; "
          "spaces always skip cells and cannot appear in the legend; other symbols missing from the legend are an error; '.' is empty unless the legend says otherwise); {clear: true}; {resize: [width, height]} (keeps what fits); {add_layer: name}. "
          "Resize and add-layer operations share the same 16,777,216-cell budget as creation. "
-         "Returns the cells changed and warnings for tile numbers the tileset lacks. Warnings are sampled if large (warnings_truncated is true).",
+         "Returns the cells changed and warnings for tile numbers the tileset lacks or a referenced tileset that is missing or unreadable. Warnings are sampled if large (warnings_truncated is true).",
          Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index for the operations (default: the first)"}}}, {"ops", {{"type", "array"}, {"description", "[{op...}, ...]"}}}}, {"asset", "ops"}),
          [host](const Json& args) -> Json {
              OpenProject& p = host->Require();
@@ -830,6 +830,9 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              std::string tileset_warning;
              if (!tileset && !tileset_path.empty())
                  tileset_warning = "could not read tileset " + tileset_path + ": " + tileset_error + "; tile IDs were not checked";
+             else if (!tileset && !m.tileset.IsNull())
+                 tileset_warning = "the map's tileset " + assets::ToString(m.tileset) +
+                                   " is not a tileset in the project; tile IDs were not checked";
              bool warnings_truncated = false;
              Json warnings = MapProblems(m, tileset ? &*tileset : nullptr, &warnings_truncated, std::move(tileset_warning));
              const bool resized = m.width != old_w || m.height != old_h;

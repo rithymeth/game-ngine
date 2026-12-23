@@ -3133,6 +3133,21 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
                                  tinted_image.value["warnings"] == Json::array({warning + "; collision tint could not be drawn"}) &&
                                  plain_png == null_tileset_png);
                 }
+                const Json paint_warnings = broken_map.tileset.IsNull() ? Json::array() : Json::array({
+                    "the map's tileset " + assets::ToString(broken_map.tileset) +
+                    " is not a tileset in the project; tile IDs were not checked"});
+                const auto painted = atlas_paint(1);
+                AETHER_CHECK(!painted.is_error && painted.value["cells_changed"] == 1 &&
+                             painted.value["warnings"] == paint_warnings && painted.value["warnings_truncated"] == false);
+                sprite2d::TilemapData edited_map;
+                AETHER_CHECK(sprite2d::LoadTilemap(atlas_map_path, edited_map) &&
+                             edited_map.tileset == broken_map.tileset && edited_map.layers.size() == 1 &&
+                             edited_map.layers[0].cells == std::vector<i32>({0, 0}));
+                const auto edited_bytes = file_bytes(atlas_map_path);
+                const auto repeated = atlas_paint(1);
+                AETHER_CHECK(!repeated.is_error && repeated.value["cells_changed"] == 0 &&
+                             repeated.value["warnings"] == paint_warnings && repeated.value["warnings_truncated"] == false &&
+                             !edited_bytes.empty() && file_bytes(atlas_map_path) == edited_bytes);
             };
             broken_map.tileset = {};
             check_missing("needs a tileset, but the map has none");
