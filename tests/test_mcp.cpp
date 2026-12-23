@@ -3408,6 +3408,116 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     stdfs::remove_all(dir, g_cleanup_error);
 }
 
+AETHER_TEST(Mcp_TilemapPreviewPreservesOversizedSavedPng) {
+    namespace stdfs = std::filesystem;
+    Harness h;
+    auto project = MakeAssetHost();
+    RegisterAssetTools(h.server, project, h.session);
+    RegisterTilemapTools(h.server, project);
+    const auto dir = stdfs::temp_directory_path() / "aether_mcp_large_png";
+    stdfs::remove_all(dir, g_cleanup_error);
+    stdfs::create_directories(dir);
+    ProjectPaths paths;
+    std::string error;
+    AETHER_CHECK(CreateProject(dir, "LargePng", &paths, &error));
+    // Opaque, deterministic high-entropy 2k atlas: four different tiles,
+    // with a PNG too large for the base64 text-result budget.
+    const auto tga = dir / "detail.tga";
+    {
+        std::ofstream out(tga, std::ios::binary);
+        const unsigned char header[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 8, 32, 0x28};
+        out.write(reinterpret_cast<const char*>(header), sizeof(header));
+        std::array<u8, 2048 * 4> row{};
+        u32 state = 0x194af23du;
+        for (int y = 0; y < 2048; ++y) {
+            for (int x = 0; x < 2048; ++x) {
+                state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+                row[4 * x] = static_cast<u8>(state);
+                row[4 * x + 1] = static_cast<u8>(state >> 8);
+                row[4 * x + 2] = static_cast<u8>(state >> 16);
+                row[4 * x + 3] = 255;
+            }
+            out.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
+        }
+        AETHER_CHECK(out.good());
+    }
+    AETHER_CHECK(!h.Call("project_open", {{"project_file", paths.file.string()}}).is_error);
+    AETHER_CHECK(!h.Call("asset_add_files", {{"sources", {tga.string()}}, {"folder", "Textures"}}).is_error);
+    const char* set = "Tilesets/Detail.atileset";
+    const char* map = "Levels/Detail.atilemap";
+    AETHER_CHECK(!h.Call("tileset_create", {{"path", set}, {"texture", "Textures/detail.tga"},
+                 {"tile_width", 1024}, {"tile_height", 1024}, {"solid_tiles", {0}}}).is_error);
+    AETHER_CHECK(!h.Call("tilemap_create", {{"path", map}, {"tileset", set}, {"width", 2}, {"height", 2}}).is_error);
+    AETHER_CHECK(!h.Call("tilemap_paint", {{"asset", map}, {"ops", {
+                 {{"set", {0, 1}}, {"cell", 0}}, {{"set", {1, 1}}, {"cell", 1}},
+                 {{"set", {0, 0}}, {"cell", 2}}, {{"set", {1, 0}}, {"cell", 3}}}}}).is_error);
+    sprite2d::Tileset atlas;
+    if (sprite2d::LoadTileset(paths.content / set, atlas)) {
+        // Retain two complete columns but exercise the size-mismatch warning.
+        ++atlas.texture_width;
+        AETHER_CHECK(sprite2d::SaveTileset(paths.content / set, atlas));
+    } else {
+        AETHER_CHECK(false);
+    }
+    const auto bytes = [](const stdfs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto map_bytes = bytes(paths.content / map);
+    const auto full_png = dir / "full.png";
+    const Json args = {{"asset", map}, {"scale", 1}, {"show_solid", true},
+                       {"region", {{"x", 0}, {"y", 0}, {"width", 2}, {"height", 2}}}};
+    Json saved_args = args;
+    saved_args["path"] = full_png.string();
+    const auto saved = h.Rpc("tools/call", {{"name", "tilemap_preview"}, {"arguments", saved_args}})["result"];
+    const auto full_bytes = bytes(full_png);
+    AETHER_CHECK(full_bytes.size() > kMaxResultBytes * 3 / 4);
+    AETHER_CHECK(saved["isError"] == false && saved["content"].size() == 1);
+    if (saved["isError"] == false && saved["content"].size() == 1) {
+        const auto receipt = Json::parse(saved["content"][0]["text"].get<std::string>(), nullptr, false);
+        AETHER_CHECK(receipt["path"] == full_png.string() && receipt["width"] == 2048 && receipt["height"] == 2048 &&
+                     receipt["region"] == args["region"] && receipt["textured"] == true &&
+                     receipt["inline_image_omitted"] == true && receipt["png_bytes"] == full_bytes.size() &&
+                     receipt["warnings"].size() == 1 && receipt["note"].get<std::string>().find("inline") != std::string::npos);
+    }
+    const auto no_path = h.Call("tilemap_preview", args);
+    AETHER_CHECK(no_path.is_error && no_path.text.find("smaller region") != std::string::npos &&
+                 no_path.text.find("path") != std::string::npos);
+    Json bad_path = args;
+    bad_path["path"] = dir.string(); // a directory, not a writable PNG file
+    const auto rejected_write = h.Call("tilemap_preview", bad_path);
+    AETHER_CHECK(rejected_write.is_error && rejected_write.text.find("Could not write") != std::string::npos);
+
+    const auto crop_png = dir / "crop.png";
+    Json crop_args = args;
+    crop_args["region"] = {{"x", 0}, {"y", 1}, {"width", 1}, {"height", 1}};
+    crop_args["path"] = crop_png.string();
+    const auto crop = h.Rpc("tools/call", {{"name", "tilemap_preview"}, {"arguments", crop_args}})["result"];
+    AETHER_CHECK(crop["isError"] == false && crop["content"].size() == 2);
+    if (crop["isError"] == false && crop["content"].size() == 2) {
+        const auto receipt = Json::parse(crop["content"][0]["text"].get<std::string>(), nullptr, false);
+        AETHER_CHECK(!receipt.contains("inline_image_omitted") && receipt["width"] == 1024 && receipt["height"] == 1024 &&
+                     receipt["warnings"].size() == 1 && crop["content"][1]["type"] == "image" &&
+                     crop["content"][1]["mimeType"] == "image/png");
+    }
+    assets::ImageData full_image, crop_image;
+    const bool decoded = assets::DecodeImageFile(full_png.string(), full_image) &&
+                         assets::DecodeImageFile(crop_png.string(), crop_image);
+    AETHER_CHECK(decoded && full_image.width == 2048 && full_image.height == 2048 &&
+                 crop_image.width == 1024 && crop_image.height == 1024);
+    if (decoded && full_image.width == 2048 && full_image.height == 2048 &&
+        crop_image.width == 1024 && crop_image.height == 1024) {
+        bool match = true;
+        for (usize y = 0; y < 1024 && match; ++y) {
+            const u8* row = crop_image.pixels.data() + y * 1024 * 4;
+            match = std::equal(row, row + 1024 * 4, full_image.pixels.data() + y * 2048 * 4);
+        }
+        AETHER_CHECK(match);
+    }
+    AETHER_CHECK(bytes(full_png) == full_bytes && !map_bytes.empty() && bytes(paths.content / map) == map_bytes);
+    stdfs::remove_all(dir, g_cleanup_error);
+}
+
 AETHER_TEST(Mcp_AnimationToolsValidateBlendAndSimulateAGraph) {
     namespace an = aether::anim;
     Harness h;

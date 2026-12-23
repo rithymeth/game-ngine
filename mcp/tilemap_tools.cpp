@@ -860,7 +860,8 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "See a tilemap: a PNG returned as an image (and saved to `path` if given), drawn from the real tile pictures of the tileset's texture, layers in order, autotiles resolved "
          "to the tile each cell would show. With `show_solid`, blocking cells across the whole map are tinted red, even if their layers are hidden. If the texture cannot be read, tiles are drawn as coloured blocks. `scale` "
          "enlarges (default: fit the longest side in about 1024 pixels when enlarging). Use `region` to preview part of a large map. "
-         "Warns if the map references a missing or unreadable tileset, its referenced texture is missing or unreadable, or the source texture size differs from the saved tileset size.",
+         "Warns if the map references a missing or unreadable tileset, its referenced texture is missing or unreadable, or the source texture size differs from the saved tileset size. "
+         "If a PNG cannot fit inline, a successful explicit path save returns a receipt with inline_image_omitted and png_bytes; without a path, request a smaller region or scale.",
          Schema({{"asset", {{"type", "string"}}}, {"scale", {{"type", "integer"}, {"description", "1-16"}}}, {"show_solid", {{"type", "boolean"}}}, {"layers", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Draw all matches for these names (empty: all layers). Do not combine with layer_indices."}}},
                  {"layer_indices", {{"type", "array"}, {"items", {{"type", "integer"}, {"minimum", 0}}},
                                      {"description", "Draw these zero-based layers (empty: all layers). Do not combine with layers."}}},
@@ -1047,8 +1048,22 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  if (file.has_parent_path()) fs::create_directories(file.parent_path(), ec);
                  std::ofstream f(file, std::ios::binary | std::ios::trunc);
                  f.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+                 f.close();
                  if (!f) throw ToolError("Could not write " + file.string());
                  out["path"] = args["path"];
+             }
+             // The server budgets the serialized text receipt plus the base64
+             // payload. Check the exact sizes before encoding an image that
+             // cannot be delivered, retaining a successful explicit save.
+             const usize text_bytes = out.dump(2).size();
+             const usize inline_bytes = (png.size() + 2) / 3 * 4;
+             if (text_bytes > kMaxResultBytes || inline_bytes > kMaxResultBytes - text_bytes) {
+                 if (!out.contains("path"))
+                     throw ToolError("The PNG is too large to return inline; specify a smaller region or scale, or provide a path to save it");
+                 out["inline_image_omitted"] = true;
+                 out["png_bytes"] = png.size();
+                 out["note"] = "The PNG was saved to path; the inline image was omitted because it exceeds the result limit.";
+                 return out;
              }
              out["mcp_content"] = Json::array({{{"type", "image"}, {"data", Base64Encode(png)}, {"mimeType", "image/png"}}});
              return out;
