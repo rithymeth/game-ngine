@@ -847,7 +847,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "See a tilemap: a PNG returned as an image (and saved to `path` if given), drawn from the real tile pictures of the tileset's texture, layers in order, autotiles resolved "
          "to the tile each cell would show. With `show_solid`, blocking cells across the whole map are tinted red, even if their layers are hidden. If the texture cannot be read, tiles are drawn as coloured blocks. `scale` "
          "enlarges (default: fit the longest side in about 1024 pixels when enlarging). Use `region` to preview part of a large map. "
-         "Warns if the indexed tileset cannot be read, its referenced texture is missing or unreadable, or the source texture size differs from the saved tileset size.",
+         "Warns if the map references a missing or unreadable tileset, its referenced texture is missing or unreadable, or the source texture size differs from the saved tileset size.",
          Schema({{"asset", {{"type", "string"}}}, {"scale", {{"type", "integer"}, {"description", "1-16"}}}, {"show_solid", {{"type", "boolean"}}}, {"layers", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Draw all matches for these names (empty: all layers). Do not combine with layer_indices."}}},
                  {"layer_indices", {{"type", "array"}, {"items", {{"type", "integer"}, {"minimum", 0}}},
                                      {"description", "Draw these zero-based layers (empty: all layers). Do not combine with layers."}}},
@@ -999,8 +999,12 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  }
              }
              const bool show_solid = OptBool(args, "show_solid", false);
-             if (!tileset && !tileset_path.empty()) {
-                 preview_warning = "could not read tileset " + tileset_path + ": " + tileset_error + "; showing placeholder art";
+             if (!tileset && !m.tileset.IsNull()) {
+                 if (!tileset_path.empty())
+                     preview_warning = "could not read tileset " + tileset_path + ": " + tileset_error + "; showing placeholder art";
+                 else
+                     preview_warning = "the map's tileset " + assets::ToString(m.tileset) +
+                                       " is not a tileset in the project; showing placeholder art";
                  if (show_solid) preview_warning += "; collision tint could not be drawn";
              }
              if (show_solid && tileset) {

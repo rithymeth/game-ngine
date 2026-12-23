@@ -3107,6 +3107,7 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
         // Missing or unresolved tileset references remain hard errors, not empty collision grids.
         sprite2d::TilemapData broken_map;
         if (sprite2d::LoadTilemap(atlas_map_path, broken_map)) {
+            std::string null_tileset_png;
             const auto check_missing = [&](const std::string& expected) {
                 AETHER_CHECK(sprite2d::SaveTilemap(atlas_map_path, broken_map));
                 const auto broken_bytes = file_bytes(atlas_map_path);
@@ -3115,6 +3116,23 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
                 AETHER_CHECK(result.is_error && result.text.find(expected) != std::string::npos &&
                              !plain.is_error && plain.value["rows"] == Json::array({"a."}) &&
                              !plain.value.contains("solid_rows") && file_bytes(atlas_map_path) == broken_bytes);
+                const auto plain_image = recovery_preview(false);
+                const auto plain_png = file_bytes(recovery_png);
+                const auto tinted_image = recovery_preview(true);
+                AETHER_CHECK(!plain_image.is_error && !tinted_image.is_error &&
+                             plain_image.value["textured"] == false && tinted_image.value["textured"] == false &&
+                             !plain_png.empty() && file_bytes(recovery_png) == plain_png &&
+                             file_bytes(atlas_map_path) == broken_bytes);
+                if (broken_map.tileset.IsNull()) {
+                    AETHER_CHECK(!plain_image.value.contains("warnings") && !tinted_image.value.contains("warnings"));
+                    null_tileset_png = plain_png;
+                } else {
+                    const auto warning = "the map's tileset " + assets::ToString(broken_map.tileset) +
+                                         " is not a tileset in the project; showing placeholder art";
+                    AETHER_CHECK(plain_image.value["warnings"] == Json::array({warning}) &&
+                                 tinted_image.value["warnings"] == Json::array({warning + "; collision tint could not be drawn"}) &&
+                                 plain_png == null_tileset_png);
+                }
             };
             broken_map.tileset = {};
             check_missing("needs a tileset, but the map has none");
@@ -3122,7 +3140,16 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
             check_missing("needs the map's tileset " + assets::ToString(broken_map.tileset) + " to be a tileset in the project");
             std::ofstream out(atlas_map_path, std::ios::binary | std::ios::trunc);
             out.write(saved_map.data(), static_cast<std::streamsize>(saved_map.size()));
+            out.close();
             AETHER_CHECK(out.good());
+            const auto restored_plain = recovery_preview(false);
+            const auto restored_plain_png = file_bytes(recovery_png);
+            const auto restored_tinted = recovery_preview(true);
+            AETHER_CHECK(!restored_plain.is_error && !restored_tinted.is_error &&
+                         restored_plain.value["textured"] == true && restored_tinted.value["textured"] == true &&
+                         !restored_plain.value.contains("warnings") && !restored_tinted.value.contains("warnings") &&
+                         !restored_plain_png.empty() && file_bytes(recovery_png) != restored_plain_png &&
+                         file_bytes(atlas_map_path) == saved_map);
         } else {
             AETHER_CHECK(false);
         }
