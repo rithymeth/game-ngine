@@ -840,7 +840,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "See a tilemap: a PNG returned as an image (and saved to `path` if given), drawn from the real tile pictures of the tileset's texture, layers in order, autotiles resolved "
          "to the tile each cell would show. With `show_solid`, blocking cells across the whole map are tinted red, even if their layers are hidden. If the texture cannot be read, tiles are drawn as coloured blocks. `scale` "
          "enlarges (default: fit the longest side in about 1024 pixels when enlarging). Use `region` to preview part of a large map. "
-         "Warns if the indexed tileset cannot be read or the source texture size differs from the saved tileset size.",
+         "Warns if the indexed tileset cannot be read, its referenced texture is missing or unreadable, or the source texture size differs from the saved tileset size.",
          Schema({{"asset", {{"type", "string"}}}, {"scale", {{"type", "integer"}, {"description", "1-16"}}}, {"show_solid", {{"type", "boolean"}}}, {"layers", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Draw all matches for these names (empty: all layers). Do not combine with layer_indices."}}},
                  {"layer_indices", {{"type", "array"}, {"items", {{"type", "integer"}, {"minimum", 0}}},
                                      {"description", "Draw these zero-based layers (empty: all layers). Do not combine with layers."}}},
@@ -895,12 +895,17 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
              if (tileset) {
                  if (const AssetRecord* tex = p.database->Find(tileset->texture)) {
                      have_image = assets::DecodeImageFile(p.database->SourcePath(tex->guid).string(), image);
-                     if (have_image && tileset->texture_width > 0 && tileset->texture_height > 0 &&
+                     if (!have_image) {
+                         preview_warning = "could not decode tileset texture " + tex->path + "; showing placeholder art";
+                     } else if (tileset->texture_width > 0 && tileset->texture_height > 0 &&
                          (image.width != tileset->texture_width || image.height != tileset->texture_height)) {
                          preview_warning = tex->path + " is " + std::to_string(image.width) + " x " + std::to_string(image.height) +
                                            " pixels, but the tileset records " + std::to_string(tileset->texture_width) + " x " +
                                            std::to_string(tileset->texture_height) + ". The game may sample different art than this preview.";
                      }
+                 } else if (!tileset->texture.IsNull()) {
+                     preview_warning = "tileset texture " + assets::ToString(tileset->texture) +
+                                       " is not in the project; showing placeholder art";
                  }
              }
              // PNG dimensions alone can include margins or other pixels

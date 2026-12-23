@@ -3082,6 +3082,52 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
                       {"ops", {{{"set", {1, 0}}, {"cell", -1}}}}}).is_error);
         AETHER_CHECK(atlas_info() == fits_info);
 
+        // A broken texture reference must explain placeholder art without
+        // disabling the collision data from an otherwise readable tileset.
+        const auto texture_path = paths.content / "Textures/tiles.tga";
+        const auto texture_bytes = file_bytes(texture_path);
+        AETHER_CHECK(!texture_bytes.empty());
+        const auto saved_map = file_bytes(atlas_map_path);
+        auto missing_texture = atlas;
+        missing_texture.texture = assets::NewAssetGuid();
+        AETHER_CHECK(sprite2d::SaveTileset(atlas_path, missing_texture));
+        const auto missing_texture_preview = recovery_preview(true);
+        AETHER_CHECK(!missing_texture_preview.is_error && missing_texture_preview.value["textured"] == false &&
+                     missing_texture_preview.value["warnings"] == Json::array({
+                         "tileset texture " + assets::ToString(missing_texture.texture) +
+                         " is not in the project; showing placeholder art"}));
+        const auto missing_texture_tint = file_bytes(recovery_png);
+        const auto missing_texture_plain = recovery_preview(false);
+        const auto missing_texture_png = file_bytes(recovery_png);
+        AETHER_CHECK(!missing_texture_plain.is_error && !missing_texture_tint.empty() &&
+                     !missing_texture_png.empty() && missing_texture_png != missing_texture_tint);
+        AETHER_CHECK(sprite2d::SaveTileset(atlas_path, atlas));
+        {
+            std::ofstream out(texture_path, std::ios::binary | std::ios::trunc);
+            out << "not an image";
+            AETHER_CHECK(out.good());
+        }
+        const auto damaged_texture_preview = recovery_preview(true);
+        AETHER_CHECK(!damaged_texture_preview.is_error && damaged_texture_preview.value["textured"] == false &&
+                     damaged_texture_preview.value["warnings"] == Json::array({
+                         "could not decode tileset texture Textures/tiles.tga; showing placeholder art"}));
+        AETHER_CHECK(file_bytes(recovery_png) == missing_texture_tint);
+        {
+            std::ofstream out(texture_path, std::ios::binary | std::ios::trunc);
+            out.write(texture_bytes.data(), static_cast<std::streamsize>(texture_bytes.size()));
+            AETHER_CHECK(out.good());
+        }
+        const auto recovered_texture_preview = recovery_preview(true);
+        AETHER_CHECK(!recovered_texture_preview.is_error && recovered_texture_preview.value["textured"] == true &&
+                     !recovered_texture_preview.value.contains("warnings") && file_bytes(atlas_map_path) == saved_map);
+        auto textureless = atlas;
+        textureless.texture = {};
+        AETHER_CHECK(sprite2d::SaveTileset(atlas_path, textureless));
+        const auto intentional_placeholder = recovery_preview(false);
+        AETHER_CHECK(!intentional_placeholder.is_error && intentional_placeholder.value["textured"] == false &&
+                     !intentional_placeholder.value.contains("warnings") && file_bytes(recovery_png) == missing_texture_png);
+        AETHER_CHECK(sprite2d::SaveTileset(atlas_path, atlas));
+
         atlas.margin = 25;
         AETHER_CHECK(sprite2d::SaveTileset(atlas_path, atlas));
         const auto empty_info = atlas_info();
