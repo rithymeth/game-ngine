@@ -518,7 +518,7 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
          "A layer as text, top row first (so it reads like the level looks): one symbol per cell, '.' for empty, a letter or digit per distinct tile (in order of first use) and "
          "~ = + * for autotiles. Returns the rows and the legend (symbol -> cell). If `stampable` is true, tilemap_paint's ascii operation can write the rows back. With `solid`, a second grid marks cells "
          "that block ('#') through the tileset's solid tiles on the colliding layers. `legend` fixes symbols you choose: {\"#\": 5, \"~\": \"autotile:0\"}. "
-         "`region` limits both grids to a rectangle in tile coordinates.",
+         "`region` limits both grids to a rectangle in tile coordinates. If the tileset is unavailable, solid inspection fails with the reason; plain layout remains readable.",
          Schema({{"asset", {{"type", "string"}}}, {"layer", {{"description", "Layer name or index (default: the first)"}}}, {"solid", {{"type", "boolean"}}}, {"legend", {{"type", "object"}}},
                  {"region", TileRegionSchema()}}, {"asset"}),
          [host](const Json& args) -> Json {
@@ -605,8 +605,15 @@ void RegisterTilemapTools(McpServer& server, std::shared_ptr<AssetHost> host) {
                  out["note"] = overflow ? out["note"].get<std::string>() + " " + note : note;
              }
              if (OptBool(args, "solid", false)) {
-                 const std::optional<sp::Tileset> tileset = TilesetOf(p, m);
-                 if (!tileset) throw ToolError("\"solid\" needs the map's tileset to be in the project");
+                 std::string tileset_path, tileset_error;
+                 const std::optional<sp::Tileset> tileset = TilesetOf(p, m, &tileset_path, &tileset_error);
+                 if (!tileset) {
+                     if (!tileset_path.empty())
+                         throw ToolError("\"solid\" could not read tileset " + tileset_path + ": " + tileset_error);
+                     if (m.tileset.IsNull()) throw ToolError("\"solid\" needs a tileset, but the map has none");
+                     throw ToolError("\"solid\" needs the map's tileset " + assets::ToString(m.tileset) +
+                                     " to be a tileset in the project");
+                 }
                  std::vector<std::string> grid;
                  for (i32 y = y0 + row_count - 1; y >= y0; --y) {
                      std::string row;

@@ -3026,6 +3026,10 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
     AETHER_CHECK(!fits.is_error && fits.value["warnings"].empty());
     const auto fits_info = atlas_info();
     AETHER_CHECK(fits_info["ok"] == true && fits_info["tileset_tiles"] == 1);
+    const auto recovery_ascii = [&](bool solid) {
+        return h.Call("tilemap_ascii", {{"asset", atlas_map}, {"solid", solid}, {"legend", {{"a", 0}}},
+                     {"region", {{"x", 0}, {"y", 0}, {"width", 2}, {"height", 1}}}});
+    };
     const auto recovery_png = dir / "atlas_recovery.png";
     const auto recovery_preview = [&](bool tint) {
         return h.Call("tilemap_preview", {{"asset", atlas_map}, {"scale", 1},
@@ -3055,6 +3059,13 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
             AETHER_CHECK(out.good());
         }
         const auto saved_unreadable = file_bytes(atlas_map_path);
+        const auto unreadable_solid = recovery_ascii(true);
+        AETHER_CHECK(unreadable_solid.is_error &&
+                     unreadable_solid.text.find(std::string("could not read tileset ") + atlas_tileset +
+                                               ": the tile size is zero") != std::string::npos);
+        const auto unreadable_layout = recovery_ascii(false);
+        AETHER_CHECK(!unreadable_layout.is_error && unreadable_layout.value["rows"] == Json::array({"aa"}) &&
+                     !unreadable_layout.value.contains("solid_rows") && file_bytes(atlas_map_path) == saved_unreadable);
         const std::string fallback_warning = std::string("could not read tileset ") + atlas_tileset +
             ": the tile size is zero; showing placeholder art";
         const auto fallback_tint = recovery_preview(true);
@@ -3069,6 +3080,11 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
                      repeated_unreadable.value["warnings"] == skipped && repeated_unreadable.value["warnings_truncated"] == false &&
                      !saved_unreadable.empty() && file_bytes(atlas_map_path) == saved_unreadable);
         AETHER_CHECK(sprite2d::SaveTileset(atlas_path, atlas));
+        const auto restored_solid = recovery_ascii(true);
+        AETHER_CHECK(!restored_solid.is_error && restored_solid.value["rows"] == unreadable_layout.value["rows"] &&
+                     restored_solid.value["legend"] == unreadable_layout.value["legend"] &&
+                     restored_solid.value["solid_rows"] == Json::array({"##"}) &&
+                     file_bytes(atlas_map_path) == saved_unreadable);
         const auto restored_preview = recovery_preview(true);
         const auto restored_tint = file_bytes(recovery_png);
         const auto plain_preview = recovery_preview(false);
@@ -3088,6 +3104,28 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
         const auto texture_bytes = file_bytes(texture_path);
         AETHER_CHECK(!texture_bytes.empty());
         const auto saved_map = file_bytes(atlas_map_path);
+        // Missing or unresolved tileset references remain hard errors, not empty collision grids.
+        sprite2d::TilemapData broken_map;
+        if (sprite2d::LoadTilemap(atlas_map_path, broken_map)) {
+            const auto check_missing = [&](const std::string& expected) {
+                AETHER_CHECK(sprite2d::SaveTilemap(atlas_map_path, broken_map));
+                const auto broken_bytes = file_bytes(atlas_map_path);
+                const auto result = recovery_ascii(true);
+                const auto plain = recovery_ascii(false);
+                AETHER_CHECK(result.is_error && result.text.find(expected) != std::string::npos &&
+                             !plain.is_error && plain.value["rows"] == Json::array({"a."}) &&
+                             !plain.value.contains("solid_rows") && file_bytes(atlas_map_path) == broken_bytes);
+            };
+            broken_map.tileset = {};
+            check_missing("needs a tileset, but the map has none");
+            broken_map.tileset = assets::NewAssetGuid();
+            check_missing("needs the map's tileset " + assets::ToString(broken_map.tileset) + " to be a tileset in the project");
+            std::ofstream out(atlas_map_path, std::ios::binary | std::ios::trunc);
+            out.write(saved_map.data(), static_cast<std::streamsize>(saved_map.size()));
+            AETHER_CHECK(out.good());
+        } else {
+            AETHER_CHECK(false);
+        }
         auto missing_texture = atlas;
         missing_texture.texture = assets::NewAssetGuid();
         AETHER_CHECK(sprite2d::SaveTileset(atlas_path, missing_texture));
@@ -3107,6 +3145,9 @@ AETHER_TEST(Mcp_TilemapToolsBuildPaintReadAndPreviewALevel) {
             out << "not an image";
             AETHER_CHECK(out.good());
         }
+        const auto damaged_texture_solid = recovery_ascii(true);
+        AETHER_CHECK(!damaged_texture_solid.is_error && damaged_texture_solid.value["solid_rows"] == Json::array({"#."}) &&
+                     file_bytes(atlas_map_path) == saved_map);
         const auto damaged_texture_preview = recovery_preview(true);
         AETHER_CHECK(!damaged_texture_preview.is_error && damaged_texture_preview.value["textured"] == false &&
                      damaged_texture_preview.value["warnings"] == Json::array({
